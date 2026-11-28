@@ -330,7 +330,8 @@ internal class SyncV2CloudSync(private val client:SyncV2CloudClient,private val 
             now, ::randomId, "ref_conflict", window)
         upload.objects(toUpload, objects::getValue)
         val refsToUpload = reachableRefs.filterNot { projection.cloudObjectExists(SyncV2Codec.oid("state-refs", it)) }
-        client.parallelControlUpload(refsToUpload) { client.stateRefs(it) }
+        // The service takes the same repository write lock for every registration.
+        for (ref in refsToUpload) client.registerStateRef(ref)
         fresh(upload.currentWindow())
         val publishState=projection.state()
         if(publishState.revision!=st.revision)SyncV2Codec.fail("choice_stale")

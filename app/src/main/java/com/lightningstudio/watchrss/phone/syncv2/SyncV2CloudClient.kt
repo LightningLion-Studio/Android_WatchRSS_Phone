@@ -353,6 +353,21 @@ internal class SyncV2CloudClient(
     }
 
     fun stateRefs(value:JSONObject):JSONObject = post("state-refs",value)
+    /** Register one state-refs object sequentially with bounded retry on transient lock/rate-limit errors. */
+    fun registerStateRef(value: JSONObject): JSONObject {
+        var backoffMillis = 250L
+        while (true) {
+            try {
+                return stateRefs(value)
+            } catch (error: SyncV2CloudError) {
+                if (!error.retryable || error.code !in setOf("temporarily_unavailable", "rate_limited") ||
+                    backoffMillis > 1000
+                ) throw error
+            }
+            Thread.sleep(backoffMillis)
+            backoffMillis *= 2
+        }
+    }
     fun recipeRefs(value:JSONObject)=post("recipe-refs",value)
     fun custody(value:JSONObject)=post("availability/custody",value)
     fun custody(pinId:String):JSONObject {SyncV2LocalProtocol.id(pinId);return get("availability/custody/$pinId")}

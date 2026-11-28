@@ -1085,29 +1085,13 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
             // The service takes the same repository write lock for every registration.
             for (oid in refs) {
                 if (oid in registered) continue
-                registerStateRef(SyncV2Wire.parse(objects.getValue(oid), 262144, true))
+                client.registerStateRef(SyncV2Wire.parse(objects.getValue(oid), 262144, true))
                 val checkpoint = projection.accountSeal("transfer", JSONObject().put("oid", oid))
                 db.execSQL("INSERT OR REPLACE INTO syncv2_p5_objects VALUES(?,?,?,?)",
                     arrayOf(scope, actionId, "state-ref/$oid", checkpoint))
             }
         }
         upload.currentWindow()
-    }
-
-    private fun registerStateRef(value: JSONObject) {
-        var backoffMillis = 250L
-        while (true) {
-            try {
-                client.stateRefs(value)
-                return
-            } catch (error: SyncV2CloudError) {
-                if (!error.retryable || error.code !in setOf("temporarily_unavailable", "rate_limited") ||
-                    backoffMillis > 1000
-                ) throw error
-            }
-            Thread.sleep(backoffMillis)
-            backoffMillis *= 2
-        }
     }
 
     private fun registeredStateRefs(actionId: String): Set<String> =

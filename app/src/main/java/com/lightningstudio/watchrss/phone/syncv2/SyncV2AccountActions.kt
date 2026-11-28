@@ -1080,11 +1080,51 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         uploadBatch(remaining.filterNot(fullPrefixes::containsKey))
         uploadBatch(fullPrefixes.keys.toList(), fullPrefixes)
         val refs = objects.keys.filter { it.startsWith("state-refs:") }
-        client.parallelControlUpload(refs) { oid ->
-            client.stateRefs(SyncV2Wire.parse(objects.getValue(oid), 262144, true))
+        if (refs.isNotEmpty()) {
+            val registered = registeredStateRefs(actionId)
+            // The service takes the same repository write lock for every registration.
+            for (oid in refs) {
+                if (oid in registered) continue
+                registerStateRef(SyncV2Wire.parse(objects.getValue(oid), 262144, true))
+                val checkpoint = projection.accountSeal("transfer", JSONObject().put("oid", oid))
+                db.execSQL("INSERT OR REPLACE INTO syncv2_p5_objects VALUES(?,?,?,?)",
+                    arrayOf(scope, actionId, "state-ref/$oid", checkpoint))
+            }
         }
         upload.currentWindow()
     }
+
+    private fun registerStateRef(value: JSONObject) {
+        var backoffMillis = 250L
+        while (true) {
+            try {
+                client.stateRefs(value)
+                return
+            } catch (error: SyncV2CloudError) {
+                if (!error.retryable || error.code !in setOf("temporarily_unavailable", "rate_limited") ||
+                    backoffMillis > 1000
+                ) throw error
+            }
+            Thread.sleep(backoffMillis)
+            backoffMillis *= 2
+        }
+    }
+
+    private fun registeredStateRefs(actionId: String): Set<String> =
+        db.controlQuery(
+            "SELECT oid, body FROM syncv2_p5_objects WHERE scope=? AND action_id=? AND oid>=? AND oid<?",
+            arrayOf(scope, actionId, "state-ref/", "state-ref0")
+        ).use { cursor ->
+            buildSet {
+                while (cursor.moveToNext()) {
+                    val oid = cursor.getString(0).removePrefix("state-ref/")
+                    val checkpoint = projection.accountOpen("transfer", cursor.getBlob(1))
+                    if (checkpoint.getString("oid") != oid) SyncV2Codec.fail("idempotency_conflict")
+                    add(oid)
+                }
+            }
+        }
+
     /** Transport progress is a separate authenticated-byte journal. It cannot authorize
      * business apply or edit deletion, and never changes the captured account plan. */
     private fun transferCheckpoint(actionId:String,oid:String):JSONObject?=db.controlQuery("SELECT body FROM syncv2_p5_objects WHERE scope=? AND action_id=? AND oid=?",arrayOf(scope,actionId,"upload/$oid")).use{if(it.moveToFirst())projection.accountOpen("transfer",it.getBlob(0))else null}
@@ -1126,18 +1166,27 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         } finally { db.endTransaction() }
     }
 
-    private fun clearCompletedTransfers(actionId: String): Map<String, Int> {
-        val completed = transferCheckpoints(actionId).filterValues { it.optBoolean("completed") }
-            .mapValues { it.value.getInt("totalBytes") }
+    private fun clearCompletedTransfers(actionId: String): Map<String, Int>? {
         db.beginTransaction()
         try {
+            val completed = transferCheckpoints(actionId).filterValues { it.optBoolean("completed") }
+                .mapValues { it.value.getInt("totalBytes") }
             for (oid in completed.keys) {
                 db.execSQL("DELETE FROM syncv2_p5_objects WHERE scope=? AND action_id=? AND oid=?",
                     arrayOf(scope, actionId, "upload/$oid"))
             }
+            val registrations = db.compileStatement(
+                "DELETE FROM syncv2_p5_objects WHERE scope=? AND action_id=? AND oid>=? AND oid<?"
+            ).use { statement ->
+                statement.bindString(1, scope)
+                statement.bindString(2, actionId)
+                statement.bindString(3, "state-ref/")
+                statement.bindString(4, "state-ref0")
+                statement.executeUpdateDelete()
+            }
             db.setTransactionSuccessful()
+            return completed.takeIf { it.isNotEmpty() || registrations > 0 }
         } finally { db.endTransaction() }
-        return completed
     }
     /** Only an explicit durable false proves that account publication was never attempted.
      * Old journals without the marker are conservatively retained as uncertain. */
@@ -1270,9 +1319,8 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                     } catch (error: SyncV2CloudError) {
                         if (error.code !in setOf("object_missing", "closure_incomplete")) throw error
                         // The server remains authoritative about reachability. Recheck completed
-                        // objects once, retaining partial checkpoints and the exact signed request.
-                        val recheckSizes = clearCompletedTransfers(id)
-                        if (recheckSizes.isEmpty()) throw error
+                        // uploads and registrations once, retaining partial checkpoints and the signed request.
+                        val recheckSizes = clearCompletedTransfers(id) ?: throw error
                         uploadCandidates(recheckSizes) ?: publish()
                     }
                 }

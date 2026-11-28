@@ -124,6 +124,138 @@ class SyncV2ControlUploadTest {
         assertFalse(live.requests.any { it == "objects/reserve" || it == "objects/have-want" })
     }
 
+    @Test fun stateRefsRegisterOneAtATime() = SyncV2P5Fixture().use { live ->
+        stageLocal(live, "action-staged") { addLocalFolders(live) }
+        val overlapping = CountDownLatch(1)
+        val active = AtomicInteger()
+        val dispatch = checkNotNull(live.f.route)
+        live.f.route = { request ->
+            if (request.requestUrl!!.encodedPath.endsWith("/state-refs")) {
+                try {
+                    if (active.incrementAndGet() > 1) overlapping.countDown()
+                    overlapping.await(200, TimeUnit.MILLISECONDS)
+                    dispatch(request)
+                } finally {
+                    active.decrementAndGet()
+                }
+            } else dispatch(request)
+        }
+
+        assertTrue(live.actions().resume()!!.getBoolean("localCommitted"))
+
+        assertTrue(live.requests.count { it == "state-refs" } >= 2)
+        assertEquals(1L, overlapping.count)
+    }
+
+    @Test fun restartSkipsRegisteredStateRefsAfterAnInterruptedBatch() = SyncV2P5Fixture().use { live ->
+        stageLocal(live, "action-staged") { addLocalFolders(live) }
+        val dispatch = checkNotNull(live.f.route)
+        val registered = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val attempts = AtomicInteger()
+        live.f.route = { request ->
+            if (request.requestUrl!!.encodedPath.endsWith("/state-refs")) {
+                if (attempts.incrementAndGet() == 2) live.error("invalid_schema", 400) else {
+                    registered.add(stateRefOid(request))
+                    dispatch(request)
+                }
+            } else dispatch(request)
+        }
+        assertEquals("invalid_schema", assertThrows(SyncV2CloudError::class.java) {
+            live.actions().resume()
+        }.code)
+        assertEquals(2, attempts.get())
+        val completed = registered.single()
+        live.reopen()
+        registered.clear()
+
+        assertTrue(live.actions().resume()!!.getBoolean("localCommitted"))
+
+        assertTrue(registered.isNotEmpty())
+        assertFalse(completed in registered)
+    }
+
+    @Test fun stateRefsRetryTransientFailureBeforeRegisteringTheNextRef() = SyncV2P5Fixture().use { live ->
+        stageLocal(live, "action-staged") { addLocalFolders(live) }
+        val dispatch = checkNotNull(live.f.route)
+        val attempts = java.util.Collections.synchronizedList(mutableListOf<Pair<String, Long>>())
+        live.f.route = { request ->
+            if (request.requestUrl!!.encodedPath.endsWith("/state-refs")) {
+                attempts.add(stateRefOid(request) to System.nanoTime())
+                if (attempts.size == 1) live.error("temporarily_unavailable", 503) else dispatch(request)
+            } else dispatch(request)
+        }
+
+        assertTrue(live.actions().resume()!!.getBoolean("localCommitted"))
+
+        assertTrue(attempts.size >= 3)
+        assertEquals(attempts[0].first, attempts[1].first)
+        assertTrue(attempts[1].second - attempts[0].second >= TimeUnit.MILLISECONDS.toNanos(250))
+        assertEquals(attempts.drop(1).size, attempts.drop(1).map { it.first }.toSet().size)
+    }
+
+    @Test fun missingObjectReRegistersStateRefs() = publishWithMissingStateRefs("object_missing", 404)
+
+    @Test fun incompleteClosureReRegistersStateRefs() = publishWithMissingStateRefs("closure_incomplete", 409)
+
+    private fun publishWithMissingStateRefs(code: String, status: Int) = SyncV2P5Fixture().use { live ->
+        val id = stageLocal(live, "before-publication-mark") { addLocalFolders(live) }
+        val stagedRefs = live.sql.query(
+            "SELECT oid, body FROM syncv2_p5_objects WHERE scope=? AND action_id=? AND oid LIKE 'state-refs:%'",
+            arrayOf(live.projection.scope, id)
+        ).use { cursor ->
+            buildMap {
+                while (cursor.moveToNext()) {
+                    val body = SyncV2Wire.parse(cursor.getBlob(1), 262144, true).getJSONObject("body")
+                    put(cursor.getString(0), body.getString("stateOid"))
+                }
+            }
+        }
+        assertTrue(stagedRefs.size >= 2)
+        for ((oid, state) in stagedRefs) {
+            live.f.objects.remove(oid)
+            live.refs.remove(state)
+        }
+        live.reopen()
+        val dispatch = checkNotNull(live.f.route)
+        val registrations = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val publications = mutableListOf<String>()
+        val registrationCountsAtPublish = mutableListOf<Int>()
+        live.f.route = { request ->
+            when {
+                request.requestUrl!!.encodedPath.endsWith("/state-refs") -> {
+                    registrations.add(stateRefOid(request))
+                    dispatch(request)
+                }
+                request.requestUrl!!.encodedPath.endsWith("/account/publish") -> {
+                    publications.add(request.body.clone().readUtf8())
+                    registrationCountsAtPublish.add(registrations.size)
+                    val closurePresent = stagedRefs.keys.all(live.f.objects::containsKey) &&
+                        stagedRefs.values.all(live.refs::containsKey)
+                    if (closurePresent) dispatch(request) else live.error(code, status)
+                }
+                else -> dispatch(request)
+            }
+        }
+
+        assertTrue(live.actions().resume()!!.getBoolean("localCommitted"))
+
+        assertEquals(2, publications.size)
+        assertEquals(publications.first(), publications.last())
+        assertEquals(listOf(0, stagedRefs.size), registrationCountsAtPublish)
+        assertEquals(stagedRefs.keys, registrations.toSet())
+        assertEquals(stagedRefs.size, registrations.size)
+    }
+
+    private fun addLocalFolders(live: SyncV2P5Fixture) {
+        for (id in listOf("folder-a", "folder-b")) {
+            live.sql.execSQL("INSERT INTO note_folders VALUES(?,?,0,0,'synthetic',0,0)", arrayOf(id, id))
+        }
+        live.drain()
+    }
+
+    private fun stateRefOid(request: RecordedRequest): String =
+        SyncV2Codec.oid("state-refs", SyncV2Wire.parse(request.body.clone().readByteArray(), 262144, true))
+
     @Test fun missingObjectOnPublishRechecksCompletedTransfersAndRepairsTheSameRequest() =
         SyncV2P5Fixture().use { live ->
             val actionId = stageLocal(live, "before-publication-mark")

@@ -40,7 +40,7 @@ internal class SyncV2ControlUpload(
         confirmedSizes: Map<String, Int> = emptyMap()
     ) {
         // Full local prefixes can be checked in larger batches without loading their bytes.
-        for (keys in oids.chunked(if (confirmedSizes.isEmpty()) 64 else SYNC_V2_HAVE_WANT_MAX_OBJECTS)) {
+        for (keys in oids.chunked(64)) {
             // Bound memory to one batch, including for the disk-backed account action journal.
             val batch = keys.filterNot(confirmedSizes::containsKey).associateWith(read)
             val totals = keys.associateWith { confirmedSizes[it] ?: batch.getValue(it).size }

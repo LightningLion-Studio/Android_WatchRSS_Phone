@@ -212,7 +212,7 @@ class SyncV2ControlUploadTest {
             val upload = SyncV2ControlUpload(client, account.getString("commitOid"), account.getString("revision"),
                 account.getString("rollbackGeneration"), { live.f.now },
                 { SyncV2Codec.hex(SyncV2Codec.random(16)) }, "ref_conflict")
-            val sizes = (0..512).associate { oid(it) to 1 }
+            val sizes = (0..64).associate { oid(it) to 1 }
             val dispatch = checkNotNull(live.f.route)
             val counts = mutableListOf<Int>()
             live.f.route = { request ->
@@ -227,7 +227,7 @@ class SyncV2ControlUploadTest {
             upload.objects(sizes.keys.toList(), { error("read completed bytes") },
                 completed = { batch -> confirmed.addAll(batch.map { it.first }) }, confirmedSizes = sizes)
 
-            assertEquals(listOf(512, 1), counts)
+            assertEquals(listOf(64, 1), counts)
             assertEquals(sizes.keys.toList(), confirmed)
         }
 

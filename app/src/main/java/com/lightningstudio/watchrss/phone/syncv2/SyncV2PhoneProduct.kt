@@ -347,21 +347,22 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
             val result=Runtime(account.copy(bearer="",apiKey="",deviceAuthorization=null),life,ring,identity,vault,projection,cloud,actions,control,articles,bodies,time,contentEnabled,serviceAnnouncement)
             life.guard {
                 val port=SyncV2PhoneUiPort(this,result)
-                life.own(AutoCloseable{port.disabled()})
+                life.own(AutoCloseable(port::close))
                 runtime=result;_uiPort.value=port;opening=null
             }
             return result
         }catch(e:Throwable){life.close();if(opening===life)opening=null;throw e}
     }
-    internal suspend fun <T> action(port:SyncV2PhoneUiPort,run:(Runtime)->T):T=withContext(Dispatchers.IO) {
+    internal suspend fun <T> action(port:SyncV2PhoneUiPort, refresh: Boolean = true,
+        reportFailure: Boolean = true, run:(Runtime)->T):T=withContext(Dispatchers.IO) {
         mutex.withLock {
             val live=runtime?:SyncV2Codec.fail("authentication_required")
             if(_uiPort.value!==port)SyncV2Codec.fail("authentication_required")
             live.life.check()
             try {
-                SyncV2CloudClient.runCancellable { run(live).also { port.refresh() } }
+                SyncV2CloudClient.runCancellable { run(live).also { if (refresh) port.refresh() } }
             } catch (error: Throwable) {
-                if (error !is CancellationException) port.failed(error)
+                if (reportFailure && error !is CancellationException) port.failed(error)
                 throw error
             }
         }
@@ -445,6 +446,13 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
             }
             // Reconcile the original signed attempt before any new-account or new-source guard.
             if (!restoreCurrent) cloud.resumePublish()
+            if (!projection.state().body.isNull("pendingAccountAction")) {
+                if (restoreCurrent) return@withinBudget false
+                // Refresh writes the account contact time, which would invalidate the
+                // captured state version. Resume the exact journal before any such write.
+                if (time.now() == null) client.checkpoint()
+                actions.resume()
+            }
             // Refresh verifies the current head and applies it. A second read before refresh
             // repeats the checkpoint and signing-key requests on every foreground catch-up.
             val refresh=actions.refresh(budgetMillis = remaining()) { status ->
@@ -471,10 +479,6 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
             if (resetAdditions && !projection.isWindowComplete() &&
                 projection.runWindow(budgetMillis = remaining()).paused) SyncV2Codec.fail("budget_paused")
             var st=projection.state()
-            if(!st.body.isNull("pendingAccountAction")){
-                if (restoreCurrent) return@withinBudget false
-                actions.resume();st=projection.state()
-            }
             if (!st.body.isNull("pendingChoice") || (restoreCurrent && !st.body.isNull("pendingPublish"))) return@withinBudget false
             val unacknowledged = st.revision != st.body.optString("acknowledgedLocalRevision", "0")
             if (restoreCurrent) {

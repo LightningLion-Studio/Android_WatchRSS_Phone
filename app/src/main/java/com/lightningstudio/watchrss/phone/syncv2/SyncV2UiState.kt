@@ -12,9 +12,11 @@ internal data class SyncV2UiState(
     val recoveryCopies:List<RecoveryCopy> = emptyList(),
     val keepDiscardedLocalChanges7Days:Boolean=true,
     val gates:Gates=Gates(),
-    val publication:Publication?=null
+    val publication:Publication?=null,
+    val applyingChoice:Boolean=false
 ) {
-    data class Choice(val localChanges:Int,val cloudChanges:Int,val canMerge:Boolean,val mergeUnavailableReason:String?,val kind:String)
+    data class Choice(val localChanges:Int,val cloudChanges:Int,val canMerge:Boolean,val mergeUnavailableReason:String?,val kind:String,
+        val capture:ChoiceCapture?=null, val legacyKeys:List<String> = emptyList())
     data class UnopenableNote(val noteId:String,val title:String?)
     data class RecoveryCopy(val copyId:String,val createdAtMillis:Long,val expiresAtMillis:Long)
     data class Gates(val historyRestore:Boolean=false,val choiceApply:Boolean=false,val noteSegments:Boolean=false)

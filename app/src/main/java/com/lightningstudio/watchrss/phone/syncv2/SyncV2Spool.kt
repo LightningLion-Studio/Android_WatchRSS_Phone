@@ -65,6 +65,8 @@ internal fun <A, B> List<A>.mapRows(transform: (A) -> B): List<B> = object : Abs
 internal fun List<JSONObject>.indexRows(): Map<String, JSONObject> {
     val positions = indices.associateBy { get(it).getJSONObject("meta").getString("entityKey") }
     return object : AbstractMap<String, JSONObject>() {
+        override val size get() = positions.size
+        override fun containsKey(key: String) = positions.containsKey(key)
         override val keys get() = positions.keys
         override fun get(key: String) = positions[key]?.let { this@indexRows[it] }
         override val entries get() = positions.keys.map { key -> object : Map.Entry<String, JSONObject> {
@@ -77,6 +79,8 @@ internal fun List<JSONObject>.indexRows(): Map<String, JSONObject> {
 internal fun Map<String,ByteArray>.selectObjects(predicate:(String)->Boolean):Map<String,ByteArray> {
     val selected=keys.filter(predicate).toSet()
     return object:AbstractMap<String,ByteArray>() {
+        override val size get()=selected.size
+        override fun containsKey(key:String)=key in selected
         override val keys get()=selected
         override fun get(key:String)=if(key in selected)this@selectObjects[key]else null
         override val entries get()=selected.map{key->object:Map.Entry<String,ByteArray>{
@@ -116,6 +120,8 @@ internal fun List<JSONObject>.plusRows(other:List<JSONObject>):List<JSONObject> 
 internal class SyncV2RowMap(db:SupportSQLiteDatabase,private val seal:(JSONObject)->ByteArray,
     private val open:(ByteArray)->JSONObject):AbstractMutableMap<String,JSONObject>(),AutoCloseable {
     private val bytes=SyncV2Spool(db)
+    override val size get()=bytes.size
+    override fun containsKey(key:String)=bytes.containsKey(key)
     override val keys get()=bytes.keys
     override fun get(key:String)=bytes[key]?.let(open)
     override fun put(key:String,value:JSONObject):JSONObject? {bytes[key]=seal(value);return null}
@@ -137,4 +143,33 @@ internal class SyncV2RowMap(db:SupportSQLiteDatabase,private val seal:(JSONObjec
         }
     }
     override fun close()=bytes.close()
+}
+
+
+/** Hash the canonical array without retaining plaintext rows or reopening rows during sort. */
+internal fun syncV2SnapshotHash(rows: List<JSONObject>): String {
+    val keys = rows.map { it.getJSONObject("meta").getString("entityKey") }
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    digest.update('['.code.toByte())
+    for ((index, position) in keys.indices.sortedBy { keys[it] }.withIndex()) {
+        if (index != 0) digest.update(','.code.toByte())
+        digest.update(SyncV2Codec.utf8(SyncV2LocalJson.canonical(rows[position])))
+    }
+    digest.update(']'.code.toByte())
+    return SyncV2Codec.hex(digest.digest())
+}
+
+internal fun insertSyncV2StagedRows(db: SupportSQLiteDatabase, table: String, scope: String, id: String,
+    rows: Map<String, ByteArray>) {
+    if (rows.keys.isEmpty()) return
+    require(table == "syncv2_p5_objects" || table == "syncv2_p5_rows")
+    db.compileStatement("INSERT INTO $table VALUES(?,?,?,?)").use { insert ->
+        insert.bindString(1, scope)
+        insert.bindString(2, id)
+        for ((key, bytes) in rows) {
+            insert.bindString(3, key)
+            insert.bindBlob(4, bytes)
+            insert.executeInsert()
+        }
+    }
 }

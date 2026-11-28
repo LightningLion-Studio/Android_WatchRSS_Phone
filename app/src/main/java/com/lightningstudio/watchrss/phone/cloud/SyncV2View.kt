@@ -13,14 +13,17 @@ internal object SyncV2View {
     data class Notice(val key: String, val title: String, val detail: String, val tone: Tone,
                       val openLabel: String? = null, val target: Target? = null, val retry: String? = null)
     data class Option(val key: String, val label: String, val consequence: String, val enabled: Boolean,
-                      val confirmTitle: String? = null, val confirmText: String? = null)
+                      val confirmTitle: String, val confirmText: String)
 
     /** Notices under 云同步, most urgent first. A closed feature shows nothing. */
     fun notices(state: SyncV2UiState?): List<Notice> {
         if (state == null || !state.enabled) return emptyList()
         val out = mutableListOf<Notice>()
         val choice = state.choice
-        if (state.phase == "awaiting_choice" && choice != null) {
+        if (state.applyingChoice) {
+            return listOf(Notice("applying_choice", "正在后台应用你的选择", "你可以继续使用应用。", Tone.ATTENTION))
+        }
+        if (state.publication == null && choice != null && state.phase in setOf("awaiting_choice", "error", "blocked")) {
             out += if (choice.kind == "rollback")
                 Notice("choice", "云端已回到较早版本", "本机有 ${choice.localChanges} 项更晚的修改。选择前不会上传。", Tone.ATTENTION, "查看并选择", Target.CHOICE)
             else
@@ -66,20 +69,43 @@ internal object SyncV2View {
             else "本机内容已保留，请稍后重试。"
     }
 
-    /** Fixed order: 保留云端, 保留本机, 合并两边. One-sided choices confirm by dialog. */
-    fun options(preview: SyncV2PhoneUiPort.ChoicePreview, keepDiscarded: Boolean): List<Option> =
-        options(preview.local.size + preview.localMore, preview.cloud.size + preview.cloudMore, preview.canMerge, preview.reason, keepDiscarded)
+    fun options(state: SyncV2UiState, preview: SyncV2PhoneUiPort.ChoicePreview?): List<Option> {
+        val choice = state.choice
+        return if (preview == null) {
+            options(choice?.localChanges, choice?.cloudChanges, choice?.canMerge == true,
+                choice?.mergeUnavailableReason, state.keepDiscardedLocalChanges7Days, choice == null)
+        } else {
+            options(preview.local.size + preview.localMore, preview.cloud.size + preview.cloudMore,
+                preview.canMerge, preview.reason, state.keepDiscardedLocalChanges7Days)
+        }
+    }
 
-    fun options(local: Int, cloud: Int, canMerge: Boolean, reason: String?, keepDiscarded: Boolean): List<Option> {
+    fun options(local: Int?, cloud: Int?, canMerge: Boolean, reason: String?, keepDiscarded: Boolean,
+        loadingMerge: Boolean = false): List<Option> {
+        val recoverable = if (keepDiscarded) "7 天内可在「可找回的本机修改」中找回" else "替换后不可找回"
+        val cloudConfirmation = when (local) {
+            null -> "如果本机有修改，云端内容会替换这些修改，$recoverable。"
+            0 -> "本机没有要替换的修改。"
+            else -> "本机 $local 项修改会被替换，$recoverable。"
+        }
+        val localConfirmation = when (cloud) {
+            null -> "如果云端有修改，本机内容会覆盖这些修改。"
+            0 -> "云端没有要覆盖的修改。"
+            else -> "云端 $cloud 项修改会被本机内容覆盖。"
+        }
+        val mergeConsequence = when {
+            canMerge -> "两边都保留，冲突的笔记会存两份。"
+            loadingMerge -> "正在确认这次修改能否合并。"
+            else -> errorText(reason ?: "merge_unavailable")
+        }
         return listOf(
             Option("cloud", "保留云端",
-                if (local > 0) "本机 $local 项修改会被替换，${if (keepDiscarded) "7 天内可找回" else "不可找回"}。" else "本机没有要替换的修改。", true,
-                "保留云端？", if (local > 0) "本机 $local 项修改会被替换，${if (keepDiscarded) "7 天内可在「可找回的本机修改」中找回" else "替换后不可找回"}。" else "本机没有要替换的修改。"),
+                if (local != null && local > 0) "本机 $local 项修改会被替换，${if (keepDiscarded) "7 天内可找回" else "不可找回"}。" else cloudConfirmation,
+                true, "保留云端？", cloudConfirmation),
             Option("local", "保留本机",
-                if (cloud > 0) "云端 $cloud 项修改会被覆盖。" else "云端没有要覆盖的修改。", true,
-                "保留本机？", if (cloud > 0) "云端 $cloud 项修改会被本机内容覆盖。" else "云端没有要覆盖的修改。"),
-            Option("merge", "合并两边",
-                if (canMerge) "两边都保留，冲突的笔记会存两份。" else errorText(reason ?: "merge_unavailable"), canMerge),
+                if (cloud != null && cloud > 0) "云端 $cloud 项修改会被覆盖。" else localConfirmation,
+                true, "保留本机？", localConfirmation),
+            Option("merge", "合并两边", mergeConsequence, canMerge, "合并两边？", mergeConsequence),
         )
     }
 

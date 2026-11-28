@@ -229,7 +229,7 @@ class SyncV2P5RecoveryTest {
         assertTrue(warnings.any {
             it.type == android.util.Log.WARN && it.throwable == null &&
                 it.msg == "stage=preview.contentReady code=closure_incomplete kind=article " +
-                "reason=article_body_empty entityKeyPrefix=${entity.take(8)} count=1"
+                "reason=article_body_empty entityKeyPrefix=${entity.take(8)} count=1 httpStatus=- failure=protocol_error"
         })
     }
     @Test
@@ -243,7 +243,17 @@ class SyncV2P5RecoveryTest {
         assertEquals(android.util.Log.WARN, warning.type)
         assertNull(warning.throwable)
         assertEquals("stage=ChoiceDialog.choose code=other kind=unknown reason=operation_failed " +
-            "entityKeyPrefix=- count=1", warning.msg)
+            "entityKeyPrefix=- count=1 httpStatus=- failure=cloud_error", warning.msg)
+    }
+
+    @Test fun uploadDiagnosticsReportOnlyHttpStatusAndFixedFailureType() {
+        SyncV2ChoiceDiagnostics.warn("resume.upload", SyncV2CloudError("temporarily_unavailable",
+            details = JSONObject().put("url", "https://example.invalid/private"), httpStatus = 503))
+        SyncV2ChoiceDiagnostics.warn("resume.upload", java.net.SocketTimeoutException("private_host"))
+        val logs = ShadowLog.getLogsForTag(SyncV2ChoiceDiagnostics.TAG).takeLast(2)
+        assertTrue(logs[0].msg.endsWith("httpStatus=503 failure=cloud_error"))
+        assertTrue(logs[1].msg.endsWith("httpStatus=- failure=socket_timeout"))
+        assertTrue(logs.all { it.throwable == null && !it.msg.contains("private") })
     }
     @Test fun laterRollbackCannotSilentlyDiscardAJustPublishedPromiseBody():Unit=SyncV2P5Fixture().use{w->
         w.pending();addArticle(w);val a=w.actions();a.choose(a.preview(),"local");w.drain()

@@ -30,17 +30,21 @@ internal object SyncV2Index {
         if (sorted.map { it.getString("entityKey") }.distinct().size != rows.size) SyncV2Codec.fail("invalid_schema")
         val objects = linkedMapOf<String, ByteArray>()
         fun node(prefix: String, values: List<JSONObject>): String {
-            val leaf = JSONObject().put("version", 2).put("scope", scope).put("form", "leaf").put("prefix", prefix).put("rows", JSONArray(values))
-            val leafBytes = SyncV2Codec.utf8(SyncV2Codec.canonical(leaf))
-            val value = if (values.size <= 256 && leafBytes.size <= 262144) leaf else {
+            val leafBytes = if (values.size <= 256) {
+                val leaf = JSONObject().put("version", 2).put("scope", scope).put("form", "leaf")
+                    .put("prefix", prefix).put("rows", JSONArray(values))
+                SyncV2Codec.utf8(SyncV2Codec.canonical(leaf)).takeIf { it.size <= 262144 }
+            } else null
+            val bytes = leafBytes ?: run {
                 if (prefix.length >= 64) SyncV2Codec.fail("object_too_large")
                 val children = JSONArray()
                 for ((digit, group) in values.groupBy { it.getString("entityKey")[prefix.length] }.toSortedMap()) {
                     children.put(JSONObject().put("digit", digit.toString()).put("oid", node(prefix + digit, group)).put("count", group.size))
                 }
-                JSONObject().put("version", 2).put("scope", scope).put("form", "node").put("prefix", prefix).put("children", children)
+                val node = JSONObject().put("version", 2).put("scope", scope).put("form", "node")
+                    .put("prefix", prefix).put("children", children)
+                SyncV2Codec.utf8(SyncV2Codec.canonical(node))
             }
-            val bytes = SyncV2Codec.utf8(SyncV2Codec.canonical(value))
             val oid = "tree:sha256:${SyncV2Codec.hex(SyncV2Codec.sha(bytes))}"; objects[oid] = bytes; return oid
         }
         return Tree(node(prefix, sorted), objects)

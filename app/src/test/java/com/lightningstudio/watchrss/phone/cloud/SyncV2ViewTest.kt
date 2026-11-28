@@ -6,7 +6,6 @@ import com.lightningstudio.watchrss.phone.syncv2.SyncV2UiState
 import com.lightningstudio.watchrss.phone.syncv2.syncV2ErrorCode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -43,7 +42,39 @@ class SyncV2ViewTest {
         assertEquals("云端没有要覆盖的修改。", o[1].consequence)
         assertFalse(o[2].enabled)
         assertEquals("这次修改无法自动合并。", o[2].consequence)
-        assertNotNull(o[0].confirmTitle); assertNotNull(o[1].confirmTitle); assertNull(o[2].confirmTitle)
+        assertEquals(listOf("保留云端？", "保留本机？", "合并两边？"), o.map { it.confirmTitle })
+    }
+
+    @Test fun choiceCanBeConfirmedBeforeComparisonDetailsLoad() {
+        val choice = SyncV2UiState.Choice(3, 2, true, null, "concurrent")
+        val options = SyncV2View.options(on.copy(choice = choice), preview = null)
+        assertTrue(options.all { it.enabled })
+        assertTrue(options[0].confirmText.contains("3 项"))
+        assertTrue(options[1].confirmText.contains("2 项"))
+        assertEquals("合并两边？", options[2].confirmTitle)
+
+        val fallback = SyncV2View.options(on, preview = null)
+        assertEquals(listOf(true, true, false), fallback.map { it.enabled })
+        assertTrue(fallback[0].confirmText.startsWith("如果本机有修改"))
+        assertTrue(fallback[1].confirmText.startsWith("如果云端有修改"))
+        assertTrue(SyncV2View.options(
+            on.copy(choice = choice.copy(canMerge = false, mergeUnavailableReason = "missing_base")), null
+        )[2].consequence.contains("missing_base"))
+    }
+
+    @Test fun backgroundChoiceHidesEntryAndFailureOffersTheApplicableRecovery() {
+        val waiting = on.copy(phase = "awaiting_choice", choice = SyncV2UiState.Choice(1, 1, true, null, "concurrent"))
+        val running = SyncV2View.notices(waiting.copy(applyingChoice = true)).single()
+        assertEquals("正在后台应用你的选择", running.title)
+        assertNull(running.target)
+        assertNull(running.retry)
+
+        val stale = waiting.copy(phase = "error", errorCode = "choice_stale")
+        assertEquals(SyncV2View.Target.CHOICE, SyncV2View.notices(stale).first().target)
+        val staged = stale.copy(errorCode = "temporarily_unavailable", publication = SyncV2UiState.Publication("pending", 1))
+        val retry = SyncV2View.notices(staged).first()
+        assertNull(retry.target)
+        assertEquals("重试", retry.retry)
     }
 
     @Test fun commonErrorsExplainTheFailureAndConfirmLocalRetention() {

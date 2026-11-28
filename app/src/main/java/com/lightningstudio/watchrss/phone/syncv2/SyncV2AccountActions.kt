@@ -508,8 +508,14 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                 (next==null || next.getJSONObject("value").optBoolean("deleted") || bodyIdentity(r)!=bodyIdentity(next))
         }.map{it.getJSONObject("meta").getString("entityKey")}.toSet()
     }
+    private class ChoiceWireIndex(
+        val wire: SyncV2Projection.WireIndex,
+        val spool: SyncV2Spool,
+        val rows: Map<String, JSONObject>,
+    ) : AutoCloseable by wire
+
     private fun wireIndex(records:List<JSONObject>,version:Long,current:List<JSONObject>,sparseRoot:String?,scopeIds:Set<String>,
-        authors:SyncV2Authors, diagnosticStage: String):SyncV2Projection.WireIndex {
+        authors:SyncV2Authors, diagnosticStage: String):ChoiceWireIndex {
         val objects = SyncV2ChoiceDiagnostics.at(diagnosticStage, reason = "spool_open_failed") { SyncV2Spool(db) }
         val refs=mutableListOf<JSONObject>();val rows=mutableListOf<JSONObject>();val noteMetadata=mutableMapOf<String,JSONObject>();val reservations=mutableListOf<AutoCloseable>()
         var diagnosticMeta: JSONObject? = null
@@ -611,9 +617,11 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         }
         diagnosticMeta = null
         val readCache=mutableMapOf<String,ByteArray>() // tree pages only
-        val edit=if(sparseRoot==null)null else SyncV2Index.edit(identity.scope,sparseRoot,scopeIds.associateWith{entity->rows.firstOrNull{it.getString("entityKey")==entity}}){oid->readCache.getOrPut(oid){projection.accountObject(oid)}}
+        val rowsByEntity = buildMap { for (row in rows) putIfAbsent(row.getString("entityKey"), row) }
+        val edit=if(sparseRoot==null)null else SyncV2Index.edit(identity.scope,sparseRoot,scopeIds.associateWith{rowsByEntity[it]}){oid->readCache.getOrPut(oid){projection.accountObject(oid)}}
         val tree=edit?.tree?:SyncV2Index.build(identity.scope,rows);objects.putAll(tree.objects)
-        return SyncV2Projection.WireIndex(tree,objects,refs,if(sparseRoot==null)objects.keys.intersect(currentObjects.keys)else reused,edit?.retired?:emptySet(),noteMetadata,reservations)
+        val wire = SyncV2Projection.WireIndex(tree,objects,refs,if(sparseRoot==null)objects.keys.intersect(currentObjects.keys)else reused,edit?.retired?:emptySet(),noteMetadata,reservations)
+        return ChoiceWireIndex(wire, objects, if (sparseRoot == null) rowsByEntity else rowsByEntity.filterKeys { it in scopeIds })
         } catch (e: Throwable) {
             reservations.forEach { it.close() }
             objects.close()
@@ -832,42 +840,41 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                 .put("heldOriginalBaselines",projection.heldBaselines(held,remote.indexRows()))
         }
         if(plan.root!=null)action.put("sparseBaseRoot",plan.root).put("sparseIds",JSONArray(plan.scopeIds.sorted()))
-        val index=if(choice=="cloud")null else wireIndex(target,keyVersion,remote,plan.root,plan.scopeIds,context.authors, "stageChoice.wireIndex")
-        try {
-            if (index != null && plan.root != null) action.put("retiredTrees", JSONArray(index.retiredTrees.sorted()))
-            val objects = SyncV2ChoiceDiagnostics.at("stageChoice.spool", reason = "spool_open_failed") { SyncV2Spool(db) }
-            objects.use {
-                SyncV2ChoiceDiagnostics.at("stageChoice.spool", reason = "spool_write_failed") {
-                    if (index != null) objects.putAll(index.objects.selectObjects { it !in index.reused })
-                }
-                if (index == null) {
-                    action.put("request", JSONObject().put("requestId", requestId).put("choiceId", requestId)
-                        .put("expectedAccountRevision", c.accountRevision).put("expectedRollbackGeneration", c.generation)
-                        .put("selectedLocalChangeRevision", c.localChangeRevision))
-                } else {
-                    SyncV2ChoiceDiagnostics.at("stageChoice.publication") {
-                        publication(action, c, context, index, objects,
-                            if (choice == "local") "resolve-local" else "resolve-merge", null, writerState)
-                    }
-                }
-                val publishTarget = if (index == null) emptyList() else target.mapRows { record ->
-                    val meta = record.getJSONObject("meta")
-                    val entity = meta.getString("entityKey")
-                    val indexed = SyncV2ChoiceDiagnostics.at("stageChoice.indexFind", meta, "index_lookup_failed") {
-                        SyncV2Index.find(identity.scope, index.tree.root, entity) { oid ->
-                            index.objects[oid] ?: projection.accountObject(oid)
-                        } ?: SyncV2Codec.fail("closure_incomplete")
-                    }
-                    record.put("row", indexed)
-                    index.noteMetadata[entity]?.let { metadata -> for (key in metadata.keys()) record.put(key, metadata.get(key)) }
-                    record
-                }
-                SyncV2ChoiceDiagnostics.at("stageChoice.stage") {
-                    stage(c, action, publishTarget, objects, bundles, true, captured, writerState)
-                }
+        if (choice == "cloud") {
+            action.put("request", JSONObject().put("requestId", requestId).put("choiceId", requestId)
+                .put("expectedAccountRevision", c.accountRevision).put("expectedRollbackGeneration", c.generation)
+                .put("selectedLocalChangeRevision", c.localChangeRevision))
+            SyncV2ChoiceDiagnostics.at("stageChoice.stage") {
+                stage(c, action, emptyList(), emptyMap(), bundles, true, captured, writerState)
             }
-        } finally {
-            index?.close()
+            return
+        }
+        wireIndex(target,keyVersion,remote,plan.root,plan.scopeIds,context.authors, "stageChoice.wireIndex").use { built ->
+            val index = built.wire
+            if (plan.root != null) action.put("retiredTrees", JSONArray(index.retiredTrees.sorted()))
+            SyncV2ChoiceDiagnostics.at("stageChoice.publication") {
+                publication(action, c, context, index, built.spool,
+                    if (choice == "local") "resolve-local" else "resolve-merge", null, writerState)
+            }
+            val publishTarget = target.mapRows { record ->
+                val meta = record.getJSONObject("meta")
+                val entity = meta.getString("entityKey")
+                // Rows passed to the canonical builder or sparse edit are already in memory.
+                // An untouched sparse row must still come from the authenticated tree.
+                val indexed = built.rows[entity] ?: SyncV2ChoiceDiagnostics.at("stageChoice.indexFind", meta, "index_lookup_failed") {
+                    SyncV2Index.find(identity.scope, index.tree.root, entity) { oid ->
+                        index.objects[oid] ?: projection.accountObject(oid)
+                    } ?: SyncV2Codec.fail("closure_incomplete")
+                }
+                record.put("row", indexed)
+                index.noteMetadata[entity]?.let { metadata -> for (key in metadata.keys()) record.put(key, metadata.get(key)) }
+                record
+            }
+            val commitOid = action.getJSONObject("request").getJSONObject("account").getJSONObject("body").getString("newCommitOid")
+            val objects = index.objects.selectObjects { it !in index.reused || it == commitOid }
+            SyncV2ChoiceDiagnostics.at("stageChoice.stage") {
+                stage(c, action, publishTarget, objects, bundles, true, captured, writerState)
+            }
         }
     }
     fun rollback(capture:ChoiceCapture,targetOid:String):JSONObject {
@@ -924,14 +931,14 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                 val identical=if(role=="target" && value!=null && old!=null)same(snapshotRow(value,"capture"),snapshotRow(old,"capture"))else same(value,old)
                 if(!identical)prepared["$role/$entity"]=projection.accountSeal("row",if(value==null)JSONObject().put("removed",true)else JSONObject().put("record",value))
             }
-            prepared["$role/@manifest"]=projection.accountSeal("row",JSONObject().put("count",wanted.size).put("sha256",snapshotHash(input.mapRows{snapshotRow(it,role)})).put("baselineRequestId",action.getString("baselineRequestId")))
+            prepared["$role/@manifest"]=projection.accountSeal("row",JSONObject().put("count",wanted.size).put("sha256",syncV2SnapshotHash(input.mapRows{snapshotRow(it,role)})).put("baselineRequestId",action.getString("baselineRequestId")))
         }
         fault("before-action-stage")
         val write = { st: SyncV2Projection.State ->
             projection.accountCheck(st,c,pending);if(!st.body.isNull("pendingAccountAction") || !st.body.isNull("pendingPublish"))SyncV2Codec.fail("choice_pending")
             val id=action.getString("id");action.put("actorDeviceId",signer.deviceId).put("publicationAttempted",false)
-            for((oid,bytes)in objects)db.execSQL("INSERT INTO syncv2_p5_objects VALUES(?,?,?,?)",arrayOf(scope,id,oid,bytes))
-            for((key,value)in prepared)db.execSQL("INSERT INTO syncv2_p5_rows VALUES(?,?,?,?)",arrayOf(scope,id,key,value))
+            insertSyncV2StagedRows(db, "syncv2_p5_objects", scope, id, objects)
+            insertSyncV2StagedRows(db, "syncv2_p5_rows", scope, id, prepared)
             action.put("recoveryCount",bundles.size)
             for((index,bundle)in bundles.withIndex()) {
                 val suffix=if(index==0)""else"-$index"
@@ -969,15 +976,6 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         for(key in listOf(SyncV2NoteWiring.ISOLATED_KEY,SyncV2NoteWiring.SEGMENTS_KEY,SyncV2NoteWiring.REFS_MAPS_KEY,SyncV2NoteWiring.REVISION_KEY))if(row.has(key))out.put(key,row.get(key))
         if(role=="target" && row.has("row"))out.put("row",row.getJSONObject("row"))
     }
-    private fun snapshotHash(rows:List<JSONObject>):String {
-        // Hash the canonical array without allocating an additional whole-library string.
-        val digest=java.security.MessageDigest.getInstance("SHA-256");digest.update('['.code.toByte())
-        for((index,row)in rows.indices.sortedBy{rows[it].getJSONObject("meta").getString("entityKey")}.mapRows{rows[it]}.withIndex()) {
-            if(index!=0)digest.update(','.code.toByte())
-            digest.update(SyncV2Codec.utf8(SyncV2LocalJson.canonical(row)))
-        }
-        digest.update(']'.code.toByte());return SyncV2Codec.hex(digest.digest())
-    }
     private fun stagedRows(id:String,role:String="target",expand:Boolean=false):List<JSONObject> {
         val entries=rowMap()
         val keys=db.controlQuery("SELECT entity_key FROM syncv2_p5_rows WHERE scope=? AND action_id=? ORDER BY entity_key",arrayOf(scope,id)).use{c->buildList{while(c.moveToNext())add(c.getString(0))}}
@@ -1007,7 +1005,7 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
             for(row in indexed){val entity=row.getString("entityKey");result[entity]=result.getValue(entity).put("row",row)}
         }
         val rows=result.keys.sorted().mapRows{result.getValue(it)}
-        if(rows.size!=manifest.getInt("count") || snapshotHash(rows)!=manifest.getString("sha256"))SyncV2Codec.fail("hash_mismatch")
+        if(rows.size!=manifest.getInt("count") || syncV2SnapshotHash(rows)!=manifest.getString("sha256"))SyncV2Codec.fail("hash_mismatch")
         if(sparse && role=="target") {
             val objects=stagedObjects(id);val root=pending.getJSONObject("envelope").getJSONObject("body").getString("treeRoot");val cache=mutableMapOf<String,ByteArray>()
             for(record in rows){val indexed=SyncV2Index.find(identity.scope,root,record.getJSONObject("meta").getString("entityKey")){oid->objects[oid]?:cache.getOrPut(oid){runCatching{projection.accountObject(oid)}.getOrElse{client.raw(oid)}}};if(!same(indexed,record.getJSONObject("row")))SyncV2Codec.fail("hash_mismatch")}

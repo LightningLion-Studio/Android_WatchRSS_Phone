@@ -27,7 +27,19 @@ internal object SyncV2ChoiceDiagnostics {
         val prefix = meta?.optString("entityKey")?.takeIf(entityKey::matches)?.take(8) ?: "-"
         val missing = (error as? SyncV2CloudError)?.details?.optJSONArray("missing")?.length()
         val occurrences = count ?: if (meta != null) 1 else missing ?: 0
-        Log.w(TAG, "stage=$stage code=$code kind=$kind reason=$reason entityKeyPrefix=$prefix count=$occurrences")
+        val status = (error as? SyncV2CloudError)?.httpStatus?.takeIf { it in 100..599 }?.toString() ?: "-"
+        val failure = when (error) {
+            is SyncV2CloudError -> "cloud_error"
+            is java.net.SocketTimeoutException -> "socket_timeout"
+            is java.net.UnknownHostException -> "dns_error"
+            is javax.net.ssl.SSLException -> "tls_error"
+            is java.net.SocketException -> "socket_error"
+            is java.io.InterruptedIOException -> "interrupted_io"
+            is java.io.IOException -> "io_error"
+            is SyncV2ProtocolError -> "protocol_error"
+            else -> "other"
+        }
+        Log.w(TAG, "stage=$stage code=$code kind=$kind reason=$reason entityKeyPrefix=$prefix count=$occurrences httpStatus=$status failure=$failure")
     }
 
     inline fun <T> at(stage: String, meta: JSONObject? = null, reason: String = "operation_failed", work: () -> T): T =

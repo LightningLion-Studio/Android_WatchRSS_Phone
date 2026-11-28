@@ -37,7 +37,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.lightningstudio.watchrss.phone.syncv2.syncV2ErrorCode
-import com.lightningstudio.watchrss.phone.syncv2.SyncV2ChoiceDiagnostics
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneUiPort
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2UiState
 import kotlinx.coroutines.CancellationException
@@ -74,13 +73,13 @@ internal fun SyncV2Section(service: PhoneCloudSyncService, userId: String) {
     val port by service.syncV2UiPort.collectAsState()
     val live = port ?: return
     val state by live.state.collectAsState()
+    if (!state.enabled) return
     val notices = SyncV2View.notices(state)
-    if (notices.isEmpty()) return
     val alive = rememberAlive()
     var target by remember(live) { mutableStateOf<SyncV2View.Target?>(null) }
     var retrying by remember(live) { mutableStateOf(false) }
 
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    if (notices.isNotEmpty()) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         notices.forEach { notice ->
             val accent = when (notice.tone) {
                 SyncV2View.Tone.ATTENTION -> MaterialTheme.colorScheme.tertiary
@@ -105,7 +104,12 @@ internal fun SyncV2Section(service: PhoneCloudSyncService, userId: String) {
                     }
                     Spacer(Modifier.width(12.dp))
                     when {
-                        notice.target != null -> FilledTonalButton(onClick = { target = notice.target }) { Text(notice.openLabel ?: "查看") }
+                        notice.target != null -> FilledTonalButton(onClick = {
+                            val current = live.state.value
+                            if (notice.target != SyncV2View.Target.CHOICE || (!current.applyingChoice && current.publication == null)) {
+                                target = notice.target
+                            }
+                        }) { Text(notice.openLabel ?: "查看") }
                         notice.retry != null -> OutlinedButton(enabled = !retrying, onClick = {
                             retrying = true
                             launchAction(alive, { live.syncNow() }) { retrying = false } // The state carries any error code.
@@ -118,8 +122,7 @@ internal fun SyncV2Section(service: PhoneCloudSyncService, userId: String) {
 
     when (target) {
         SyncV2View.Target.CHOICE -> ChoiceDialog(live, state, onClose = { target = null }, onApplied = {
-            target = null
-            launchAction(alive, { service.restoreCurrentLibrary(expectedUserId = userId) }) { }
+            service.restoreCurrentLibrary(expectedUserId = userId)
         })
         SyncV2View.Target.UNOPENABLE -> UnopenableDialog(state) { target = null }
         SyncV2View.Target.RECOVERY -> RecoveryDialog(live, state) { target = null }
@@ -164,10 +167,7 @@ private fun rememberAlive(): Alive {
     return alive
 }
 
-/**
- * Port calls run here, not in a dialog scope: leaving a dialog must neither cancel a
- * started choice nor drop the close of a preview the dialog still owned.
- */
+/** Let non-choice actions finish when their dialog leaves composition. */
 private val syncV2ActionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
 private fun <T> launchAction(alive: Alive, work: suspend () -> T, done: (Result<T>) -> Unit) {
@@ -177,65 +177,34 @@ private fun <T> launchAction(alive: Alive, work: suspend () -> T, done: (Result<
     }
 }
 
-private fun closeQuietly(port: SyncV2PhoneUiPort, preview: SyncV2PhoneUiPort.ChoicePreview) {
-    syncV2ActionScope.launch { try { port.closeChoice(preview) } catch (e: CancellationException) { throw e } catch (_: Throwable) { } }
-}
+private data class ChoiceConfirmation(val option: SyncV2View.Option, val summary: SyncV2UiState.Choice?)
 
 @Composable
-private fun ChoiceDialog(port: SyncV2PhoneUiPort, state: SyncV2UiState, onClose: () -> Unit, onApplied: () -> Unit) {
-    val alive = rememberAlive()
-    var preview by remember { mutableStateOf<SyncV2PhoneUiPort.ChoicePreview?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var pending by remember { mutableStateOf<SyncV2View.Option?>(null) }
-    var reload by remember { mutableStateOf(0) }
+private fun ChoiceDialog(port: SyncV2PhoneUiPort, state: SyncV2UiState, onClose: () -> Unit,
+    onApplied: suspend () -> Unit) {
+    var session by remember(port) { mutableStateOf<SyncV2PhoneUiPort.ChoiceSession?>(null) }
+    var preview by remember(port) { mutableStateOf<SyncV2PhoneUiPort.ChoicePreview?>(null) }
+    var error by remember(port) { mutableStateOf<String?>(null) }
+    var pending by remember(port) { mutableStateOf<ChoiceConfirmation?>(null) }
 
-    // The dialog owns at most one preview; leaving for any reason closes it.
-    DisposableEffect(port) { onDispose { preview?.let { closeQuietly(port, it) }; preview = null } }
-    DisposableEffect(reload) {
-        error = null
-        var opened = true
-        syncV2ActionScope.launch {
-            val result = try { Result.success(port.openChoice()) } catch (e: CancellationException) { throw e } catch (e: Throwable) { Result.failure(e) }
-            result.onSuccess { p -> if (alive.value && opened) preview = p else closeQuietly(port, p) }
-                .onFailure { e ->
-                    SyncV2ChoiceDiagnostics.warn("ChoiceDialog.open", e)
-                    if (alive.value && opened) error = SyncV2View.errorText(codeOf(e))
-                }
-        }
-        onDispose { opened = false }
+    DisposableEffect(port) {
+        val opened = port.beginChoice()
+        session = opened
+        onDispose { opened?.close() }
     }
-    fun choose(option: SyncV2View.Option) {
-        val p = preview ?: return
-        preview = null // The choice consumes the preview; failure closes it below.
-        busy = true
-        launchAction(alive, {
-            try { when (option.key) { "cloud" -> port.chooseCloud(p); "local" -> port.chooseLocal(p); else -> port.chooseMerge(p) } }
-            catch (e: CancellationException) { throw e } catch (e: Throwable) {
-                SyncV2ChoiceDiagnostics.warn("ChoiceDialog.choose", e)
-                closeQuietly(port, p)
-                throw e
-            }
-        }) { result ->
-            busy = false
-            result.onSuccess { onApplied() }.onFailure { e ->
-                val code = codeOf(e)
-                error = SyncV2View.errorText(code)
-                if (code == "choice_stale") reload++
-            }
-        }
+    LaunchedEffect(session) {
+        session?.awaitPreview()?.onSuccess { preview = it }
+            ?.onFailure { error = SyncV2View.errorText(codeOf(it)) }
     }
 
     val title = if (state.choice?.kind == "rollback") "云端已回到较早版本" else "需要选择保留哪一份"
     SubViewDialog(title, onClose, error) {
         Text("选择前不会上传。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        val p = preview
-        if (busy) CloudLoadingRow("正在应用你的选择…")
-        if (p == null) { if (error == null && !busy) CloudLoadingRow("正在比较两边的修改…"); return@SubViewDialog }
-        SyncV2View.options(p, state.keepDiscardedLocalChanges7Days).forEach { option ->
+        val details = preview
+        SyncV2View.options(state, details).forEach { option ->
             OutlinedCard(
-                modifier = Modifier.fillMaxWidth().clickable(enabled = option.enabled && !busy) {
-                    if (option.confirmTitle != null) pending = option else choose(option)
+                modifier = Modifier.fillMaxWidth().clickable(enabled = option.enabled && !state.applyingChoice) {
+                    pending = ChoiceConfirmation(option, state.choice.takeIf { details == null })
                 },
                 colors = CardDefaults.outlinedCardColors()
             ) {
@@ -246,12 +215,21 @@ private fun ChoiceDialog(port: SyncV2PhoneUiPort, state: SyncV2UiState, onClose:
                 }
             }
         }
-        PreviewList("本机的修改", p.local, p.localMore)
-        PreviewList("云端的修改", p.cloud, p.cloudMore)
+        if (details != null) {
+            PreviewList("本机的修改", details.local, details.localMore)
+            PreviewList("云端的修改", details.cloud, details.cloudMore)
+        } else if (error == null) {
+            CloudLoadingRow("具体的修改比较正在加载中…")
+        }
     }
-    pending?.let { option ->
-        ConfirmDialog(option.confirmTitle!!, option.confirmText!!, option.label,
-            onConfirm = { pending = null; choose(option) }, onDismiss = { pending = null })
+    pending?.let { confirmation ->
+        val option = confirmation.option
+        ConfirmDialog(option.confirmTitle, option.confirmText, option.label,
+            onConfirm = {
+                pending = null
+                if (session?.submit(option.key, confirmation.summary, onApplied) == true) onClose()
+            },
+            onDismiss = { pending = null })
     }
 }
 

@@ -88,6 +88,8 @@ class SyncV2P6ProductTest {
         val headRequests = java.util.concurrent.CopyOnWriteArrayList<RecordedRequest>()
         var blockBodyList = false
         var publishes=0;var acks=0;var inits=0;var queries=0;var dropPublish=false;var failQuery=false
+        @Volatile var choiceError: String? = null
+        val choiceRequests = java.util.concurrent.CopyOnWriteArrayList<String>()
         var block:String?=null;val entered=CountDownLatch(1);val unblock=CountDownLatch(1)
         var concurrentWinner:SyncV2RepoBootstrap.Candidate?=null
         fun scope()=descriptor!!.getJSONObject("body").getJSONObject("scope")
@@ -177,6 +179,8 @@ class SyncV2P6ProductTest {
                             return response(result)}
                         route=="choices/cloud" -> {
                             val selection = body()
+                            choiceRequests.add(selection.getString("requestId"))
+                            choiceError?.let { return error(it) }
                             if (selection.getString("expectedAccountRevision") != account.getString("revision") ||
                                 selection.getString("expectedRollbackGeneration") != account.getString("rollbackGeneration")
                             ) return error("choice_stale")
@@ -1060,6 +1064,128 @@ class SyncV2P6ProductTest {
                 assertEquals(waiting + 2, entry.bootstraps)
                 assertNull(server.headRequests.last().getHeader("If-None-Match"))
                 assertEquals(CloudSyncPhase.COMPLETE, entry.service.state.value.phase)
+            } }
+        }
+    }
+
+    @Test fun confirmedChoiceWaitsForOnePreviewAfterDialogCloses() = runBlocking {
+        Server().use { server ->
+            Host(server, "background-writer").use { host -> ServiceEntry(host).use { entry ->
+                host.note("cloud copy")
+                assertTrue(entry.service.syncNow().completed)
+            } }
+            Host(server, "background-reader").use { host -> ServiceEntry(host).use { entry ->
+                host.note("local copy")
+                assertEquals("pending_choice", entry.service.restoreCurrentLibrary().outcome?.errorCode)
+                val port = requireNotNull(host.product.uiPort.value)
+                val sql = host.room.openHelper.writableDatabase
+                fun spools() = syncV2SpoolDirectory(sql).listFiles().orEmpty().count { it.name.startsWith("syncv2-spool-") }
+                val initialSpools = spools()
+
+                // Stop the product before preview can start. The dialog can still submit and close.
+                val entered = CountDownLatch(1)
+                val resumePreview = CountDownLatch(1)
+                val blocker = launch(Dispatchers.Default) {
+                    host.product.action(port, refresh = false) {
+                        entered.countDown()
+                        check(resumePreview.await(10, TimeUnit.SECONDS))
+                    }
+                }
+                try {
+                    assertTrue(entered.await(10, TimeUnit.SECONDS))
+                    requireNotNull(port.beginChoice()).also { dismissed ->
+                        dismissed.close()
+                        assertFalse(dismissed.submit("cloud") { error("dismissed choice was applied") })
+                        assertTrue(withTimeoutOrNull(100) { dismissed.awaitPreview() } == null)
+                        resumePreview.countDown()
+                        assertTrue(withTimeout(10_000) { dismissed.awaitPreview() }.isSuccess)
+                    }
+                    withTimeout(10_000) { while (spools() != initialSpools) delay(10) }
+                    assertFalse(port.state.value.applyingChoice)
+                    assertEquals(0, server.choiceRequests.size)
+                } finally {
+                    resumePreview.countDown()
+                    blocker.join()
+                }
+
+                val blocked = CountDownLatch(1)
+                val startChoice = CountDownLatch(1)
+                val secondBlocker = launch(Dispatchers.Default) {
+                    host.product.action(port, refresh = false) {
+                        blocked.countDown()
+                        check(startChoice.await(10, TimeUnit.SECONDS))
+                    }
+                }
+                try {
+                    assertTrue(blocked.await(10, TimeUnit.SECONDS))
+                    server.block = "choices/cloud"
+                    val session = requireNotNull(port.beginChoice())
+                    val applied = CompletableDeferred<Unit>()
+                    assertTrue(session.submit("cloud", port.state.value.choice) { applied.complete(Unit) })
+                    session.close()
+                    assertTrue(port.state.value.applyingChoice)
+                    assertNull(port.beginChoice())
+                    assertFalse(session.submit("cloud") { error("duplicate choice was applied") })
+                    startChoice.countDown()
+                    val opened = withTimeout(10_000) { session.awaitPreview().getOrThrow() }
+                    assertSame(opened, session.awaitPreview().getOrThrow())
+                    assertTrue(server.entered.await(10, TimeUnit.SECONDS))
+                    assertTrue(port.state.value.applyingChoice)
+                    assertEquals("local copy", host.text())
+                    server.unblock.countDown()
+                    withTimeout(10_000) {
+                        applied.await()
+                        port.state.first { !it.applyingChoice }
+                    }
+                    assertEquals(1, server.choiceRequests.size)
+                    assertEquals("cloud copy", host.text())
+                    assertNull(port.state.value.choice)
+                    assertEquals(initialSpools, spools())
+                } finally {
+                    startChoice.countDown()
+                    server.unblock.countDown()
+                    secondBlocker.join()
+                }
+            } }
+        }
+    }
+
+    @Test fun backgroundChoiceFailureRetainsStagedRequestForRetry() = runBlocking {
+        Server().use { server ->
+            Host(server, "failed-choice-writer").use { host -> ServiceEntry(host).use { entry ->
+                host.note("cloud copy")
+                assertTrue(entry.service.syncNow().completed)
+            } }
+            Host(server, "failed-choice-reader").use { host -> ServiceEntry(host).use { entry ->
+                host.note("local copy")
+                assertEquals("pending_choice", entry.service.restoreCurrentLibrary().outcome?.errorCode)
+                val port = requireNotNull(host.product.uiPort.value)
+                val original = requireNotNull(port.state.value.choice)
+                requireNotNull(port.beginChoice()).use { session ->
+                    assertTrue(session.submit("cloud", original.copy(localChanges = original.localChanges + 1)) {
+                        error("obsolete choice was applied")
+                    })
+                }
+                val stale = withTimeout(10_000) { port.state.first { !it.applyingChoice && it.phase == "error" } }
+                assertEquals("choice_stale", stale.errorCode)
+                assertNotNull(stale.choice)
+                assertEquals(0, server.choiceRequests.size)
+
+                server.choiceError = "temporarily_unavailable"
+                requireNotNull(port.beginChoice()).use { session ->
+                    assertTrue(session.submit("cloud") { error("failed choice was applied") })
+                }
+                val failed = withTimeout(10_000) { port.state.first { !it.applyingChoice && it.phase == "error" } }
+                assertEquals("temporarily_unavailable", failed.errorCode)
+                assertNotNull(failed.publication)
+                assertNull(failed.choice)
+                assertEquals("local copy", host.text())
+                server.choiceError = null
+                port.syncNow()
+                assertEquals("cloud copy", host.text())
+                assertNull(port.state.value.publication)
+                assertEquals(2, server.choiceRequests.size)
+                assertEquals(1, server.choiceRequests.distinct().size)
             } }
         }
     }

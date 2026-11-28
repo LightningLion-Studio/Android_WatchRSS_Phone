@@ -497,6 +497,8 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
                     suspend fun resume() = budget.exclude {
                         SyncV2CloudClient.runCancellable {
                             // Refresh would invalidate the captured state version before resume.
+                            // A restart has not authenticated this HTTP client's capabilities yet.
+                            client.ensureCapabilities()
                             if (time.now() == null) client.checkpoint()
                             actions.resume()
                         }

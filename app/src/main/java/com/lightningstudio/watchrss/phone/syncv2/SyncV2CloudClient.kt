@@ -71,7 +71,7 @@ internal class SyncV2CloudClient(
     }
     internal fun bodyUploadContext() = executionDeadline.asContextElement() + roundCancellation.asContextElement()
 
-    private var capabilitiesChecked=false
+    @Volatile private var capabilitiesChecked=false
     private var contentWrite=false
     private val owner: List<String>
     init {
@@ -264,6 +264,7 @@ internal class SyncV2CloudClient(
     fun contentWriteAllowed():Boolean=contentWrite
     fun noteSegmentsRead()=noteSegmentsLocal&&serverNoteSegments
     fun noteSegmentsWrite()=noteSegmentsRead()&&serverNoteSegmentsFlag
+    fun ensureCapabilities() { if (!capabilitiesChecked) capabilities() }
     fun capabilities() = get("capabilities").also {
         if(SyncV2Wire.uint(it,"minVersion",4294967295)>2 || SyncV2Wire.uint(it,"maxVersion",4294967295)<2)throw SyncV2CloudError("upgrade_required")
         val announced=SyncV2Wire.features(it.getJSONArray("features"))

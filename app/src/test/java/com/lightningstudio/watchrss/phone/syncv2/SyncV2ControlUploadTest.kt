@@ -351,4 +351,48 @@ class SyncV2ControlUploadTest {
             assertTrue(live.f.putOids.isEmpty())
         }
     }
+
+    @Test fun coldStartResumeAuthenticatesCapabilitiesBeforeUploading() = SyncV2P5Fixture().use { live ->
+        stageLocal(live, "action-staged")
+        val capabilitiesCalls = AtomicInteger()
+        live.uploadHook = { route ->
+            when (route) {
+                "capabilities" -> { capabilitiesCalls.incrementAndGet(); null }
+                "checkpoint" -> live.f.response(
+                    live.f.signer.signed(
+                        "wrss.sync.v2/checkpoint-sign",
+                        live.window().apply {
+                            remove("version")
+                            put("checkpointId", "33".repeat(16))
+                            put("issuedAtMillis", live.f.now)
+                            put("expiresAtMillis", live.f.now + 120_000)
+                            put("historyFloorMillis", 0)
+                        }
+                    ).put("version", 2).put("scope", live.identity.scope)
+                )
+                else -> null
+            }
+        }
+        val freshClient = live.f.client()
+        val unauth = assertThrows(SyncV2ProtocolError::class.java) { freshClient.checkpoint(live.f.now) }
+        assertEquals("authentication_required", unauth.code)
+        assertEquals(0, capabilitiesCalls.get())
+
+        freshClient.ensureCapabilities()
+        assertEquals(1, capabilitiesCalls.get())
+        live.f.now += 1_000
+        freshClient.checkpoint(live.f.now)
+        freshClient.ensureCapabilities()
+        assertEquals(1, capabilitiesCalls.get())
+
+        val resumed = SyncV2AccountActions(
+            freshClient, live.identity, live.projection, live.f.signer, { live.key },
+            { it == "synthetic-phone" }, live.root, true, { live.f.now }, 32L * 1024 * 1024
+        )
+        resumed.use { actions ->
+            actions.resume()
+        }
+        assertTrue(live.projection.state().body.isNull("pendingAccountAction"))
+        assertEquals("offline\nline\n", live.text())
+    }
 }

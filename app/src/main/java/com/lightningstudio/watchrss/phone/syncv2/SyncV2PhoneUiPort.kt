@@ -85,7 +85,7 @@ internal class SyncV2PhoneUiPort(private val product:SyncV2PhoneProduct,private 
             JSONObject().put("placeholder",row==null || row.isNull("recipeOid")).put("reason",if(row==null || row.isNull("recipeOid"))"body_not_synced"else JSONObject.NULL).put("keepLocalBody",true)
         }
     }
-    suspend fun syncNow() = product.action(this) {
+    suspend fun syncNow() = product.withRuntimeAction(this) {
         if (it.bodies == null || !it.contentEnabled) gate("any")
         _state.update { state -> state.copy(phase = "syncing") }
         try {
@@ -94,6 +94,7 @@ internal class SyncV2PhoneUiPort(private val product:SyncV2PhoneProduct,private 
             if (error !is CancellationException) refreshAfterChoiceFailure()
             throw error
         }
+        SyncV2CloudClient.runCancellable { refresh() }
     }
     suspend fun openChoice(): ChoicePreview = product.action(this, refresh = false, reportFailure = false) {
         gate("choice")

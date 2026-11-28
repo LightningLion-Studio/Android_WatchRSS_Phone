@@ -24,6 +24,8 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
+internal const val SYNC_V2_HAVE_WANT_MAX_OBJECTS = 512
+
 internal class SyncV2CloudError(val code: String, val retryable: Boolean = false, val retryAfterMillis: Long? = null, val details:JSONObject = JSONObject(), val httpStatus: Int? = null) : IOException(code) {
     val display: String get() = when(code) {
         "upgrade_required", "unsupported_feature" -> "云资料格式需要升级"
@@ -284,7 +286,7 @@ internal class SyncV2CloudClient(
     fun haveWant(window:String,oids:List<String>)=post("objects/have-want",JSONObject().put("windowId",window).put("oids",JSONArray(oids)))
     /** Exact authenticated status is current progress. A reserve replay is only an identity receipt. */
     fun verifiedHaveWant(window:String,objects:List<Pair<String,Int>>,now:Long):Map<String,JSONObject> {
-        if(objects.size !in 1..64 || objects.map{it.first}.distinct().size!=objects.size)SyncV2Codec.fail("invalid_schema")
+        if(objects.size !in 1..SYNC_V2_HAVE_WANT_MAX_OBJECTS || objects.map{it.first}.distinct().size!=objects.size)SyncV2Codec.fail("invalid_schema")
         val sorted=objects.sortedBy{it.first}
         for((oid,total)in sorted){SyncV2Wire.oid(oid);if(total !in 1..266264)SyncV2Codec.fail("invalid_schema")}
         val response=haveWant(window,sorted.map{it.first})

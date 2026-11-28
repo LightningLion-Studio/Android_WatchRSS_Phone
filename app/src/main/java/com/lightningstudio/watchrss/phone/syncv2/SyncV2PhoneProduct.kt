@@ -12,6 +12,7 @@ import com.lightningstudio.watchrss.phone.data.local.ArticleContentStore
 import com.lightningstudio.watchrss.phone.data.local.FileArticleContentStore
 import com.lightningstudio.watchrss.phone.data.local.hasReadableArticleBody
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
+import com.lightningstudio.watchrss.phone.network.CloudHttpDeadline
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -20,10 +21,47 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
 import java.io.File
 import java.io.InterruptedIOException
+import java.util.concurrent.TimeUnit
+
+/** One cumulative budget for ordinary sync work, excluding a staged account action. */
+internal class SyncV2RoundBudget(millis: Long) {
+    private var deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis)
+
+    fun remaining(): Long {
+        val nanos = deadline - System.nanoTime()
+        if (nanos <= 0) throw SyncV2CloudError("sync_timeout")
+        return TimeUnit.NANOSECONDS.toMillis(nanos).coerceAtLeast(1)
+    }
+
+    suspend fun <T : Any> run(work: suspend () -> T): T {
+        val millis = remaining()
+        val httpDeadline = CloudHttpDeadline.after(millis)
+        try {
+            val result = withTimeoutOrNull(millis) { withContext(httpDeadline) { work() } }
+                ?: throw SyncV2CloudError("sync_timeout")
+            remaining()
+            return result
+        } catch (error: InterruptedIOException) {
+            if (httpDeadline.expired()) throw SyncV2CloudError("sync_timeout")
+            remaining()
+            throw error
+        }
+    }
+
+    suspend fun <T> exclude(work: suspend () -> T): T {
+        val started = System.nanoTime()
+        try {
+            return work()
+        } finally {
+            deadline += System.nanoTime() - started
+        }
+    }
+}
 
 private const val MAX_ARTICLE_MARKER_BYTES = 256
 
@@ -161,72 +199,83 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
         manual: Boolean = false,
         restoreCurrent: Boolean = false,
         expectedUserId: String? = null,
-        initializeOnly: Boolean = false
+        initializeOnly: Boolean = false,
+        roundBudget: SyncV2RoundBudget? = null
     ): Result = withContext(Dispatchers.IO) {
         if(!enabled() || syncV2==null) {
             release()
             return@withContext Result(false,if(!enabled())"feature_disabled"else"not_announced")
         }
-        val context = kotlin.coroutines.coroutineContext
+        val lockOwner = Any()
         try {
-            mutex.withLock {
-                SyncV2CloudClient.runCancellable {
-                    syncLocked(syncV2, manual, restoreCurrent, expectedUserId, initializeOnly, context::ensureActive)
-                }
-            }
+            if (roundBudget == null) mutex.lock(lockOwner) else roundBudget.run { mutex.lock(lockOwner) }
+            syncLocked(syncV2, manual, restoreCurrent, expectedUserId, initializeOnly, roundBudget)
         } catch(error:SyncV2CloudError) {
             // A closed v2 gate pauses this round without entering the retired legacy lane.
             if(error.code!="feature_disabled")throw error
             _uiPort.value?.disabled()
             Result(false,"feature_disabled")
+        } finally {
+            if (mutex.holdsLock(lockOwner)) mutex.unlock(lockOwner)
         }
     }
 
-    private fun syncLocked(
-        syncV2: JSONObject, manual: Boolean, restoreCurrent: Boolean, expectedUserId: String?, initializeOnly: Boolean, checkActive: () -> Unit
+    private suspend fun syncLocked(
+        syncV2: JSONObject, manual: Boolean, restoreCurrent: Boolean, expectedUserId: String?,
+        initializeOnly: Boolean, roundBudget: SyncV2RoundBudget?
     ): Result {
-        val account=current()?:SyncV2Codec.fail("authentication_required")
-        if (expectedUserId != null && account.userId != expectedUserId) {
-            SyncV2Codec.fail("authentication_required")
-        }
-        val old=runtime
-        if(old!=null && old.account.owner()!=account.owner()) {
-            release()
-        }
-        announcement = JSONObject(syncV2.toString())
-        if(runtime?.serviceAnnouncement?.let{it!=SyncV2Codec.canonical(syncV2)}==true) {
-            val error=SyncV2CloudError("service_key_changed");_uiPort.value?.failed(error);throw error
-        }
-        val live=runtime?:open(account,syncV2,allowCreate=!restoreCurrent)
-        live.life.check()
-        live.life.guard {live.keys.refreshAuthenticated(keys,account.userId){verifyKeys(account,it)}}
-        live.projection.captureResetSources(checkActive)
-        if (initializeOnly) {
-            if (live.signingDeviceId() == null) {
-                // Establish authenticated time before building a new signing binding.
-                live.cloud.readCurrent()
-                live.actions.prepareSigning()
+        suspend fun prepare(): Runtime {
+            val context = kotlin.coroutines.coroutineContext
+            return SyncV2CloudClient.runCancellable {
+                val account=current()?:SyncV2Codec.fail("authentication_required")
+                if (expectedUserId != null && account.userId != expectedUserId) {
+                    SyncV2Codec.fail("authentication_required")
+                }
+                val old=runtime
+                if(old!=null && old.account.owner()!=account.owner()) {
+                    release()
+                }
+                announcement = JSONObject(syncV2.toString())
+                if(runtime?.serviceAnnouncement?.let{it!=SyncV2Codec.canonical(syncV2)}==true) {
+                    val error=SyncV2CloudError("service_key_changed");_uiPort.value?.failed(error);throw error
+                }
+                val live=runtime?:open(account,syncV2,allowCreate=!restoreCurrent)
+                live.life.check()
+                live.life.guard {live.keys.refreshAuthenticated(keys,account.userId){verifyKeys(account,it)}}
+                live.projection.captureResetSources(context::ensureActive)
+                if (initializeOnly) {
+                    if (live.signingDeviceId() == null) {
+                        // Establish authenticated time before building a new signing binding.
+                        live.cloud.readCurrent()
+                        live.actions.prepareSigning()
+                    }
+                }
+                live
             }
-            return Result(true)
         }
+        val live = if (roundBudget == null) prepare() else roundBudget.run { prepare() }
+        if (initializeOnly) return Result(true)
         return try {
-            val unchanged=live.round(manual, restoreCurrent)
-            if(unchanged)_uiPort.value?.refreshUnchanged() else _uiPort.value?.refresh()
-            val pendingBodies=live.bodyResult.pending>0 || live.bodyResult.errors.isNotEmpty() ||
-                (!unchanged && live.hasMissingImportedArticleBody(FileArticleContentStore(context)))
-            if(pendingBodies)live.invalidateBodyWatermark()
-            val state = live.projection.state().body
-            Result(
-                enabled = true,
-                awaitingChoice = !state.isNull("pendingChoice"),
-                pendingAction = !state.isNull("pendingAccountAction") ||
-                    !state.isNull("pendingAppliedAck") ||
-                    (restoreCurrent && !state.isNull("pendingPublish")),
-                pendingBodies = pendingBodies,
-                quotaBlocked = "quota_exceeded" in live.bodyResult.errors,
-                appliedHead = !state.isNull("account") && state.optJSONObject("appliedAccount")?.optString("oid") ==
-                    state.getJSONObject("account").getString("oid") && state.isNull("pendingAppliedAck")
-            )
+            val unchanged=live.round(manual, restoreCurrent, roundBudget)
+            suspend fun report() = SyncV2CloudClient.runCancellable {
+                if(unchanged)_uiPort.value?.refreshUnchanged() else _uiPort.value?.refresh()
+                val pendingBodies=live.bodyResult.pending>0 || live.bodyResult.errors.isNotEmpty() ||
+                    (!unchanged && live.hasMissingImportedArticleBody(FileArticleContentStore(context)))
+                if(pendingBodies)live.invalidateBodyWatermark()
+                val state = live.projection.state().body
+                Result(
+                    enabled = true,
+                    awaitingChoice = !state.isNull("pendingChoice"),
+                    pendingAction = !state.isNull("pendingAccountAction") ||
+                        !state.isNull("pendingAppliedAck") ||
+                        (restoreCurrent && !state.isNull("pendingPublish")),
+                    pendingBodies = pendingBodies,
+                    quotaBlocked = "quota_exceeded" in live.bodyResult.errors,
+                    appliedHead = !state.isNull("account") && state.optJSONObject("appliedAccount")?.optString("oid") ==
+                        state.getJSONObject("account").getString("oid") && state.isNull("pendingAppliedAck")
+                )
+            }
+            if (roundBudget == null) report() else roundBudget.run { report() }
         } catch(e:Throwable) {
             live.invalidateBodyWatermark()
             if (e !is CancellationException) _uiPort.value?.failed(e)
@@ -354,13 +403,19 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
         }catch(e:Throwable){life.close();if(opening===life)opening=null;throw e}
     }
     internal suspend fun <T> action(port:SyncV2PhoneUiPort, refresh: Boolean = true,
-        reportFailure: Boolean = true, run:(Runtime)->T):T=withContext(Dispatchers.IO) {
+        reportFailure: Boolean = true, run:(Runtime)->T):T =
+        withRuntimeAction(port, reportFailure) { live ->
+            SyncV2CloudClient.runCancellable { run(live).also { if (refresh) port.refresh() } }
+        }
+
+    internal suspend fun <T> withRuntimeAction(port: SyncV2PhoneUiPort, reportFailure: Boolean = true,
+        run: suspend (Runtime) -> T): T = withContext(Dispatchers.IO) {
         mutex.withLock {
             val live=runtime?:SyncV2Codec.fail("authentication_required")
             if(_uiPort.value!==port)SyncV2Codec.fail("authentication_required")
             live.life.check()
             try {
-                SyncV2CloudClient.runCancellable { run(live).also { if (refresh) port.refresh() } }
+                run(live)
             } catch (error: Throwable) {
                 if (reportFailure && error !is CancellationException) port.failed(error)
                 throw error
@@ -415,44 +470,62 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
             }
         }
 
-        fun round(manual:Boolean=false,restoreCurrent:Boolean=false):Boolean {
+        suspend fun round(
+            manual: Boolean = false,
+            restoreCurrent: Boolean = false,
+            outerBudget: SyncV2RoundBudget? = null
+        ): Boolean {
             life.check()
-            val started=android.os.SystemClock.elapsedRealtime()
-            fun remainingMillis() = 290_000L - (android.os.SystemClock.elapsedRealtime() - started)
-            fun remaining(): Long = remainingMillis().also {
-                if (it <= 0) throw SyncV2CloudError("sync_timeout")
+            val budget = SyncV2RoundBudget(290_000)
+            fun remaining(): Long = minOf(budget.remaining(), outerBudget?.remaining() ?: Long.MAX_VALUE)
+            suspend fun <T : Any> bounded(work: () -> T): T {
+                suspend fun phase() = budget.run {
+                    SyncV2CloudClient.runCancellable(work)
+                }
+                return if (outerBudget == null) phase() else outerBudget.run { phase() }
             }
+
             try {
-                val unchanged=roundWithinBudget(manual, restoreCurrent, ::remaining)
-                remaining()
-                return unchanged
+                val (priorBodies, pendingAction) = bounded {
+                    val previous = bodyWatermark()
+                    invalidateBodyWatermark()
+                    prepareRound(restoreCurrent, ::remaining)
+                    Pair(previous, !projection.state().body.isNull("pendingAccountAction"))
+                }
+                if (pendingAction) {
+                    if (restoreCurrent) return false
+                    suspend fun resume() = budget.exclude {
+                        SyncV2CloudClient.runCancellable {
+                            // Refresh would invalidate the captured state version before resume.
+                            if (time.now() == null) client.checkpoint()
+                            actions.resume()
+                        }
+                    }
+                    if (outerBudget == null) resume() else outerBudget.exclude { resume() }
+                }
+                return bounded { finishRound(manual, restoreCurrent, ::remaining, priorBodies) }
             } catch (error: Exception) {
                 runCatching { invalidateBodyWatermark() }.exceptionOrNull()?.let(error::addSuppressed)
-                if (error !is CancellationException && remainingMillis() <= 0 &&
-                    (error.message == "budget_paused" || error is InterruptedIOException)) {
-                    throw SyncV2CloudError("sync_timeout")
-                }
+                if (error is InterruptedIOException || error.message == "budget_paused") remaining()
                 throw error
             }
         }
 
-        private fun roundWithinBudget(manual: Boolean, restoreCurrent: Boolean, remaining: () -> Long):Boolean =
-            client.withinBudget(remaining()) {
-            val priorBodies=bodyWatermark()
-            invalidateBodyWatermark()
+        private fun prepareRound(restoreCurrent: Boolean, remaining: () -> Long) {
             if(vault.signerOrNull()==null) {
                 actions.refresh(budgetMillis=remaining())
                 SyncV2Codec.fail("signing_state_unavailable")
             }
             // Reconcile the original signed attempt before any new-account or new-source guard.
             if (!restoreCurrent) cloud.resumePublish()
-            if (!projection.state().body.isNull("pendingAccountAction")) {
-                if (restoreCurrent) return@withinBudget false
-                // Refresh writes the account contact time, which would invalidate the
-                // captured state version. Resume the exact journal before any such write.
-                if (time.now() == null) client.checkpoint()
-                actions.resume()
-            }
+        }
+
+        private fun finishRound(
+            manual: Boolean,
+            restoreCurrent: Boolean,
+            remaining: () -> Long,
+            priorBodies: BodyWatermark?
+        ): Boolean {
             // Refresh verifies the current head and applies it. A second read before refresh
             // repeats the checkpoint and signing-key requests on every foreground catch-up.
             val refresh=actions.refresh(budgetMillis = remaining()) { status ->
@@ -466,7 +539,7 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
                 priorBodies?.stateVersion==refresh.getString("stateVersion")) {
                 lastSyncedAt=time.now()
                 projection.saveBodyWatermark(priorBodies.encode())
-                return@withinBudget true
+                return true
             }
 
             // Capture before body discovery so a concurrent business or file write
@@ -479,7 +552,7 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
             if (resetAdditions && !projection.isWindowComplete() &&
                 projection.runWindow(budgetMillis = remaining()).paused) SyncV2Codec.fail("budget_paused")
             var st=projection.state()
-            if (!st.body.isNull("pendingChoice") || (restoreCurrent && !st.body.isNull("pendingPublish"))) return@withinBudget false
+            if (!st.body.isNull("pendingChoice") || (restoreCurrent && !st.body.isNull("pendingPublish"))) return false
             val unacknowledged = st.revision != st.body.optString("acknowledgedLocalRevision", "0")
             if (restoreCurrent) {
                 if (unacknowledged || st.body.optBoolean("unknownEditBase")) {
@@ -491,7 +564,7 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
                         (referenceErrors + result.errors).distinct())
                     if (projection.state().body.isNull("pendingAppliedAck")) lastSyncedAt = time.now()
                 }
-                return@withinBudget false
+                return false
             }
             val localDirty=unacknowledged || st.body.isNull("activeGeneration")
             val restoredOriginals = actions.restoredOriginalIds()
@@ -501,7 +574,7 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
                 val publicationRevision=st.revision
                 val accountHead=st.body.optJSONObject("account")
                 if(!resetAdditions && localDirty && accountHead!=null && (st.body.optBoolean("unknownEditBase") || st.body.optJSONObject("editBase")?.optString("accountOid")!=accountHead.getString("oid"))) {
-                    projection.requestConcurrentChoice();return@withinBudget false
+                    projection.requestConcurrentChoice();return false
                 }
                 actions.prepareSigning()
                 try {
@@ -523,7 +596,7 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
                     )
                 } catch (error: SyncV2ProtocolError) {
                     if (error.code != "merge_unavailable" || projection.state().body.isNull("pendingChoice")) throw error
-                    return@withinBudget false
+                    return false
                 }
             } else actions.flushAppliedAck()
             if(contentEnabled) {
@@ -534,7 +607,7 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
             if(!st.body.isNull("appliedAccount") && st.body.isNull("pendingAppliedAck"))lastSyncedAt=time.now()
             if(bodyResult.pending==0 && bodyResult.errors.isEmpty() && projection.isUnchangedAccount(st) &&
                 bodyStart==currentBodyWatermark())projection.saveBodyWatermark(bodyStart.encode())
-            false
-            }
+            return false
+        }
     }
 }

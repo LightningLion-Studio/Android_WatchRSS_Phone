@@ -5,6 +5,7 @@ import com.lightningstudio.watchrss.phone.data.local.CloudExportFileWitness
 import androidx.room.withTransaction
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2CloudError
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2NoteAssetNames
+import com.lightningstudio.watchrss.phone.syncv2.SyncV2RoundBudget
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct
 import com.lightningstudio.watchrss.phone.network.CloudHttpDeadline
 import com.lightningstudio.watchrss.phone.network.LogoutHttpTimeout
@@ -1893,31 +1894,31 @@ class PhoneCloudSyncService(
         manual: Boolean,
         restoreCurrent: Boolean
     ) {
-        val deadline = CloudHttpDeadline.after(syncV2RoundTimeoutMillis)
+        val budget = SyncV2RoundBudget(syncV2RoundTimeoutMillis)
         var memberRead: CloudMemberState? = null
         val round = try {
-            withTimeoutOrNull(syncV2RoundTimeoutMillis) {
-                withContext(deadline) {
-                    val bootstrap = validatedBootstrap(session, requireV2Announcement = true)
-                    memberRead = bootstrap.member
-                    if (cloudResetPaused(session)) return@withContext null
-                    val ready = if (bootstrap.syncV2 != null) prepareCloudSyncKeys(session, bootstrap) else bootstrap
-                    memberRead = ready.member
-                    checkApprovalOwner(session)
-                    val result = product.sync(ready.syncV2, manual, restoreCurrent, expectedUserId = session.userId)
-                    if (result.appliedHead && ready.syncV2ResetScope != null) synchronized(syncStateLock) {
-                        checkCloudEpoch(session, ready.libraryEpoch)
-                        settings.completeResetSync(client.scopeId(session), ready.libraryEpoch)
-                    }
-                    result to ready.member
-                }
+            val ready = budget.run {
+                val bootstrap = validatedBootstrap(session, requireV2Announcement = true)
+                memberRead = bootstrap.member
+                if (!cloudResetPaused(session) && bootstrap.syncV2 != null) prepareCloudSyncKeys(session, bootstrap)
+                else bootstrap
             }
+            memberRead = ready.member
+            if (cloudResetPaused(session)) return
+            checkApprovalOwner(session)
+            val result = product.sync(ready.syncV2, manual, restoreCurrent, expectedUserId = session.userId,
+                roundBudget = budget)
+            if (result.appliedHead && ready.syncV2ResetScope != null) synchronized(syncStateLock) {
+                checkCloudEpoch(session, ready.libraryEpoch)
+                settings.completeResetSync(client.scopeId(session), ready.libraryEpoch)
+            }
+            result to ready.member
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             checkApprovalOwner(session)
             val code = (error as? SyncV2CloudError)?.code ?: error.message
             when {
-                deadline.expired() || error is SyncV2CloudError && code == "sync_timeout" -> null
+                error is SyncV2CloudError && code == "sync_timeout" -> null
                 code == "budget_paused" -> {
                     update(CloudSyncPhase.IDLE, SyncV2View.errorText(code), memberRead, errorCode = code)
                     return

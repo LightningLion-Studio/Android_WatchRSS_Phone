@@ -1038,29 +1038,47 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         objects: Map<String, ByteArray>,
         actionId: String,
         capture: ChoiceCapture,
-        publicationMayHaveBeenSent: Boolean
+        publicationMayHaveBeenSent: Boolean,
+        recheckSizes: Map<String, Int>
     ) {
         val upload = SyncV2ControlUpload(client, capture.accountOid, capture.accountRevision,
             capture.generation, ::now, ::id, "choice_stale", onAccountChanged = {
                 if (publicationMayHaveBeenSent) throw PublicationWindowChanged()
                 throw SyncV2CloudError("choice_stale")
             })
-        upload.objects(
-            objects.keys.filter { it.substringBefore(':') in setOf("meta", "state", "tree", "commit") }.sorted(),
-            objects::getValue,
-            checkOffset = { oid, total, offset ->
-                transferCheckpoint(actionId, oid)?.let { previous ->
-                    if (previous.getInt("totalBytes") != total || previous.getString("oid") != oid)
-                        SyncV2Codec.fail("idempotency_conflict")
-                    if (previous.getInt("durableOffset") - offset > 65536)
-                        throw SyncV2CloudError("offset_conflict", true, details = JSONObject().put("durableOffset", offset))
-                }
-            },
-            checkpoint = { oid, total, offset ->
-                saveTransferCheckpoint(actionId, oid, total, offset)
-                fault("control-frame:$offset")
-            }
-        )
+        val oids = objects.keys.filter { it.substringBefore(':') in setOf("meta", "state", "tree", "commit") }.sorted()
+        val checkpoints = transferCheckpoints(actionId)
+        val remaining = oids.filterNot { checkpoints[it]?.optBoolean("completed") == true }
+        val fullPrefixes = remaining.mapNotNull { oid ->
+            recheckSizes[oid]?.let { return@mapNotNull oid to it }
+            val previous = checkpoints[oid] ?: return@mapNotNull null
+            val total = previous.getInt("totalBytes")
+            if (previous.getInt("durableOffset") == total) oid to total else null
+        }.toMap()
+        fun uploadBatch(keys: List<String>, confirmedSizes: Map<String, Int> = emptyMap()) {
+            upload.objects(
+                keys, objects::getValue,
+                checkOffset = { oid, total, offset ->
+                    transferCheckpoint(actionId, oid)?.let { previous ->
+                        if (previous.getInt("totalBytes") != total || previous.getString("oid") != oid)
+                            SyncV2Codec.fail("idempotency_conflict")
+                        if (previous.getInt("durableOffset") - offset > 65536)
+                            throw SyncV2CloudError("offset_conflict", true, details = JSONObject().put("durableOffset", offset))
+                    }
+                },
+                checkpoint = { oid, total, offset ->
+                    saveTransferCheckpoints(actionId, listOf(TransferProgress(oid, total, offset)))
+                    fault("control-frame:$offset")
+                },
+                completed = { sizes ->
+                    saveTransferCheckpoints(actionId, sizes.map { (oid, total) -> TransferProgress(oid, total, total) },
+                        completed = true)
+                },
+                confirmedSizes = confirmedSizes
+            )
+        }
+        uploadBatch(remaining.filterNot(fullPrefixes::containsKey))
+        uploadBatch(fullPrefixes.keys.toList(), fullPrefixes)
         val refs = objects.keys.filter { it.startsWith("state-refs:") }
         client.parallelControlUpload(refs) { oid ->
             client.stateRefs(SyncV2Wire.parse(objects.getValue(oid), 262144, true))
@@ -1070,13 +1088,56 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
     /** Transport progress is a separate authenticated-byte journal. It cannot authorize
      * business apply or edit deletion, and never changes the captured account plan. */
     private fun transferCheckpoint(actionId:String,oid:String):JSONObject?=db.controlQuery("SELECT body FROM syncv2_p5_objects WHERE scope=? AND action_id=? AND oid=?",arrayOf(scope,actionId,"upload/$oid")).use{if(it.moveToFirst())projection.accountOpen("transfer",it.getBlob(0))else null}
-    private fun saveTransferCheckpoint(actionId:String,oid:String,total:Int,offset:Int) {
+    private fun transferCheckpoints(actionId: String): Map<String, JSONObject> =
+        db.controlQuery(
+            "SELECT oid, body FROM syncv2_p5_objects WHERE scope=? AND action_id=? AND oid>=? AND oid<?",
+            arrayOf(scope, actionId, "upload/", "upload0")
+        ).use { cursor ->
+            buildMap {
+                while (cursor.moveToNext()) {
+                    val oid = cursor.getString(0).removePrefix("upload/")
+                    val checkpoint = projection.accountOpen("transfer", cursor.getBlob(1))
+                    if (checkpoint.getString("oid") != oid) SyncV2Codec.fail("idempotency_conflict")
+                    put(oid, checkpoint)
+                }
+            }
+        }
+
+    private data class TransferProgress(val oid: String, val total: Int, val offset: Int)
+
+    private fun saveTransferCheckpoints(actionId: String, updates: List<TransferProgress>, completed: Boolean = false) {
         db.beginTransaction()
         try {
-            val prior=transferCheckpoint(actionId,oid)
-            if(prior==null || offset>prior.getInt("durableOffset"))db.execSQL("INSERT OR REPLACE INTO syncv2_p5_objects VALUES(?,?,?,?)",arrayOf(scope,actionId,"upload/$oid",projection.accountSeal("transfer",JSONObject().put("oid",oid).put("totalBytes",total).put("durableOffset",offset))))
+            for ((oid, total, offset) in updates) {
+                val prior = transferCheckpoint(actionId, oid)
+                if (prior != null && (prior.getString("oid") != oid || prior.getInt("totalBytes") != total)) {
+                    SyncV2Codec.fail("idempotency_conflict")
+                }
+                if (prior == null || offset > prior.getInt("durableOffset") ||
+                    (completed && !prior.optBoolean("completed"))
+                ) {
+                    val body = JSONObject().put("oid", oid).put("totalBytes", total).put("durableOffset", offset)
+                    if (completed) body.put("completed", true)
+                    db.execSQL("INSERT OR REPLACE INTO syncv2_p5_objects VALUES(?,?,?,?)",
+                        arrayOf(scope, actionId, "upload/$oid", projection.accountSeal("transfer", body)))
+                }
+            }
             db.setTransactionSuccessful()
-        } finally {db.endTransaction()}
+        } finally { db.endTransaction() }
+    }
+
+    private fun clearCompletedTransfers(actionId: String): Map<String, Int> {
+        val completed = transferCheckpoints(actionId).filterValues { it.optBoolean("completed") }
+            .mapValues { it.value.getInt("totalBytes") }
+        db.beginTransaction()
+        try {
+            for (oid in completed.keys) {
+                db.execSQL("DELETE FROM syncv2_p5_objects WHERE scope=? AND action_id=? AND oid=?",
+                    arrayOf(scope, actionId, "upload/$oid"))
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        return completed
     }
     /** Only an explicit durable false proves that account publication was never attempted.
      * Old journals without the marker are conservatively retained as uncertain. */
@@ -1181,14 +1242,15 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
             if(kind=="cloud"){markPublicationAttempted(action);client.chooseCloud(request)}else {
                 val known=client.requestResult(id)
                 if(known.getString("status")=="succeeded")known.getJSONObject("response")else {
-                    val recovered = try {
+                    val candidates = if (kind == "rollback") {
+                        val commitOid = request.getJSONObject("account").getJSONObject("body").getString("newCommitOid")
+                        objects.selectObjects { it == commitOid }
+                    } else objects
+                    val capture = ChoiceCapture.restore(action.getJSONObject("capture"))
+                    fun uploadCandidates(recheckSizes: Map<String, Int> = emptyMap()): JSONObject? = try {
                         SyncV2ChoiceDiagnostics.at("resume.upload") {
-                            val candidates = if (kind == "rollback") {
-                                val commitOid = request.getJSONObject("account").getJSONObject("body").getString("newCommitOid")
-                                objects.selectObjects { it == commitOid }
-                            } else objects
-                            upload(candidates, id, ChoiceCapture.restore(action.getJSONObject("capture")),
-                                publicationMayHaveBeenSent = action.opt("publicationAttempted") != false)
+                            upload(candidates, id, capture, publicationMayHaveBeenSent = action.opt("publicationAttempted") != false,
+                                recheckSizes = recheckSizes)
                         }
                         null
                     } catch (_: PublicationWindowChanged) {
@@ -1197,9 +1259,21 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                         client.requestResult(id).takeIf { it.getString("status") == "succeeded" }
                             ?.getJSONObject("response")
                     }
-                    recovered ?: run {
+                    fun publish(): JSONObject {
                         markPublicationAttempted(action)
-                        SyncV2ChoiceDiagnostics.at("resume.publish") { client.publish(action.getJSONObject("request")) }
+                        return SyncV2ChoiceDiagnostics.at("resume.publish") {
+                            client.publish(action.getJSONObject("request"))
+                        }
+                    }
+                    try {
+                        uploadCandidates() ?: publish()
+                    } catch (error: SyncV2CloudError) {
+                        if (error.code !in setOf("object_missing", "closure_incomplete")) throw error
+                        // The server remains authoritative about reachability. Recheck completed
+                        // objects once, retaining partial checkpoints and the exact signed request.
+                        val recheckSizes = clearCompletedTransfers(id)
+                        if (recheckSizes.isEmpty()) throw error
+                        uploadCandidates(recheckSizes) ?: publish()
                     }
                 }
             }

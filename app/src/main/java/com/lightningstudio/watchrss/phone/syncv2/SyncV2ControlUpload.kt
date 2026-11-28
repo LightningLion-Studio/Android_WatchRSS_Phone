@@ -35,11 +35,15 @@ internal class SyncV2ControlUpload(
         oids: List<String>,
         read: (String) -> ByteArray,
         checkOffset: (String, Int, Int) -> Unit = { _, _, _ -> },
-        checkpoint: (String, Int, Int) -> Unit = { _, _, _ -> }
+        checkpoint: (String, Int, Int) -> Unit = { _, _, _ -> },
+        completed: (List<Pair<String, Int>>) -> Unit = {},
+        confirmedSizes: Map<String, Int> = emptyMap()
     ) {
-        for (keys in oids.chunked(64)) {
+        // Full local prefixes can be checked in larger batches without loading their bytes.
+        for (keys in oids.chunked(if (confirmedSizes.isEmpty()) 64 else SYNC_V2_HAVE_WANT_MAX_OBJECTS)) {
             // Bound memory to one batch, including for the disk-backed account action journal.
-            val batch = keys.associateWith(read)
+            val batch = keys.filterNot(confirmedSizes::containsKey).associateWith(read)
+            val totals = keys.associateWith { confirmedSizes[it] ?: batch.getValue(it).size }
             val settled = ConcurrentHashMap.newKeySet<String>()
             val progress = AtomicLong()
             var reservation: String? = null
@@ -49,7 +53,7 @@ internal class SyncV2ControlUpload(
                 val before = progress.get()
                 try {
                     val remaining = keys.filterNot(settled::contains)
-                    val sizes = remaining.map { it to batch.getValue(it).size }
+                    val sizes = remaining.map { it to totals.getValue(it) }
                     val windowId = currentWindow().getString("windowId")
                     // Reserve before have/want: the service needs an active reservation
                     // to settle a complete prefix if its final acknowledgement was lost.
@@ -57,10 +61,12 @@ internal class SyncV2ControlUpload(
                         .also { reservation = it }
                     val statuses = client.verifiedHaveWant(windowId, sizes, now())
                     val present = remaining.filter { statuses.getValue(it).getString("status") == "present" }
+                    if (present.isNotEmpty()) completed(present.map { it to totals.getValue(it) })
                     settled.addAll(present)
                     progress.addAndGet(present.size.toLong())
                     client.parallelControlUpload(remaining.filterNot(settled::contains)) { oid ->
-                        val bytes = batch.getValue(oid)
+                        val bytes = batch[oid] ?: read(oid)
+                        if (bytes.size != totals.getValue(oid)) SyncV2Codec.fail("idempotency_conflict")
                         var offset = statuses.getValue(oid).getInt("durableOffset")
                         checkOffset(oid, bytes.size, offset)
                         while (offset < bytes.size) {
@@ -76,6 +82,7 @@ internal class SyncV2ControlUpload(
                         }
                         val complete = client.complete(oid, reserved, requestId(), bytes.size)
                         client.verifyReceipt(complete.getJSONObject("receipt"), oid, bytes.size.toLong(), bytes.size.toLong(), now())
+                        completed(listOf(oid to bytes.size))
                         settled.add(oid)
                         progress.incrementAndGet()
                     }

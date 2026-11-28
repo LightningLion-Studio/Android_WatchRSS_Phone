@@ -88,6 +88,7 @@ class SyncV2P6ProductTest {
         val headRequests = java.util.concurrent.CopyOnWriteArrayList<RecordedRequest>()
         var blockBodyList = false
         var publishes=0;var acks=0;var inits=0;var queries=0;var dropPublish=false;var failQuery=false
+        @Volatile var controlPartHook: (() -> MockResponse?)? = null
         @Volatile var choiceError: String? = null
         val choiceRequests = java.util.concurrent.CopyOnWriteArrayList<String>()
         var block:String?=null;val entered=CountDownLatch(1);val unblock=CountDownLatch(1)
@@ -156,7 +157,7 @@ class SyncV2P6ProductTest {
                             for(i in 0 until list.length()){val oid=list.getString(i);val data=objects[oid];val off=data?.size?:prefixes[oid]?.size?:0;val total=data?.size?:totals[oid]?:0
                                 rows.put(JSONObject().put("oid",oid).put("status",if(data!=null)"present"else if(off>0)"partial"else"missing").put("totalBytes",if(off==0)JSONObject.NULL else total).put("durableOffset",off).put("receipt",if(off==0)JSONObject.NULL else receipt(s,oid,total,off)))}
                             return response(dto(s).put("windowId","aa".repeat(16)).put("objects",rows))}
-                        route.startsWith("objects/") && "/parts/" in route->{val oid=route.substringAfter("objects/").substringBefore("/parts/");val off=route.substringAfter("/parts/").toInt();val raw=r.body.readByteArray();val old=prefixes[oid]?:byteArrayOf()
+                        route.startsWith("objects/") && "/parts/" in route->{controlPartHook?.invoke()?.let { return it };val oid=route.substringAfter("objects/").substringBefore("/parts/");val off=route.substringAfter("/parts/").toInt();val raw=r.body.readByteArray();val old=prefixes[oid]?:byteArrayOf()
                             assertEquals(old.size,off);prefixes[oid]=old+raw;return response(dto(s).put("oid",oid).put("durableOffset",off+raw.size).put("receipt",receipt(s,oid,totals.getValue(oid),off+raw.size)))}
                         route.startsWith("objects/") && route.endsWith("/complete")-> {val oid=route.substringAfter("objects/").substringBefore("/complete");objects[oid]=prefixes.getValue(oid);return response(dto(s).put("oid",oid).put("receipt",receipt(s,oid,totals.getValue(oid),objects.getValue(oid).size)))}
                         route=="state-refs" || route=="recipe-refs"->{val b=body();val type=route.substringBefore('-');val oid=SyncV2Codec.oid(route,b);val raw=SyncV2Codec.utf8(SyncV2Codec.canonical(b));objects[oid]=raw
@@ -1773,6 +1774,58 @@ class SyncV2P6ProductTest {
             assertTrue(failure is CancellationException)
             assertEquals(cancelled.message, failure?.message)
         } }
+    }
+
+    @Test fun manualRetryLetsStagedControlUploadOutliveTheOrdinaryRoundBudget() = runBlocking {
+        Server().use { server ->
+            Host(server, "resume-budget-writer").use { host -> ServiceEntry(host).use { entry ->
+                host.note("cloud copy")
+                assertTrue(entry.service.syncNow().completed)
+            } }
+            Host(server, "resume-budget-reader").use { host ->
+                val sessionPreferences = MemoryPreferences()
+                val statePreferences = MemoryPreferences()
+                val port = ServiceEntry(host, sessionPreferences = sessionPreferences,
+                    statePreferences = statePreferences).use { entry ->
+                    host.note("local copy")
+                    assertEquals("pending_choice", entry.service.restoreCurrentLibrary().outcome?.errorCode)
+                    requireNotNull(host.product.uiPort.value)
+                }
+                server.controlPartHook = { server.error("temporarily_unavailable") }
+                requireNotNull(port.beginChoice()).use { session ->
+                    assertTrue(session.submit("local") { error("failed upload was published") })
+                }
+                val failed = withTimeout(10_000) { port.state.first { !it.applyingChoice && it.phase == "error" } }
+                assertEquals("temporarily_unavailable", failed.errorCode)
+                assertNotNull(failed.publication)
+
+                val budgetMillis = 6_000L
+                ServiceEntry(host, roundTimeoutMillis = budgetMillis, sessionPreferences = sessionPreferences,
+                    statePreferences = statePreferences).use { entry ->
+                    val parts = java.util.concurrent.atomic.AtomicInteger()
+                    server.controlPartHook = {
+                        if (parts.incrementAndGet() == 1) {
+                            server.entered.countDown()
+                            check(server.unblock.await(15, TimeUnit.SECONDS))
+                        }
+                        null
+                    }
+                    val retry = async(Dispatchers.IO) { entry.service.syncNow(manual = true) }
+                    try {
+                        assertTrue(server.entered.await(5, TimeUnit.SECONDS))
+                        delay(budgetMillis + 250)
+                        assertTrue(retry.isActive)
+                        assertTrue(parts.get() > 1)
+                    } finally {
+                        server.unblock.countDown()
+                    }
+                    assertTrue(withTimeout(10_000) { retry.await() }.completed)
+                    assertEquals(2, server.publishes)
+                    assertEquals("local copy", host.text())
+                    assertNull(port.state.value.publication)
+                }
+            }
+        }
     }
 
     @Test fun fix2DeadlineDuringBodyTransferReportsSyncTimeout() = runBlocking {

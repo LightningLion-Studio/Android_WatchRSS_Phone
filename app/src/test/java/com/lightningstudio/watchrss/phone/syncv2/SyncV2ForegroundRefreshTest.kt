@@ -2,6 +2,7 @@ package com.lightningstudio.watchrss.phone.syncv2
 
 import android.content.Context
 import com.lightningstudio.watchrss.phone.cloud.CloudKeyManager
+import kotlinx.coroutines.runBlocking
 import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
@@ -218,7 +219,7 @@ class SyncV2ForegroundRefreshTest {
         }
     }
 
-    private fun withRuntime(w:SyncV2P5Fixture, contentEnabled:Boolean=false, run:(SyncV2PhoneProduct.Runtime)->Unit) {
+    private fun withRuntime(w:SyncV2P5Fixture, contentEnabled:Boolean=false, run:suspend (SyncV2PhoneProduct.Runtime)->Unit) {
         SyncV2Lifetime { true }.use { life ->
             val user=w.identity.accountId
             val prefs=RuntimeEnvironment.getApplication().getSharedPreferences(w.root.name,Context.MODE_PRIVATE)
@@ -241,8 +242,10 @@ class SyncV2ForegroundRefreshTest {
                 SyncV2BodyRepository(w.sql,w.root),File(w.root,"bodies"),life,{it=="synthetic-phone"},{SyncV2TransportSignals()},{w.f.now})
                 else null
             val account=SyncV2PhoneProduct.Account(user,"https://synthetic.invalid","synthetic-phone","epoch","0","","","",0)
-            run(SyncV2PhoneProduct.Runtime(account,life,keys,w.identity,vault,w.projection,cloud,actions,client,
-                null,bodies,time,contentEnabled,""))
+            runBlocking {
+                run(SyncV2PhoneProduct.Runtime(account,life,keys,w.identity,vault,w.projection,cloud,actions,client,
+                    null,bodies,time,contentEnabled,""))
+            }
         }
     }
 }

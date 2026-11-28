@@ -4,6 +4,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONObject
+import java.io.IOException
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -71,13 +72,13 @@ class SyncV2ControlUploadTest {
                     originalBody = request.body.clone().readUtf8()
                     live.error("temporarily_unavailable", 503)
                 }
-                route == "objects/have-want" && delayedPublish != null && !renewalTriggered -> {
+                route == "negotiate" && delayedPublish != null && !renewalTriggered -> {
                     assertEquals(2, requestLookups)
                     dispatch(checkNotNull(delayedPublish))
                     assertEquals(1, live.results.size)
                     renewalTriggered = true
                     live.windowId = "34".repeat(16)
-                    live.error("window_expired", 410)
+                    dispatch(request)
                 }
                 route == "account/publish" -> {
                     assertEquals(originalBody, request.body.clone().readUtf8())
@@ -111,6 +112,139 @@ class SyncV2ControlUploadTest {
         assertEquals(id, state.getString("appliedRequestId"))
         assertEquals("offline\nline\n", live.text())
     }
+
+    @Test fun restartSkipsReserveAndHaveWantForCompletedObjects() = SyncV2P5Fixture().use { live ->
+        stageLocal(live, "before-publication-mark")
+        assertTrue(live.requests.any { it.endsWith("/complete") })
+        live.reopen()
+        live.requests.clear()
+
+        assertTrue(live.actions().resume()!!.getBoolean("localCommitted"))
+
+        assertFalse(live.requests.any { it == "objects/reserve" || it == "objects/have-want" })
+    }
+
+    @Test fun missingObjectOnPublishRechecksCompletedTransfersAndRepairsTheSameRequest() =
+        SyncV2P5Fixture().use { live ->
+            val actionId = stageLocal(live, "before-publication-mark")
+            val commit = live.projection.state().body.getJSONObject("pendingAccountAction").getJSONObject("request")
+                .getJSONObject("account").getJSONObject("body").getString("newCommitOid")
+            val raw = live.f.objects.remove(commit)!!
+            live.f.prefix.remove(commit)
+            live.reopen()
+            assertTrue(checkpoint(live, actionId, commit)!!.getBoolean("completed"))
+            live.requests.clear()
+            val dispatch = checkNotNull(live.f.route)
+            val publications = mutableListOf<String>()
+            live.f.route = { request ->
+                if (request.requestUrl!!.encodedPath.endsWith("/account/publish")) {
+                    publications.add(request.body.clone().readUtf8())
+                    if (!live.f.objects.containsKey(commit)) live.error("object_missing", 404) else dispatch(request)
+                } else dispatch(request)
+            }
+
+            assertTrue(live.actions().resume()!!.getBoolean("localCommitted"))
+
+            assertEquals(2, publications.size)
+            assertEquals(publications.first(), publications.last())
+            assertArrayEquals(raw, live.f.objects.getValue(commit))
+            val sequences = live.requests.filter {
+                it in setOf("objects/reserve", "objects/have-want") || it.endsWith("/complete")
+            }
+            assertEquals(listOf("objects/reserve", "objects/have-want", "objects/$commit/complete"), sequences)
+            assertEquals(listOf(commit), live.f.putOids.takeLast(1))
+            assertTrue(live.projection.state().body.isNull("pendingAccountAction"))
+        }
+
+    @Test fun legacyFullPrefixWaitsForOutstandingUploadThenPersistsHaveWantCompletion() =
+        SyncV2P5Fixture().use { live ->
+            val id = stageLocal(live, "action-staged") {
+                val raw = ByteArray(180_000).also { java.util.Random(5943).nextBytes(it) }
+                val name = java.util.Base64.getEncoder().encodeToString(raw)
+                live.sql.execSQL("INSERT INTO note_folders VALUES('large-folder',?,0,0,'synthetic',0,0)", arrayOf(name))
+                live.drain()
+            }
+            val objects = live.sql.query("SELECT oid, body FROM syncv2_p5_objects WHERE action_id=? ORDER BY oid",
+                arrayOf(id)).use { cursor ->
+                buildMap {
+                    while (cursor.moveToNext()) {
+                        val key = cursor.getString(0)
+                        if (key.substringBefore(':') in setOf("meta", "state", "tree", "commit")) {
+                            put(key, cursor.getBlob(1))
+                        }
+                    }
+                }
+            }
+            val unfinished = objects.entries.first { it.value.size > 65_536 }.key
+            assertNotEquals(objects.keys.first(), unfinished)
+            for ((key, bytes) in objects) {
+                val offset = if (key == unfinished) 65_536 else bytes.size
+                val body = JSONObject().put("oid", key).put("totalBytes", bytes.size).put("durableOffset", offset)
+                live.sql.execSQL("INSERT INTO syncv2_p5_objects VALUES(?,?,?,?)",
+                    arrayOf(live.projection.scope, id, "upload/$key", live.projection.accountSeal("transfer", body)))
+                live.f.prefix[key] = bytes.copyOf(offset)
+            }
+            live.f.objects.remove(unfinished)
+            live.reopen()
+            live.requests.clear()
+            val stopped = live.actions { if (it == "before-publication-mark") throw IOException("pause") }
+
+            assertThrows(IOException::class.java) { stopped.resume() }
+
+            val uploadRequests = live.requests.filter {
+                it == "objects/have-want" || it.endsWith("/complete")
+            }
+            assertEquals(listOf("objects/have-want", "objects/$unfinished/complete", "objects/have-want"), uploadRequests)
+            assertEquals(65_536, live.f.putOffsets[live.f.putOids.indexOf(unfinished)])
+            for (key in objects.keys) assertTrue(checkpoint(live, id, key)!!.getBoolean("completed"))
+            live.reopen()
+            live.requests.clear()
+
+            assertTrue(live.actions().resume()!!.getBoolean("localCommitted"))
+            assertFalse(live.requests.any { it == "objects/reserve" || it == "objects/have-want" })
+        }
+
+    @Test fun legacyPrefixConfirmationBatchesAtTheBackendLimitWithoutReadingObjectBytes() =
+        SyncV2P5Fixture().use { live ->
+            val client = live.f.client()
+            client.capabilities()
+            val account = live.current
+            val upload = SyncV2ControlUpload(client, account.getString("commitOid"), account.getString("revision"),
+                account.getString("rollbackGeneration"), { live.f.now },
+                { SyncV2Codec.hex(SyncV2Codec.random(16)) }, "ref_conflict")
+            val sizes = (0..512).associate { oid(it) to 1 }
+            val dispatch = checkNotNull(live.f.route)
+            val counts = mutableListOf<Int>()
+            live.f.route = { request ->
+                if (request.requestUrl!!.encodedPath.endsWith("/objects/have-want")) {
+                    counts.add(JSONObject(request.body.clone().readUtf8()).getJSONArray("oids").length())
+                }
+                dispatch(request)
+            }
+            for (key in sizes.keys) live.f.prefix[key] = byteArrayOf(1)
+            val confirmed = mutableListOf<String>()
+
+            upload.objects(sizes.keys.toList(), { error("read completed bytes") },
+                completed = { batch -> confirmed.addAll(batch.map { it.first }) }, confirmedSizes = sizes)
+
+            assertEquals(listOf(512, 1), counts)
+            assertEquals(sizes.keys.toList(), confirmed)
+        }
+
+    private fun stageLocal(live: SyncV2P5Fixture, stopAt: String, prepare: () -> Unit = {}): String {
+        live.pending()
+        prepare()
+        val actions = live.actions { if (it == stopAt) throw IOException("pause") }
+        val error = assertThrows(IOException::class.java) { actions.choose(actions.preview(), "local") }
+        assertEquals("pause", error.message)
+        return live.projection.state().body.getJSONObject("pendingAccountAction").getString("id")
+    }
+
+    private fun checkpoint(live: SyncV2P5Fixture, id: String, oid: String): JSONObject? =
+        live.sql.query("SELECT body FROM syncv2_p5_objects WHERE scope=? AND action_id=? AND oid=?",
+            arrayOf(live.projection.scope, id, "upload/$oid")).use {
+            if (it.moveToFirst()) live.projection.accountOpen("transfer", it.getBlob(0)) else null
+        }
 
     @Test fun retriesOnlyUnsettledObjectsAndOrdersPartsWithinAnObject() = SyncV2P5Fixture().use { live ->
         val client = live.f.client()

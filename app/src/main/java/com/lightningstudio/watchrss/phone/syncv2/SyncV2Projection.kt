@@ -24,6 +24,7 @@ internal class SyncV2Projection(
     private val observedBluetoothHead = java.util.concurrent.atomic.AtomicReference<B2CommitWindow.Head?>()
     override fun close() {
         closed=true;key.fill(0)
+        runCatching { SyncV2RejectedChoiceObjects.clear(db, scope) }
         // Delete the credential copy, retaining encrypted edits and public identity mappings.
         runCatching{db.execSQL("UPDATE syncv2_state SET identity=X'' WHERE scope=?",arrayOf(scope))}
         runCatching{db.execSQL("UPDATE syncv2_control SET enabled=0 WHERE active_scope=?",arrayOf(scope))}
@@ -646,6 +647,7 @@ internal class SyncV2Projection(
         if(SyncV2Codec.canonical(pending)!=SyncV2Codec.canonical(request))SyncV2Codec.fail("choice_stale")
         val oid=request.getJSONObject("account").getJSONObject("body").getString("newCommitOid")
         if(response.getJSONObject("account").getString("commitOid")!=oid || response.getJSONObject("device").getString("commitOid")!=oid)SyncV2Codec.fail("invalid_schema")
+        SyncV2RejectedChoiceObjects.clear(db, scope)
         st.body.put("publishedReceipt",response).put("publishedLocalRevision",st.body.opt("pendingPublishLocalRevision")?:JSONObject.NULL).remove("pendingPublish")
         st.body.remove("pendingPublishLocalRevision")
         val held=originalIds(st.body,"pendingPublishHeldOriginals")+originalIds(st.body,"pendingPublishHeldBooks")

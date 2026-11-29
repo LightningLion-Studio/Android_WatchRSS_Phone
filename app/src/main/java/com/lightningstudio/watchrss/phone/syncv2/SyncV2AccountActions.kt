@@ -21,6 +21,7 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
     private val db get()=projection.accountDatabase
     private val scope get()=projection.scope
     private val recovery=SyncV2RecoveryStorage(projection,identity,files,recoveryQuotaBytes,recoveryReads)
+    private val rejectedObjects = SyncV2RejectedChoiceObjects(projection, identity, networkNow)
     private val business=SyncV2PhoneApply(db)
     private val cloud=SyncV2CloudSync(client,identity,projection,approved,contentKey,now={trustedNow()?:networkNow()})
     @Volatile private var closed=false
@@ -112,6 +113,7 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         beforeApply: (String) -> Unit = {}
     ): JSONObject {
         gate()
+        rejectedObjects.purge()
         require(maxPages in 1..4096 && budgetMillis in 1..290_000)
         syncFiles()
         val read=cloud.readCurrentResult(published)
@@ -523,6 +525,8 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         val candidates=current.indexRows()
         val currentObjects=if(sparseRoot==null)projection.cloudObjects()else emptyMap()
         val reused=mutableSetOf<String>()
+        val choiceKey by lazy(LazyThreadSafetyMode.NONE) { contentKey(version) }
+        val retry = rejectedObjects.Plan(version, signer) { choiceKey }
         fun raw(oid:String):ByteArray {reused.add(oid);return currentObjects[oid]?:projection.accountObject(oid)}
         for(r in records) {
             diagnosticMeta = null
@@ -559,21 +563,19 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                     if(oid!="$type:sha256:${SyncV2Codec.hex(SyncV2Codec.sha(bytes))}")SyncV2Codec.fail("hash_mismatch")
                     objects[oid]=bytes;return oid
                 }
-                val sealed=SyncV2Envelope.seal(identity,contentKey(version),version,type,SyncV2Codec.utf8(SyncV2Codec.canonical(plain)))
-                objects[sealed.oid]=sealed.bytes
-                if(type=="state") {
-                    val signed=SyncV2Index.refs(identity,signer,sealed.oid);refs.add(signed)
-                    objects[SyncV2Codec.oid("state-refs",signed)]=SyncV2Codec.utf8(SyncV2Codec.canonical(signed))
-                }
-                return sealed.oid
+                val (oid, bytes) = retry.seal(type, SyncV2Codec.utf8(SyncV2Codec.canonical(plain)))
+                objects[oid] = bytes
+                if (type == "state") refs.add(retry.refs(oid, JSONArray(), objects))
+                return oid
             }
             val metaOid=part("meta",m)
             val noteWire=if(kind=="note"&&remote?.optJSONObject("payload")==null&&r.optJSONObject("value")!=null) {
-                SyncV2NoteWiring.seal(identity,signer,contentKey(version),version,db,scope,entity,r.getJSONObject("state"),
+                SyncV2NoteWiring.seal(identity,signer,choiceKey,version,db,scope,entity,r.getJSONObject("state"),
                     client.noteSegmentsWrite(),authors,
                     remote?.optString(SyncV2NoteWiring.REVISION_KEY)?.takeIf{it.matches(Regex("[0-9a-f]{32}"))},
                     remote?.optJSONArray(SyncV2NoteWiring.SEGMENTS_KEY)?.let{a->(0 until a.length()).map{a.getString(it)}}?:emptyList(),
-                    remote?.optJSONObject(SyncV2NoteWiring.REFS_MAPS_KEY),SyncV2NoteWiring.outboxOwned(db,scope,entity))
+                    remote?.optJSONObject(SyncV2NoteWiring.REFS_MAPS_KEY),SyncV2NoteWiring.outboxOwned(db,scope,entity),
+                    sealState = { retry.seal("state", it) }, buildRefs = retry::refs)
             } else null
             // Account choices publish complete selected snapshots. A local budget failure
             // aborts before publication; silently omitting it would erase its Room row/queue.
@@ -621,6 +623,7 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         val edit=if(sparseRoot==null)null else SyncV2Index.edit(identity.scope,sparseRoot,scopeIds.associateWith{rowsByEntity[it]}){oid->readCache.getOrPut(oid){projection.accountObject(oid)}}
         val tree=edit?.tree?:SyncV2Index.build(identity.scope,rows);objects.putAll(tree.objects)
         val wire = SyncV2Projection.WireIndex(tree,objects,refs,if(sparseRoot==null)objects.keys.intersect(currentObjects.keys)else reused,edit?.retired?:emptySet(),noteMetadata,reservations)
+        retry.stage(objects, wire.reused)
         return ChoiceWireIndex(wire, objects, if (sparseRoot == null) rowsByEntity else rowsByEntity.filterKeys { it in scopeIds })
         } catch (e: Throwable) {
             reservations.forEach { it.close() }
@@ -687,7 +690,7 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
     }
 
     private fun prepareChoice(preview:Preview,choice:String,keyVersion:Long) {
-        gate();syncFiles();val plan=plans[preview]?:SyncV2Codec.fail("choice_stale");val c=preview.capture
+        gate();rejectedObjects.purge();syncFiles();val plan=plans[preview]?:SyncV2Codec.fail("choice_stale");val c=preview.capture
         projection.accountCheck(projection.state(),c);SyncV2Codec.next(c.stateVersion);if(SyncV2Codec.hash(projection.state().body)!=plan.digest)SyncV2Codec.fail("choice_stale")
         if(choice !in setOf("cloud","local","merge"))SyncV2Codec.fail("invalid_schema")
         val guarded = guardedSelection(plan)
@@ -1153,6 +1156,7 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
     private fun clearCompletedTransfers(actionId: String): Map<String, Int>? {
         db.beginTransaction()
         try {
+            rejectedObjects.clear()
             val completed = transferCheckpoints(actionId).filterValues { it.optBoolean("completed") }
                 .mapValues { it.value.getInt("totalBytes") }
             for (oid in completed.keys) {
@@ -1207,6 +1211,7 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         if(action.getString("actorDeviceId")!=signer.deviceId)SyncV2Codec.fail("authentication_required")
         client.capabilities();val result=client.requestResult(requestId)
         if(result.getString("status")=="succeeded") {
+            rejectedObjects.clear()
             val response=result.getJSONObject("response");val capture=ChoiceCapture.restore(action.getJSONObject("capture"))
             if(action.getString("kind")=="cloud") {
                 val confirmed=account(response.getJSONObject("confirmedAccount"));if(confirmed.getString("oid")!=capture.accountOid || confirmed.getString("revision")!=capture.accountRevision || confirmed.getString("generation")!=capture.generation)SyncV2Codec.fail("invalid_schema")
@@ -1264,13 +1269,14 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         }
     }
     private fun resumeStaged():JSONObject? {
-        gate();syncFiles();val st=projection.state();val action=st.body.optJSONObject("pendingAccountAction")?:return flushAppliedAck()
+        gate();rejectedObjects.purge();syncFiles();val st=projection.state();val action=st.body.optJSONObject("pendingAccountAction")?:return flushAppliedAck()
         if(action.getString("actorDeviceId")!=signer.deviceId || client.deviceId!=signer.deviceId)SyncV2Codec.fail("authentication_required")
         checkActionCurrent(action)
         SyncV2Codec.next(st.version)
         val kind=action.getString("kind")
         requireActionCapabilities(kind)
         val request=action.getJSONObject("request");val id=action.getString("id");val objects=stagedObjects(id)
+        var recheckedClosure = false
         val response=try {
             if(kind=="cloud"){markPublicationAttempted(action);client.chooseCloud(request)}else {
                 val known=client.requestResult(id)
@@ -1304,6 +1310,7 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                         if (error.code !in setOf("object_missing", "closure_incomplete")) throw error
                         // The server remains authoritative about reachability. Recheck completed
                         // uploads and registrations once, retaining partial checkpoints and the signed request.
+                        recheckedClosure = true
                         val recheckSizes = clearCompletedTransfers(id) ?: throw error
                         uploadCandidates(recheckSizes) ?: publish()
                     }
@@ -1312,9 +1319,10 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         }catch(e:SyncV2CloudError){
             if(e.code in setOf("ref_conflict","rollback_conflict","choice_stale","snapshot_expired","lease_expired")) {
                 // A definitive server rejection invalidates this attempt, not any user data.
-                clearRejected(id,e.code)
+                clearRejected(id,e.code,retainObjects = !recheckedClosure)
             };throw e
         }
+        rejectedObjects.clear()
         fault("server-confirmed")
         val observed=account(response.getJSONObject(if(kind=="cloud")"confirmedAccount"else"account"));val capture=ChoiceCapture.restore(action.getJSONObject("capture"))
         if(kind=="cloud") {
@@ -1374,9 +1382,12 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         if(held.isEmpty())rows else rows.filterRows{it.getJSONObject("meta").getString("entityKey") !in held}
 
     private fun clearStaged(id:String) {for(t in listOf("syncv2_p5_objects","syncv2_p5_rows"))db.execSQL("DELETE FROM $t WHERE scope=? AND action_id=?",arrayOf(scope,id))}
-    private fun clearRejected(id:String,code:String) {
+    private fun clearRejected(id:String,code:String,retainObjects:Boolean) {
         val st=projection.state();projection.accountWriter(st.version){current->
             if(current.body.optJSONObject("pendingAccountAction")?.optString("id")!=id)SyncV2Codec.fail("choice_stale")
+            if (retainObjects && code in setOf("choice_stale", "ref_conflict", "rollback_conflict")) {
+                rejectedObjects.replace(id)
+            }
             current.body.put("accountActionError",code).remove("pendingAccountAction");clearStaged(id)
         }
     }
@@ -1392,6 +1403,7 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         if(action.opt("publicationAttempted")==false)return cancelUnsentAction(id).put("status","unknown")
         val result=client.requestResult(id);val status=result.getString("status");val kind=action.getString("kind")
         if(status=="pending")return result
+        if(status=="succeeded")rejectedObjects.clear()
         if(status!="succeeded" && kind in setOf("local","merge")) {
             val detached=cancelAction(id)
             return result.put("tailReconciliationPending",true).put("detached",detached.optBoolean("detached")).put("reason","request_outcome_unknown")

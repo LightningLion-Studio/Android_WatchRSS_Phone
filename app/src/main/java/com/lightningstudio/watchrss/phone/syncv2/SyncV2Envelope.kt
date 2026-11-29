@@ -39,18 +39,15 @@ internal object SyncV2Envelope {
         bytes: ByteArray, expectedVersion: Long? = null,stage:((String,Long)->Unit)?=null, lengthError:String="invalid_encoding"): ByteArray {
         val authAt=System.nanoTime()
         if(key.size!=32)SyncV2Codec.fail("authentication_required")
-        if (bytes.size !in 24..266264 || !bytes.copyOfRange(0, 4).contentEquals("WRS2".toByteArray())) SyncV2Codec.fail("invalid_encoding")
-        val length = ByteBuffer.wrap(bytes, 4, 4).int
-        if (length !in 1..4096 || bytes.size < 8 + length + 16) SyncV2Codec.fail("invalid_encoding")
-        val aad = bytes.copyOfRange(8, 8 + length)
-        val h = SyncV2Wire.parse(aad, 4096, true); validate(h)
+        val aad = envelopeAad(bytes)
+        val h = parseHeader(aad)
         val type = h.getString("type")
         SyncV2Wire.oid(oid, type)
         if (oid != "$type:sha256:${SyncV2Codec.hex(SyncV2Codec.sha(bytes))}") SyncV2Codec.fail("hash_mismatch")
         if (SyncV2Codec.scope(h.getJSONObject("scope")) != SyncV2Codec.scope(scope)) SyncV2Codec.fail("scope_mismatch")
-        if (bytes.size != 8 + length + h.getInt("encodedBytes") + 16 || expectedVersion != null && h.getLong("keyVersion") != expectedVersion) SyncV2Codec.fail("invalid_schema")
+        if (bytes.size != 8 + aad.size + h.getInt("encodedBytes") + 16 || expectedVersion != null && h.getLong("keyVersion") != expectedVersion) SyncV2Codec.fail("invalid_schema")
         val derived = SyncV2Codec.hkdf(key, SyncV2Codec.decode64(h.getString("salt"), 32), SyncV2Codec.lp(SyncV2Codec.utf8("wrss.sync.v2/aead"), SyncV2Codec.sha(aad)))
-        val encoded = try { SyncV2Codec.decrypt(derived, SyncV2Codec.decode64(h.getString("nonce"), 12), aad, bytes.copyOfRange(8 + length, bytes.size)) } finally { derived.fill(0) }
+        val encoded = try { SyncV2Codec.decrypt(derived, SyncV2Codec.decode64(h.getString("nonce"), 12), aad, bytes.copyOfRange(8 + aad.size, bytes.size)) } finally { derived.fill(0) }
         stage?.invoke("authentication",System.nanoTime()-authAt)
         val decompressAt=System.nanoTime()
         val plain = if (h.getString("encoding") == "identity") encoded else gunzip(encoded, h.getInt("plainBytes"),lengthError)
@@ -60,6 +57,17 @@ internal object SyncV2Envelope {
         if (type != "blob") SyncV2Wire.parse(plain, 262144, true)
         return plain
     }
+    internal fun header(bytes: ByteArray): JSONObject = parseHeader(envelopeAad(bytes))
+
+    private fun parseHeader(aad: ByteArray): JSONObject = SyncV2Wire.parse(aad, 4096, true).also(::validate)
+
+    private fun envelopeAad(bytes: ByteArray): ByteArray {
+        if (bytes.size !in 24..266264 || !bytes.copyOfRange(0, 4).contentEquals("WRS2".toByteArray())) SyncV2Codec.fail("invalid_encoding")
+        val length = ByteBuffer.wrap(bytes, 4, 4).int
+        if (length !in 1..4096 || bytes.size < 8 + length + 16) SyncV2Codec.fail("invalid_encoding")
+        return bytes.copyOfRange(8, 8 + length)
+    }
+
     private fun validate(h: JSONObject) {
         SyncV2Codec.exact(h, setOf("domain", "version", "scope", "keyVersion", "type", "opaqueContentId", "encoding", "plainBytes", "encodedBytes", "salt", "nonce"))
         if (h.get("domain") != "wrss.sync.v2/sealed" || h.get("version") != 2 || h.get("type") !in setOf("meta", "state", "blob", "recipe")) SyncV2Codec.fail("invalid_schema")

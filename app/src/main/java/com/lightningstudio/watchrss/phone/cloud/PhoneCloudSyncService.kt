@@ -5,6 +5,7 @@ import com.lightningstudio.watchrss.phone.data.local.CloudExportFileWitness
 import androidx.room.withTransaction
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2CloudError
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2NoteAssetNames
+import com.lightningstudio.watchrss.phone.syncv2.SyncV2RejectedChoiceObjects
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2RoundBudget
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct
 import com.lightningstudio.watchrss.phone.network.CloudHttpDeadline
@@ -453,6 +454,7 @@ class PhoneCloudSyncService(
     internal suspend fun releaseCloudAuthorization(session: PhoneAccountSession) =
         withContext(releasingCloudAuthorization.asContextElement(true) + CloudAuthorizationRelease) {
             syncV2Product.release()
+            clearRejectedChoiceObjects(session)
             releaseCloudDevice(
                 revokeRemote = {
                     CloudHttpDeadline.runOrNull<Unit>(LogoutHttpTimeout.CLOUD_DEVICE_MILLIS) {
@@ -502,6 +504,11 @@ class PhoneCloudSyncService(
             settings.contentGeneration?.let { client.useContentGeneration(session, it) }
         }
     }
+    private fun clearRejectedChoiceObjects(session: PhoneAccountSession) {
+        val database = syncV2Database?.invoke()?.openHelper?.writableDatabase ?: return
+        SyncV2RejectedChoiceObjects.clearAccount(database, session.userId.replace("-", "").lowercase())
+    }
+
     private fun clearCloudScope(session: PhoneAccountSession, reason: String = "account_release") {
         traceSync("cloud-scope-clear:$reason")
         // Migrate existing installations before removing the only local evidence.
@@ -511,6 +518,7 @@ class PhoneCloudSyncService(
             _state.value = PhoneCloudSyncState()
         }
         syncV2Product.release()
+        clearRejectedChoiceObjects(session)
         currentMigration=null
         _migrationState.value=CloudMigrationUiState("unavailable",errorCode="migration_scope_changed")
         settings.bindScope(client.backendBaseUrl, session.userId)
@@ -1075,6 +1083,7 @@ class PhoneCloudSyncService(
         val initialized = settings.isResetInitialized(client.scopeId(session), bootstrap.libraryEpoch)
         if (!initialized || settings.libraryEpoch != bootstrap.libraryEpoch || cloudResetPaused(session)) {
             stopForCloudReset(session, upgrade = false)
+            clearRejectedChoiceObjects(session)
             keyManager.archiveCloudResetKeys(session.userId, settings.libraryEpoch)
             settings.libraryEpoch = bootstrap.libraryEpoch
         }
@@ -1173,6 +1182,7 @@ class PhoneCloudSyncService(
                             settings.setResetPause(client.scopeId(session), RESET_ATTEMPT)
                         }
                         syncV2Product.release()
+                        clearRejectedChoiceObjects(session)
                     },
                     execute = {
                         val deadline = CloudHttpDeadline.after(30_000)

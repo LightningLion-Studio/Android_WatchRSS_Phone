@@ -27,6 +27,7 @@ internal object SyncV2Schema {
             beforeBusinessOpen(db)
             if(BuildConfig.SYNC_OBJECTS_V2_LOCAL_PROJECTION)install(db)
             else {
+                SyncV2RejectedChoiceObjects.purge(db)
                 SyncV2UnconfirmedWrite.recoverExisting(db)
                 if(hasColumn(db,"syncv2_control","enabled"))db.execSQL("UPDATE syncv2_control SET enabled=0 WHERE enabled!=0")
             }
@@ -49,6 +50,8 @@ internal object SyncV2Schema {
                 "CREATE TABLE IF NOT EXISTS syncv2_p5_channels(scope TEXT NOT NULL,side TEXT NOT NULL,entity_key TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,side,entity_key))",
                 "CREATE TABLE IF NOT EXISTS syncv2_p5_ref_index(scope TEXT NOT NULL,parent_oid TEXT NOT NULL,refs_oid TEXT NOT NULL,body BLOB,PRIMARY KEY(scope,parent_oid))",
                 "CREATE TABLE IF NOT EXISTS syncv2_p5_detached(scope TEXT NOT NULL,action_id TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,action_id))",
+                SyncV2RejectedChoiceObjects.schema,
+                SyncV2RejectedChoiceObjects.expiryIndex,
                 "CREATE TABLE IF NOT EXISTS syncv2_p5_objects(scope TEXT NOT NULL,action_id TEXT NOT NULL,oid TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,action_id,oid))",
                 "CREATE TABLE IF NOT EXISTS syncv2_p5_rows(scope TEXT NOT NULL,action_id TEXT NOT NULL,entity_key TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,action_id,entity_key))",
                 "CREATE TABLE IF NOT EXISTS syncv2_recovery_chunks(scope TEXT NOT NULL,copy_id TEXT NOT NULL,kind TEXT NOT NULL,ordinal INTEGER NOT NULL,bytes BLOB NOT NULL,PRIMARY KEY(scope,copy_id,kind,ordinal))",
@@ -80,6 +83,7 @@ internal object SyncV2Schema {
                 "CREATE TABLE IF NOT EXISTS syncv2_scan(scope TEXT NOT NULL,domain TEXT NOT NULL,binding TEXT NOT NULL,r0 TEXT NOT NULL,r1 TEXT,page_key TEXT NOT NULL,tail_seq INTEGER NOT NULL,complete INTEGER NOT NULL,PRIMARY KEY(scope,domain))",
                 "CREATE TABLE IF NOT EXISTS syncv2_legacy_inbox(scope TEXT NOT NULL,peer TEXT NOT NULL,version INTEGER NOT NULL,cursor TEXT NOT NULL,arrival INTEGER NOT NULL,body_hash TEXT NOT NULL,body BLOB NOT NULL,route TEXT NOT NULL,applied INTEGER NOT NULL,PRIMARY KEY(scope,peer,version,cursor),UNIQUE(scope,peer,version,arrival))"
             ).forEach(db::execSQL)
+            SyncV2RejectedChoiceObjects.purge(db)
             if(!hasColumn(db,"syncv2_p5_catalog","auth"))db.execSQL("ALTER TABLE syncv2_p5_catalog ADD COLUMN auth BLOB")
             if(!hasColumn(db,"syncv2_p5_ref_index","body"))db.execSQL("ALTER TABLE syncv2_p5_ref_index ADD COLUMN body BLOB")
             if(!hasColumn(db,"syncv2_p5_catalog","needs_choice")) {

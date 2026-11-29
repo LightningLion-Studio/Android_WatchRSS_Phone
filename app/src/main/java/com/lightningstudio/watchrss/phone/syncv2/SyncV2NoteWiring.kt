@@ -95,7 +95,9 @@ internal object SyncV2NoteWiring {
     fun seal(identity: SyncV2Identity, signer: SyncV2Signing, contentKey: ByteArray, keyVersion: Long,
         db: SupportSQLiteDatabase, scope: String, entityKey: String, ordinaryState: JSONObject,
         writeEnabled: Boolean, authors: SyncV2Authors?, remoteRevision: String?, remoteSegmentOids: List<String>,
-        remoteRefsMaps: JSONObject?, outboxOwned: Boolean): Sealed? {
+        remoteRefsMaps: JSONObject?, outboxOwned: Boolean,
+        sealState: ((ByteArray) -> Pair<String, ByteArray>)? = null,
+        buildRefs: ((String, JSONArray, MutableMap<String, ByteArray>) -> JSONObject)? = null): Sealed? {
         val payload = ordinaryState.getJSONObject("payload")
         val m = SyncV2NoteSegments.measure(entityKey, payload, ordinaryState.getJSONArray("requiredFeatures"))
         if (m.shortPlainBytes <= SyncV2NoteSegments.LIMIT) return null
@@ -119,6 +121,13 @@ internal object SyncV2NoteWiring {
             reuse = SyncV2NoteClosure.reusable(ctx, entries).cache
         }
         val objects = linkedMapOf<String, ByteArray>()
+        fun sealWireState(canonical: ByteArray): Pair<String, ByteArray> =
+            sealState?.invoke(canonical)
+                ?: SyncV2Envelope.seal(identity, contentKey, keyVersion, "state", canonical).let { it.oid to it.bytes }
+        fun refsFor(oid: String, segments: JSONArray): JSONObject =
+            buildRefs?.invoke(oid, segments, objects) ?: SyncV2Index.refs(identity, signer, oid, segments).also {
+                objects[SyncV2Codec.oid("state-refs", it)] = SyncV2Codec.utf8(SyncV2Codec.canonical(it))
+            }
         var uploaded = 0; var reused = 0
         val ids = mutableListOf<String>()
         val encoded = SyncV2NoteSegments.encode(entityKey, payload, ordinaryState.getJSONArray("requiredFeatures"), revision,
@@ -132,30 +141,24 @@ internal object SyncV2NoteWiring {
                 refsByOid[hit.first]?.let { (refsOid, refsRaw) -> objects.putIfAbsent(refsOid, refsRaw) }
                 return@encode hit.first
             }
-            val sealed = SyncV2Envelope.seal(identity, contentKey, keyVersion, "state", canonical)
-            require(sealed.oid == "state:sha256:${SyncV2Codec.hex(SyncV2Codec.sha(sealed.bytes))}")
-            objects[sealed.oid] = sealed.bytes; uploaded++
-            ids.add(index, sealed.oid); sealed.oid
+            val (oid, bytes) = sealWireState(canonical)
+            require(oid == "state:sha256:${SyncV2Codec.hex(SyncV2Codec.sha(bytes))}")
+            objects[oid] = bytes; uploaded++
+            ids.add(index, oid); oid
         }
         require(encoded.form == "segmented" && encoded.noteRevision == revision && ids.size == encoded.segmentCount)
         // Wire objects are content-addressed by their SEALED bytes, exactly like ordinary states.
-        val parentBytes = SyncV2Envelope.seal(identity, contentKey, keyVersion, "state", SyncV2Codec.utf8(SyncV2Codec.canonical(encoded.state)))
-        val parentOid = parentBytes.oid
-        objects[parentOid] = parentBytes.bytes
-        val parentRefs = SyncV2Index.refs(identity, signer, parentOid, JSONArray(ids))
-        objects[SyncV2Codec.oid("state-refs", parentRefs)] = SyncV2Codec.utf8(SyncV2Codec.canonical(parentRefs))
-        val childRefs = ids.map { oid ->
-            val signed = SyncV2Index.refs(identity, signer, oid)
-            objects[SyncV2Codec.oid("state-refs", signed)] = SyncV2Codec.utf8(SyncV2Codec.canonical(signed))
-            signed
-        }
+        val (parentOid, parentBytes) = sealWireState(SyncV2Codec.utf8(SyncV2Codec.canonical(encoded.state)))
+        objects[parentOid] = parentBytes
+        val parentRefs = refsFor(parentOid, JSONArray(ids))
+        val childRefs = ids.map { refsFor(it, JSONArray()) }
         // Persist the binding with the publish staging decision (25.3). A local delete records the
         // lifetime boundary {deleted, invalidated} so a rebuild can never reuse sealed segments (R2).
         val reservation=SyncV2NoteBudget.reserve(db,scope,entityKey,m.shortPlainBytes,encoded.closureStoredBytesUpperBound,payload)
         try {
         val removing = payload.optBoolean("deleted", false)
         putBinding(db, scope, entityKey, revision, removing, removing && priorExisted(db, scope, entityKey))
-        return Sealed(parentOid, parentBytes.bytes, parentRefs, childRefs, ids, objects,
+        return Sealed(parentOid, parentBytes, parentRefs, childRefs, ids, objects,
             uploaded, reused, revision, encoded.closureStoredBytesUpperBound, encoded.streamBytes,reservation)
         }catch(e:Throwable){reservation.close();throw e}
     }

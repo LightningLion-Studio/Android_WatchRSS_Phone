@@ -12,6 +12,7 @@ import com.lightningstudio.watchrss.phone.data.db.PhoneSavedItemEntity
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
 import com.lightningstudio.watchrss.phone.data.model.canRecoverSavedRssBodyFrom
 import com.lightningstudio.watchrss.phone.data.repo.PhoneCompanionRepository
+import com.lightningstudio.watchrss.phone.data.storage.TransferTemporaryFiles
 import com.lightningstudio.watchrss.phone.connection.bluetooth.LibrarySyncPayload
 import com.lightningstudio.watchrss.phone.data.reader.ReaderPresetRepository
 import kotlinx.coroutines.Dispatchers
@@ -87,43 +88,54 @@ class WatchRssBackupService(
     }
 
     suspend fun createCloudPrivateArchive(): ByteArray = withContext(Dispatchers.IO) {
-        val file=createCloudPrivateArchiveFile()
-        try { file.readBytes() } finally { file.delete() }
+        createCloudPrivateArchiveExport().use { it.file.readBytes() }
     }
 
-    suspend fun createCloudPrivateArchiveFile(): File = createCloudPrivateArchiveExport().file
+    internal class PrivateArchiveExport(
+        private val lease: TransferTemporaryFiles.Lease,
+        val articleIds: Set<String>,
+        val bookIds: Set<String>
+    ) : AutoCloseable by lease {
+        val file: File get() = lease.file
+    }
 
-    internal data class PrivateArchiveExport(val file: File, val articleIds: Set<String>, val bookIds: Set<String> = emptySet())
-    internal suspend fun createCloudPrivateArchiveExport(): PrivateArchiveExport = withContext(Dispatchers.IO) {
-        cloudWork.exports++
-        articleProvenance.requireExportable()
-        // Real snapshot time lives in the authenticated cloud manifest. Do not churn body chunks.
-        val allArticles = repository.getPrivateArticlesForCloudArchive()
-        val exportedAt = 1L
-        val privateArticles = allArticles.filter(CloudContentPolicy::privateBody)
-        val privateSnapshot = WatchRssBackupSnapshot(
-            exportedAt = exportedAt,
-            appVersion = "",
-            dataStructureVersion = WatchRssBackupArchive.CURRENT_DATA_STRUCTURE_VERSION,
-            sources = emptyList(),
-            articles = privateArticles,
-            savedItems = emptyList(),
-            readerSnapshot = readerPresetRepository.exportSnapshot(),
-            appMeta = database.appMetaDao().getAll().sortedBy { it.key },
-            bookPackages = repository.books?.availableBooks().orEmpty().map{(state,file)->BookArchiveContent(
-                JSONObject().put("bookId",state.getString("bookId")).put("fingerprint",state.getString("fingerprint")).put("title",state.getString("title"))
-                    .put("chapterCount",state.getInt("chapterCount")).put("sourceUrl",state.optString("sourceUrl")).put("kind",state.optString("kind")).put("packagePath","books/${state.getString("bookId")}.jsonl"),file)}
-        ).let {
-            it.copy(readerResources = readerResources(requireNotNull(it.readerSnapshot)))
+    internal suspend fun createCloudPrivateArchiveExport(): PrivateArchiveExport {
+        var lease: TransferTemporaryFiles.Lease? = null
+        try {
+            return withContext(Dispatchers.IO) {
+                cloudWork.exports++
+                articleProvenance.requireExportable()
+                // Real snapshot time lives in the authenticated cloud manifest. Do not churn body chunks.
+                val allArticles = repository.getPrivateArticlesForCloudArchive()
+                val exportedAt = 1L
+                val privateArticles = allArticles.filter(CloudContentPolicy::privateBody)
+                val privateSnapshot = WatchRssBackupSnapshot(
+                    exportedAt = exportedAt,
+                    appVersion = "",
+                    dataStructureVersion = WatchRssBackupArchive.CURRENT_DATA_STRUCTURE_VERSION,
+                    sources = emptyList(),
+                    articles = privateArticles,
+                    savedItems = emptyList(),
+                    readerSnapshot = readerPresetRepository.exportSnapshot(),
+                    appMeta = database.appMetaDao().getAll().sortedBy { it.key },
+                    bookPackages = repository.books?.availableBooks().orEmpty().map{(state,file)->BookArchiveContent(
+                        JSONObject().put("bookId",state.getString("bookId")).put("fingerprint",state.getString("fingerprint")).put("title",state.getString("title"))
+                            .put("chapterCount",state.getInt("chapterCount")).put("sourceUrl",state.optString("sourceUrl")).put("kind",state.optString("kind")).put("packagePath","books/${state.getString("bookId")}.jsonl"),file)}
+                ).let {
+                    it.copy(readerResources = readerResources(requireNotNull(it.readerSnapshot)))
+                }
+                val archive = TransferTemporaryFiles.createArchive(appContext.cacheDir).also { lease = it }
+                val projected = CloudPrivateArchive.project(privateSnapshot)
+                archive.file.outputStream().buffered().use { output ->
+                    WatchRssBackupArchive.write(projected, output)
+                }
+                PrivateArchiveExport(archive, projected.articles.mapTo(hashSetOf()) { it.articleId },
+                    projected.bookPackages.mapTo(hashSetOf()) { it.metadata.getString("bookId") })
+            }
+        } catch (error: Throwable) {
+            lease?.close()
+            throw error
         }
-        val directory = File(appContext.cacheDir, "cloud-staging").apply { mkdirs() }
-        val archive = File.createTempFile("private-library-", ".wrss", directory)
-        val projected=CloudPrivateArchive.project(privateSnapshot)
-        archive.outputStream().buffered().use { output ->
-            WatchRssBackupArchive.write(projected, output)
-        }
-        PrivateArchiveExport(archive, projected.articles.mapTo(hashSetOf()){it.articleId},
-            projected.bookPackages.mapTo(hashSetOf()){it.metadata.getString("bookId")})
     }
 
     internal data class PrivateOverlayExport(val objects:List<com.lightningstudio.watchrss.phone.cloud.CloudLogicalObject>,

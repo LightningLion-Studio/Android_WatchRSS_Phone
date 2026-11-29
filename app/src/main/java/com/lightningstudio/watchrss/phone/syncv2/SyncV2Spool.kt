@@ -1,14 +1,19 @@
 package com.lightningstudio.watchrss.phone.syncv2
 
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.lightningstudio.watchrss.phone.data.storage.TransferTemporaryFiles
 import org.json.JSONObject
 
 /** Disk staging for a control round. Only keys and lengths survive across entities.
  * Values are sealed wire objects or locally encrypted rows. No cleartext enters the spool.
  * The owner closes the spool on success and failure, including before exposing an ACK. */
 internal class SyncV2Spool(db: SupportSQLiteDatabase, private val afterWrite: () -> Unit = {}) : AbstractMutableMap<String, ByteArray>(), AutoCloseable {
-    private val directory = try{java.nio.file.Files.createTempDirectory(
-        syncV2SpoolDirectory(db).toPath(), "syncv2-spool-").toFile()}catch(e:java.io.IOException){SyncV2Codec.fail("storage_pressure")}.also {
+    private val lease = try {
+        TransferTemporaryFiles.createSpool(syncV2SpoolDirectory(db))
+    } catch (_: java.io.IOException) {
+        SyncV2Codec.fail("storage_pressure")
+    }
+    private val directory = lease.file.also {
         it.setReadable(false,false);it.setWritable(false,false);it.setExecutable(false,false)
         it.setReadable(true,true);it.setWritable(true,true);it.setExecutable(true,true)
     }
@@ -54,7 +59,9 @@ internal class SyncV2Spool(db: SupportSQLiteDatabase, private val afterWrite: ()
         }
     }
     fun retain(ids: Set<String>) { for (id in lengths.keys.toList()) if (id !in ids) remove(id) }
-    override fun close() { clear();directory.delete() }
+    override fun close() {
+        try { clear() } finally { lease.close() }
+    }
 }
 
 /** Lazy transformations are deliberate: map/associateBy would retain every note body. */

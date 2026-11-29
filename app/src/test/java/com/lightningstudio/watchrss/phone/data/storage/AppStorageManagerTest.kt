@@ -30,6 +30,36 @@ class AppStorageManagerTest {
         assertFalse(variant.exists())
         assertEquals(before,CloudExportFileWitness.observe(root))
     }
+    @Test fun cacheCleanupPreservesActiveAndRecentArchives() = runBlocking {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val staging = File(context.cacheDir, TransferTemporaryFiles.CLOUD_STAGING).apply { mkdirs() }
+        val old = File(staging, "private-library.wrss").apply {
+            writeText("stale")
+            assertTrue(setLastModified(1L))
+        }
+        val oldGenerated = File(staging, "private-library-1234.wrss").apply {
+            writeText("stale")
+            assertTrue(setLastModified(1L))
+        }
+        val fresh = File(staging, "private-library-42.wrss").apply { writeText("fresh") }
+        val unrelated = File(staging, "recovery.wrss").apply { writeText("retain") }
+        val generic = File(context.cacheDir, "thumbnail.bin").apply { writeText("thumbnail") }
+        TransferTemporaryFiles.createArchive(context.cacheDir).use { lease ->
+            lease.file.writeText("active")
+            assertTrue(lease.file.setLastModified(1L))
+
+            assertEquals(19L, AppStorageManager(context).clearCache())
+
+            assertFalse(old.exists())
+            assertFalse(oldGenerated.exists())
+            assertFalse(generic.exists())
+            assertEquals("fresh", fresh.readText())
+            assertEquals("retain", unrelated.readText())
+            assertEquals("active", lease.file.readText())
+        }
+        assertFalse(staging.listFiles().orEmpty().any { it.lastModified() == 1L })
+    }
+
     @Test fun summaryTotalUsesTheRecentResultUntilTheIntervalEndsOrACleanupChangesIt()=runBlocking {
         val context:Context=RuntimeEnvironment.getApplication()
         var now=1_000L

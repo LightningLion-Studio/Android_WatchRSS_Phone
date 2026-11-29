@@ -1367,7 +1367,11 @@ internal fun ReaderSettingsHost(
                         storageBusy = true
                         scope.launch {
                             runCatching {
-                                container.appStorageManager.clearCache()
+                                container.appStorageManager.clearCache {
+                                    if (BuildConfig.SYNC_V2 && container.accountRepository.hasUsableSession) {
+                                        container.cloudSyncService.cleanRetiredLegacyCache()
+                                    } else 0L
+                                }
                             }.onSuccess { cleared ->
                                 storageStats = container.appStorageManager.calculate()
                                 message = if (cleared > 0L) {

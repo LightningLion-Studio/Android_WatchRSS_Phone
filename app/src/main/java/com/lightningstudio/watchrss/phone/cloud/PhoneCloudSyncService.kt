@@ -21,6 +21,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.sync.withPermit
 
 import android.content.Context
+import com.lightningstudio.watchrss.phone.data.storage.TransferTemporaryFiles
 import java.time.Instant
 import android.os.Build
 import com.lightningstudio.watchrss.phone.account.PhoneAccountRepository
@@ -891,10 +892,9 @@ class PhoneCloudSyncService(
             downloadBytes += head.manifestSizeBytes
             downloadBytes += snapshot.chunks.sumOf(CloudDownloadObject::sizeBytes)
         }
-        val privateArchive = backupService.createCloudPrivateArchiveFile()
-        val uploadBytes = privateArchive.length() +
-            128 * 1024L
-        privateArchive.delete()
+        val uploadBytes = backupService.createCloudPrivateArchiveExport().use {
+            it.file.length() + 128 * 1024L
+        }
         return CloudTransferEstimate(uploadBytes, downloadBytes)
     }
 
@@ -1895,8 +1895,32 @@ class PhoneCloudSyncService(
                 updateSyncState {it.copy(phase=CloudSyncPhase.ERROR,message="请升级到最新版本以继续同步",errorCode="cloud_format_upgrade_required")}
             }
             throw error
-        } finally { bluetoothFence.finished(automaticJob) }
+        } finally {
+            bluetoothFence.finished(automaticJob)
+            runCatching { TransferTemporaryFiles.clean(appContext) }
+            cleanRetiredLegacyCache(session)
+        }
     }
+
+    internal suspend fun cleanRetiredLegacyCache(): Long =
+        syncMutex.run(false, { 0L }) {
+            accountRepository.session.value?.let(::cleanRetiredLegacyCache) ?: 0L
+        }
+
+    // Called under syncMutex. A feature flag alone does not prove the v2 lane is live.
+    private fun cleanRetiredLegacyCache(session: PhoneAccountSession): Long = runCatching {
+        if (!usesSyncV2 || syncV2Product.headOwner(session.userId) == null ||
+            !accountRepository.hasUsableSession || accountRepository.cloudSessionChanging ||
+            cloudResetPaused(session) || formatWritePolicy.localMigration ||
+            _restoreWarnings.value.any { !it.permanent }) return@runCatching 0L
+        checkApprovalOwner(session)
+        val scope = client.scopeId(session)
+        cache.pruneRetiredChunks(scope, System.currentTimeMillis() - TransferTemporaryFiles.GRACE_MILLIS) {
+            !migrationPreferences.hasPending(migrationContext()) &&
+                !recordStore.hasCycleBlockers(scope) &&
+                syncV2Product.headOwner(session.userId) != null
+        }
+    }.getOrDefault(0L)
 
     private suspend fun syncV2Pass(
         session: PhoneAccountSession,
@@ -2771,7 +2795,7 @@ class PhoneCloudSyncService(
             heads.filter { it.sourceDeviceId == deviceId }.mapNotNull { head -> head.completedAt?.let { runCatching { java.time.Instant.parse(it).toEpochMilli() }.getOrNull() } }.maxOrNull() ?: 0)
         if (!CloudContentPolicy.shouldPublish(contentChanged, manual || ownershipUpgrade, lastPublished, System.currentTimeMillis())) {
             val due = if (contentChanged && !manual) lastPublished + CloudContentPolicy.MIN_SNAPSHOT_INTERVAL_MS else 0L
-            createdArchive?.file?.delete()
+            createdArchive?.close()
             if (due > 0) PhoneCloudSyncWorker.scheduleSnapshot(appContext,due-System.currentTimeMillis())
             val stillProven=if(fullTransfer && privateObservation==CloudExportFileWitness.observePrivate(appContext.filesDir))provenOwnManifests else emptyList()
             return UploadOutcome(false,0,ownershipReady=!ownershipUpgrade,confirmedArticleIds=CloudSnapshotReuse.completedArticleIds(stillProven,owner,keyVersion,privateFingerprint),deferredUntil=due,confirmedBookIds=CloudSnapshotReuse.completedBookIds(stillProven,owner,keyVersion,privateFingerprint))
@@ -2822,7 +2846,7 @@ class PhoneCloudSyncService(
                     cache.storeChunk(client.scopeId(session), descriptor.ciphertextSha256, materialize())
                 }
             }
-        ) } finally { createdArchive?.file?.delete() }
+        ) } finally { createdArchive?.close() }
         encrypted.newCiphertextChunks.forEach { (sha, bytes) ->
             cache.storeChunk(client.scopeId(session), sha, bytes)
         }
@@ -2912,7 +2936,7 @@ class PhoneCloudSyncService(
             publishedHead=CloudSnapshotHead(encrypted.manifest.snapshotId,deviceId,encrypted.manifest.deviceSequence,keyVersion,
                 CloudSnapshotCodec.sha256(encrypted.encryptedManifest),encrypted.encryptedManifest.size.toLong(),parentHeads,observedHeads), confirmedArticleIds=if (privateStillProven && privateFingerprint == backupService.privateCloudFingerprint()) bodyIds else emptySet(),
             confirmedBookIds=if (privateStillProven && privateFingerprint == backupService.privateCloudFingerprint()) bookIds else emptySet())
-        } finally {createdArchive?.file?.delete()}
+        } finally {createdArchive?.close()}
     }
 
     private fun loadLatestManifest(

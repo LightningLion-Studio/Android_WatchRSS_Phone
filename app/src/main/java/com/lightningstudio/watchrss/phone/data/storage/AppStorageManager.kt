@@ -76,15 +76,23 @@ class AppStorageManager(
         (before - directory.sizeRecursively()).coerceAtLeast(0L)
     }
 
-    suspend fun clearCache(): Long = withContext(Dispatchers.IO) {
+    suspend fun clearCache(): Long = clearCache { 0L }
+
+    internal suspend fun clearCache(cleanRetiredCloudCache: suspend () -> Long): Long = withContext(Dispatchers.IO) {
+        val temporaryBytes = cleanTransferTemporaryFiles()
+        val retiredCloudBytes = cleanRetiredCloudCache()
         val before = appContext.cacheDir.sizeRecursively() +
             appContext.externalCacheDirs.filterNotNull().sumOf { it.sizeRecursively() }
-        appContext.cacheDir.deleteChildren()
+        appContext.cacheDir.deleteChildren(except = TransferTemporaryFiles.CLOUD_STAGING)
         appContext.externalCacheDirs.filterNotNull().forEach { it.deleteChildren() }
         recent = null
         val after = appContext.cacheDir.sizeRecursively() +
             appContext.externalCacheDirs.filterNotNull().sumOf { it.sizeRecursively() }
-        (before - after).coerceAtLeast(0L)
+        temporaryBytes + retiredCloudBytes + (before - after).coerceAtLeast(0L)
+    }
+
+    internal suspend fun cleanTransferTemporaryFiles(): Long = withContext(Dispatchers.IO) {
+        TransferTemporaryFiles.clean(appContext).also { if (it > 0L) recent = null }
     }
 
     private fun File.sizeRecursively(): Long = when {
@@ -93,8 +101,8 @@ class AppStorageManager(
         else -> listFiles().orEmpty().sumOf { it.sizeRecursively() }
     }
 
-    private fun File.deleteChildren() {
-        listFiles().orEmpty().forEach { child ->
+    private fun File.deleteChildren(except: String? = null) {
+        listFiles().orEmpty().filterNot { it.name == except }.forEach { child ->
             if (child.isDirectory) child.deleteRecursively() else child.delete()
         }
     }

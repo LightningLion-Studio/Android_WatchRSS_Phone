@@ -760,8 +760,8 @@ class CloudSlimSnapshotRegressionTest {
                 val ids=WatchRssBackupArchive.read(ByteArrayInputStream(export.file.readBytes())).articles.map { it.articleId }.toSet()
                 assertEquals(setOf("saved-first"),ids);assertEquals(ids,export.articleIds)
                 assertEquals(setOf("saved-first","saved-empty"),later.articleIds)
-            } finally { later.file.delete() }
-        } finally { export.file.delete() }
+            } finally { later.close() }
+        } finally { export.close() }
     }
     @Test fun actualResolve429OnlySkipsItsChannelAndCloudWritesContinue()=runBlocking<Unit> {
         val f=fixture();f.subscription()
@@ -838,7 +838,7 @@ class CloudSlimSnapshotRegressionTest {
         assertTrue(exported.articleIds.isEmpty());assertEquals(1,exported.bookIds.size)
         val image=try{codec.create(key,1,"phone",1,listOf(CloudLogicalObject("private-library.wrss",exported.file.readBytes())),snapshotSettings=snapshotOwner.settings().put(CloudSnapshotReuse.OWN_OBJECTS_SETTING,1)
             .put("snapshotContentLayout",3).put("privateBodyFingerprintV2",f.backup.privateCloudFingerprint())
-            .put("privateBodyBookIds",JSONArray(exported.bookIds.toList())))}finally{exported.file.delete()}
+            .put("privateBodyBookIds",JSONArray(exported.bookIds.toList())))}finally{exported.close()}
         val fp=f.backup.privateCloudFingerprint()
         f.sync.retireSavedRssIndexes(session,"epoch",emptySet(),CloudSnapshotReuse.completedBookIds(emptyList(),snapshotOwner,1,fp))
         assertFalse(f.server.records.getValue(legacy).optBoolean("tombstone"))

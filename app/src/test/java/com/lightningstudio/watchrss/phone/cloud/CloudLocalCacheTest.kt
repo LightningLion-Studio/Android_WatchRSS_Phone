@@ -94,6 +94,40 @@ class CloudLocalCacheTest {
         assertNull(cache.loadChunk(userId, sha))
     }
 
+    @Test
+    fun `retired cache removes only old unreferenced chunks in the selected scope`() = withCache { root, cache ->
+        fun chunk(owner: String, value: String, modified: Long): String {
+            val bytes = value.toByteArray()
+            val hash = CloudSnapshotCodec.sha256(bytes)
+            cache.storeChunk(owner, hash, bytes)
+            assertTrue(root.walkTopDown().first { it.name == "$hash.bin" }.setLastModified(modified))
+            return hash
+        }
+        val old = chunk("owner", "orphan", 1L)
+        val fresh = chunk("owner", "recent", 3_000L)
+        val referenced = chunk("owner", "restore", 1L)
+        val other = chunk("other", "other-scope", 1L)
+        cache.storeManifest("owner", "snapshot-1", byteArrayOf(1), markAsLocalHead = true)
+
+        // A missing reference sidecar or any pending upload makes the closure uncertain.
+        assertEquals(0L, cache.pruneRetiredChunks("owner", 2_000L) { true })
+        cache.recordManifestReferences("owner", "snapshot-1", listOf(referenced))
+        cache.storePendingManifest("owner", "snapshot-2", byteArrayOf(2), listOf(old))
+        assertEquals(0L, cache.pruneRetiredChunks("owner", 2_000L) { true })
+        assertArrayEquals("orphan".toByteArray(), cache.loadChunk("owner", old))
+        cache.clearPendingManifest("owner", "snapshot-2")
+        cache.recordManifestReferences("owner", "snapshot-2", emptyList())
+
+        assertEquals(0L, cache.pruneRetiredChunks("owner", 2_000L) { false })
+        assertArrayEquals("orphan".toByteArray(), cache.loadChunk("owner", old))
+        assertEquals(6L, cache.pruneRetiredChunks("owner", 2_000L) { true })
+        assertNull(cache.loadChunk("owner", old))
+        assertArrayEquals("recent".toByteArray(), cache.loadChunk("owner", fresh))
+        assertArrayEquals("restore".toByteArray(), cache.loadChunk("owner", referenced))
+        assertArrayEquals("other-scope".toByteArray(), cache.loadChunk("other", other))
+        assertEquals("snapshot-1", cache.loadLatestManifest("owner")?.first)
+    }
+
     private fun withCache(block: (File, CloudLocalCache) -> Unit) {
         val root = Files.createTempDirectory("watchrss-cloud-cache-test").toFile()
         try {

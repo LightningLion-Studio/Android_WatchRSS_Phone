@@ -2,6 +2,8 @@ package com.lightningstudio.watchrss.phone.cloud
 
 import android.content.Context
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 
 class CloudLocalCache internal constructor(
     private val root: File
@@ -11,6 +13,7 @@ class CloudLocalCache internal constructor(
         directoryName: String = "cloud-cache"
     ) : this(File(context.applicationContext.filesDir, directoryName))
 
+    @Synchronized
     fun storeManifest(
         userId: String,
         snapshotId: String,
@@ -24,6 +27,7 @@ class CloudLocalCache internal constructor(
     }
 
     /** Unfinished upload is a reuse source, never an acknowledged cloud head. */
+    @Synchronized
     fun storePendingManifest(userId: String, snapshotId: String, bytes: ByteArray, chunks: Collection<String>) {
         storeManifest(userId, snapshotId, bytes, markAsLocalHead = false)
         recordManifestReferences(userId, snapshotId, chunks)
@@ -42,6 +46,7 @@ class CloudLocalCache internal constructor(
         if (loadPendingManifest(userId)?.first == snapshotId) pendingFile(userId).delete()
     }
 
+    @Synchronized
     fun recordManifestReferences(
         userId: String,
         snapshotId: String,
@@ -68,6 +73,7 @@ class CloudLocalCache internal constructor(
         return loadManifest(userId, snapshotId)?.let { snapshotId to it }
     }
 
+    @Synchronized
     fun storeChunk(userId: String, sha256: String, bytes: ByteArray) {
         require(CloudSnapshotCodec.sha256(bytes) == sha256) { "缓存加密块哈希不匹配" }
         atomicWrite(chunkFile(userId, sha256), bytes)
@@ -94,6 +100,7 @@ class CloudLocalCache internal constructor(
         prune(userId)
     }
 
+    @Synchronized
     fun prune(
         userId: String,
         maxBytes: Long = DEFAULT_MAX_CACHE_BYTES,
@@ -189,6 +196,38 @@ class CloudLocalCache internal constructor(
         )
     }
 
+    /** Keep the entire closure of every retained manifest, including legacy restore sources. */
+    @Synchronized
+    internal fun pruneRetiredChunks(userId: String, cutoff: Long, canDelete: () -> Boolean): Long {
+        val directory = userDirectory(userId)
+        val manifests = File(directory, "manifests")
+        val chunks = File(directory, "chunks")
+        if (listOf(root, directory, manifests, chunks).any { !Files.isDirectory(it.toPath(), NOFOLLOW_LINKS) } ||
+            Files.exists(pendingFile(userId).toPath(), NOFOLLOW_LINKS)) return 0L
+
+        val manifestFiles = manifests.listFiles() ?: return 0L
+        val referenced = HashSet<String>()
+        for (manifest in manifestFiles.filter { it.name.endsWith(MANIFEST_SUFFIX) }) {
+            val refs = File(manifests, manifest.name.removeSuffix(MANIFEST_SUFFIX) + ".refs")
+            if (!Files.isRegularFile(refs.toPath(), NOFOLLOW_LINKS)) return 0L
+            val hashes = refs.readLines()
+            if (hashes.any { !it.matches(SHA256) }) return 0L
+            referenced.addAll(hashes)
+        }
+        val candidates = chunks.listFiles().orEmpty()
+            .filter { it.name.matches(CHUNK_SHARD) && Files.isDirectory(it.toPath(), NOFOLLOW_LINKS) }
+            .flatMap { shard ->
+                shard.listFiles().orEmpty().filter { file ->
+                    val hash = file.name.removeSuffix(CHUNK_SUFFIX)
+                    file.name.endsWith(CHUNK_SUFFIX) && hash.matches(SHA256) &&
+                        hash.startsWith(shard.name) && hash !in referenced &&
+                        Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) && file.lastModified() in 1 until cutoff
+                }
+            }
+        if (candidates.isEmpty() || !canDelete()) return 0L
+        return candidates.sumOf(::deleteFile)
+    }
+
     private fun manifestFile(userId: String, snapshotId: String): File {
         require(snapshotId.matches(SAFE_ID)) { "快照标识无效" }
         return File(userDirectory(userId), "manifests/$snapshotId.bin")
@@ -227,6 +266,7 @@ class CloudLocalCache internal constructor(
         private const val CHUNK_SUFFIX = ".bin"
         private const val TEMPORARY_SUFFIX = ".tmp"
         private val SAFE_ID = Regex("""[a-zA-Z0-9-]{1,128}""")
+        private val CHUNK_SHARD = Regex("[0-9a-f]{2}")
         private val SHA256 = Regex("""[0-9a-f]{64}""")
 
         private fun deleteFile(file: File): Long {

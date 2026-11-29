@@ -197,6 +197,7 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
             override fun onActivityDestroyed(activity: Activity) = Unit
         })
         refreshClientConfig()
+        appScope.launch { runCatching { container.appStorageManager.cleanTransferTemporaryFiles() } }
         appScope.launch { container.btSyncTelemetry.onAppEntry() }
         appScope.launch {
             container.accountRepository.initialize()

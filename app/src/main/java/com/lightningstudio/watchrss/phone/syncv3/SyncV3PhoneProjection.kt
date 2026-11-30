@@ -27,7 +27,7 @@ internal class SyncV3PhoneProjection(private val database: PhoneCompanionDatabas
         ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0)) } }
     }
 
-    fun bookProgress(book: JSONObject): SyncV3Entity {
+    fun bookProgress(book: JSONObject, prior: JSONObject? = null): SyncV3Entity? {
         val id = book.getString("bookId")
         val count = book.getInt("chapterCount")
         require(count in 1..100_000)
@@ -65,7 +65,7 @@ internal class SyncV3PhoneProjection(private val database: PhoneCompanionDatabas
             val fields = JSONObject(row.getString(1))
             update(row.getInt(0), fields.getBoolean("isRead"), fields.getDouble("readingProgress"),
                 fields.getLong("readingPositionBytes"), fields.getLong("readingPositionChangedAt"),
-                fields.getBoolean("favoriteSaved"), fields.getLong("favoriteChangedAt"))
+                fields.optBoolean("favoriteSaved"), fields.optLong("favoriteChangedAt"))
         }
         rows("""SELECT c.chapterIndex,a.isRead,a.readingProgress,a.readingPositionBytes,
                 CASE WHEN a.readingPositionChangedAt>0 THEN a.readingPositionChangedAt
@@ -92,6 +92,10 @@ internal class SyncV3PhoneProjection(private val database: PhoneCompanionDatabas
         for (index in sparse.extra) stamp(index, "read", readTimes[index], 1)
         for (index in sparse.unread) stamp(index, "read", readTimes[index], 0)
         for (index in sparse.starred) stamp(index, "starred", starTimes[index], 1)
+        if (prior != null) for (index in 1..count) {
+            if (index in read || readTimes[index] <= stampTime(prior.getString("readMaxHlc"))) continue
+            stamp(index, "read", readTimes[index], 0)
+        }
         val deletionsAt = book.optLong("deletionClock")
         for (index in deleted) stamp(index, "deleted", deletionsAt, 1)
         val unstarred = (1..count).asSequence().filter { starTimes[it] > 0 && it !in starred }
@@ -103,8 +107,10 @@ internal class SyncV3PhoneProjection(private val database: PhoneCompanionDatabas
             .put("extraRead", JSONArray(sparse.extra)).put("unreadExceptions", JSONArray(sparse.unread))
             .put("starredOrdinals", JSONArray(sparse.starred)).put("deletedOrdinals", JSONArray(deleted))
             .put("ordinalStamps", stamps)
+        val latest = maxOf(cursorTime, deletionsAt, starTimes.max())
+        if (prior == null && latest == 0L && read.isEmpty() && starred.isEmpty() && deleted.isEmpty()) return null
         return SyncV3Entity(SyncV3EntityKey("book_progress", id), "0",
-            hlc(maxOf(cursorTime, deletionsAt, starTimes.max())), payload)
+            hlc(latest), if (prior == null) payload else SyncV3Merge.bookProgress(prior, payload))
     }
 
     private fun hlc(time: Long): String {

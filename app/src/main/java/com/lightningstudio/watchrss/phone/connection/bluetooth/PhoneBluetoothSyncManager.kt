@@ -211,6 +211,50 @@ class PhoneBluetoothSyncManager(
     internal var recordLegacyProjection:((peer:String,version:Int,cursor:String,payload:JSONObject)->Unit)?=null
     private val appContext = context.applicationContext
     private val assetHashes=NoteAssetHashCache(appContext.getSharedPreferences("watchrss_ble_asset_hashes",android.content.Context.MODE_PRIVATE))
+    internal var syncV3Cloud: com.lightningstudio.watchrss.phone.cloud.PhoneCloudSyncService? = null
+
+    /** WRB3 consumes the probe socket. Other domains continue on the ordinary library session. */
+    private suspend fun relayV3BookBodies(
+        target: PhoneBluetoothWatchDevice, owner: String, id: String,
+        releaseExisting: () -> Unit, reuseLegacy: (PhoneSyncSession) -> Unit
+    ): Set<String> = syncV3Cloud?.withSyncV3BookRelay { runtime ->
+        val plan = runtime.relayBooks() ?: return@withSyncV3BookRelay emptySet()
+        val manifests = plan.books.map { it to runtime.relayManifest(plan.library, it) }
+        // Each WRB3 session authenticates one key version. Other books retain their legacy route.
+        val version = manifests.maxOf { it.second.header.version }
+        var offer = true
+        val transport = PhoneBluetoothSyncClient(appContext, debugLog, offerSyncV3 = { offer })
+        releaseExisting()
+        val session = transport.openPersistentSession(target, deviceId, id, allowIpUpgrade = false)
+            ?: return@withSyncV3BookRelay emptySet()
+        var reused = false
+        try {
+            val response = session.bindingProbe ?: return@withSyncV3BookRelay emptySet()
+            if (target.remoteDeviceId.isNotBlank() && response.optString("deviceId") != target.remoteDeviceId)
+                throw IllegalStateException("手表身份已变化，请重新选择")
+            requireWatchSyncBinding(response, owner)
+            if (!com.lightningstudio.watchrss.phone.syncv3.SyncV3Bluetooth.supported(response)) {
+                offer = false
+                reuseLegacy(session)
+                reused = true
+                return@withSyncV3BookRelay emptySet()
+            }
+            transport.withSyncV3Transport(session, id, runtime.keys, version, deviceId, response.getString("deviceId")) { sender ->
+                buildSet {
+                    for ((book, manifest) in manifests.filter { it.second.header.version == version }) {
+                        sender.send(manifest.id, manifest.count, 0 until manifest.count, 1, 1) { index ->
+                            check(currentPhoneUserId() == owner) { "手机账号已变化，请重新同步" }
+                            runtime.wireChunk(plan.library, manifest, index)
+                        }
+                        add(book.bookId)
+                    }
+                }
+            }.orEmpty()
+        } finally {
+            if (!reused) session.close()
+        }
+    }.orEmpty()
+
     private val client = PhoneBluetoothSyncClient(appContext, debugLog)
     // Radio boundary; production discovery and cancellation still run inside the manager IO deadline.
     internal var probeDevices: (suspend (String, Boolean, (Int, Int) -> Unit) -> PhoneBluetoothWatchProbeBatch)? = null
@@ -746,14 +790,41 @@ class PhoneBluetoothSyncManager(
         var binaryProbe: JSONObject? = null
         var binaryRouteChosen = false
         var binaryRoute = B2KindRoute.legacy
-        fun selectBinary(probe: JSONObject) = B2KindRoute.select(probe, includeNoteAssets = binaryAllowed && includeNoteAssets,
-            libraryReady = binaryLibraryReady, booksReady = binaryBooksReady, guarded = guardedBinary)
         val binaryRecovery = if (binaryAllowed) LibraryTransferRecovery(SystemClock::elapsedRealtime, reconnectDelay) {
             onProgress(PhoneBluetoothSyncProgress(PhoneBluetoothSyncStage.RECONNECTING, 0, reconnectAttempt = it))
         } else null
         var locallyApplied = false
         val expectedPeerId = reusableSession?.device?.remoteDeviceId.orEmpty().ifBlank { device.remoteDeviceId }
         val targetDevice = (reusableSession?.device ?: device).copy(remoteDeviceId = expectedPeerId)
+        val relayedBooks = if (mode == LibrarySyncMode.MERGE && owner != null && !leasedIp && targetDevice.supportsPersistentSession) {
+            try {
+                withTimeout(LIBRARY_FULL_SYNC_TIMEOUT_MS) {
+                    withContext(LibraryB2ProbeOffer(binaryAllowed)) {
+                        relayV3BookBodies(targetDevice, owner, "$sessionId-wrb3", releaseExisting = {
+                            syncSession?.close()
+                            syncSession = null
+                            opened = false
+                        }, reuseLegacy = { session ->
+                            syncSession = session
+                            effectiveDevice = session.device
+                            diagnosticConnections++
+                            session.recoveryGate.tryAcquire()
+                            observeDiagnostics(session)
+                            opened = true
+                        })
+                    }
+                }
+            } catch (_: com.lightningstudio.watchrss.phone.syncv3.SyncV3HttpError) {
+                emptySet()
+            } catch (_: IOException) {
+                emptySet()
+            } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                emptySet()
+            }
+        } else emptySet()
+        fun selectBinary(probe: JSONObject) = B2KindRoute.select(probe, includeNoteAssets = binaryAllowed && includeNoteAssets,
+            libraryReady = binaryLibraryReady, booksReady = binaryBooksReady && relayedBooks.isEmpty(), guarded = guardedBinary)
         suspend fun connect() {
             telemetry?.stage = BtSyncStage.CONNECT
             syncSession?.close()
@@ -981,6 +1052,7 @@ class PhoneBluetoothSyncManager(
                         if (legacyCommit != null) legacyCommit.admit()
                         else bookConnection?.admitLegacyCommit(admit) ?: admit()
                     }
+                    bookSync.relayedBooks = relayedBooks
                     bookSync.rollbackWindow = bookRollbackWindow
                     bookSync.diagnosticItem={id,result,code->trace.item("book",id,result,code)}
                     bookSync.domainFastPath=fastPath!=null

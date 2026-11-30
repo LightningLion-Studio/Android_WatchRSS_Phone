@@ -89,6 +89,45 @@ internal object SyncV2BodyCodec {
         if(!SyncV2Identity.verifySignature(publicKey,SyncV2Codec.lp(SyncV2Codec.utf8(DOMAIN),SyncV2Codec.utf8(SyncV2Codec.canonical(b))),d.getString("signature")))SyncV2Codec.fail("signature_invalid")
         return b
     }
+    data class BookCarrier(val id: String, val sha256: String, val bytes: Long)
+
+    /** Authenticate only the manifest. The original stays on the legacy carrier until repack. */
+    fun bookCarrier(d: JSONObject, scope: JSONObject, binding: Binding, publicKey: String,
+        key: (Long) -> ByteArray, read: (String, Int) -> ByteArray): BookCarrier {
+        require(binding.kind == "book")
+        val body = verifyDescriptor(d, scope, binding, publicKey)
+        val id = body.getString("carrierId")
+        val ref = body.getJSONObject("manifest")
+        val sha = ref.getString("sha256")
+        val length = ref.getInt("sizeBytes")
+        val wire = read(sha, length)
+        if (wire.size != length || hash(wire) != sha) SyncV2Codec.fail("hash_mismatch")
+        val root = key(body.getLong("keyVersion")).copyOf()
+        try {
+            val (objectSpec, digest) = if (body.isNull("sourceSnapshotId")) {
+                val uuid = uuid(id)
+                val plain = unseal(root, "watchrss/cloud/manifest/v2/$uuid", "watchrss-cloud-manifest-v2:$uuid", "WRSSCM3", wire)
+                val manifest = try { SyncV2Wire.parse(plain, 1048576, true) } finally { plain.fill(0) }
+                if (manifest.get("purpose") != PURPOSE || SyncV2Codec.scope(manifest.getJSONObject("scope")) != SyncV2Codec.scope(scope) ||
+                    manifest.getString("entityKey") != binding.entityKey || manifest.getString("bodyRevision") != binding.bodyRevision ||
+                    manifest.getString("kind") != binding.kind || manifest.getString("logicalId") != binding.logicalId)
+                    SyncV2Codec.fail("source_identity_missing")
+                manifest.getJSONArray("objects").getJSONObject(0) to manifest.getString("plaintextSha256")
+            } else {
+                val legacy = com.lightningstudio.watchrss.phone.cloud.CloudSnapshotCodec()
+                    .decryptManifest(root, body.getString("sourceSnapshotId"), wire)
+                legacy.requireReadable()
+                if (legacy.keyVersion.toLong() != body.getLong("keyVersion")) SyncV2Codec.fail("key_unavailable")
+                val spec = legacy.objects.singleOrNull { it.name == name("book", binding.logicalId) && it.entryRef == null }
+                    ?: SyncV2Codec.fail("source_identity_missing")
+                spec.toJson() to spec.toJson().getString("contentSha256")
+            }
+            if (objectSpec.getString("name") != name("book", binding.logicalId) ||
+                revision("book", binding.entityKey, digest) != binding.bodyRevision) SyncV2Codec.fail("hash_mismatch")
+            return BookCarrier(id, digest, objectSpec.getLong("originalBytes"))
+        } finally { root.fill(0) }
+    }
+
     fun open(d:JSONObject,scope:JSONObject,binding:Binding,publicKey:String,key:(Long)->ByteArray,read:(String,Int)->ByteArray):ByteArray {
         val b=verifyDescriptor(d,scope,binding,publicKey)
         fun checked(h:String,n:Int)=read(h,n).also{if(it.size!=n || hash(it)!=h)SyncV2Codec.fail("hash_mismatch")}

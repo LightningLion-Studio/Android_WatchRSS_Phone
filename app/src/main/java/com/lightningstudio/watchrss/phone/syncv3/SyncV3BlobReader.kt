@@ -3,14 +3,17 @@ package com.lightningstudio.watchrss.phone.syncv3
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2Codec
 import org.json.JSONObject
 
-internal class SyncV3BlobReader(private val http: SyncV3Http, private val codec: SyncV3BlobCodec) {
+internal class SyncV3BlobReader(
+    private val http: SyncV3Http, private val codec: SyncV3BlobCodec,
+    private val cached: (String) -> ByteArray? = { null }
+) {
     data class Manifest(val value: JSONObject, val header: SyncV3BlobCodec.Header) {
         val count get() = value.getInt("chunkCount")
         val id get() = value.getString("blobId")
     }
 
     suspend fun manifest(library: String, cid: String): Manifest {
-        val record = http.blob(library, cid, http.headBlob(library, cid))
+        val record = cached(cid)?.takeIf { v3Cid(it) == cid } ?: http.blob(library, cid, http.headBlob(library, cid))
         val header = SyncV3BlobCodec.parseHeader(record)
         if (!header.manifest) corrupt()
         val value = parseCanonicalObject(codec.open(record))
@@ -50,7 +53,11 @@ internal class SyncV3BlobReader(private val http: SyncV3Http, private val codec:
     }
 
     suspend fun wireChunk(library: String, manifest: Manifest, index: Int): ByteArray {
-        val wire = http.chunk(library, SyncV3BlobPacker.range(manifest.value, index))
+        val range = SyncV3BlobPacker.range(manifest.value, index)
+        val segment = cached(range.cid)
+        val wire = if (segment != null && range.end < segment.size && v3Cid(segment) == range.cid) {
+            segment.copyOfRange(range.start, range.end + 1)
+        } else http.chunk(library, range)
         val actual = SyncV3BlobCodec.parseHeader(wire)
         val total = manifest.value.getLong("plainTotalBytes")
         val expectedSize = minOf(V3_BLOCK.toLong(), total - index.toLong() * V3_BLOCK).toInt()

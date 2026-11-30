@@ -168,7 +168,8 @@ internal object SyncV3Merge {
             "channel", "folder" -> winner.copyJson()
                 .put("deleted", local.optBoolean("deleted") || remote.optBoolean("deleted"))
             "note" -> {
-                if (local.getString("contentSha256") != remote.getString("contentSha256")) {
+                if (local.optBoolean("deleted")) return Resolution(winner)
+                if (remote.optBoolean("deleted") || local.getString("contentSha256") != remote.getString("contentSha256")) {
                     return Resolution(remote, local.copyJson().put("noteId", copyId)
                         .put("conflictOfNoteId", remote.getString("noteId")))
                 }

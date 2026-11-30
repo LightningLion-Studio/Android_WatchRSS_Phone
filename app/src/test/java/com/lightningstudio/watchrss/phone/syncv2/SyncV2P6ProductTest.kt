@@ -778,6 +778,8 @@ class SyncV2P6ProductTest {
         val settings=com.lightningstudio.watchrss.phone.cloud.PhoneCloudStateStore(preferences)
         var announced=true;var failAuthentication=false;var unsupported=false;var legacyCalls=0;var bootstraps=0
         var bootstrapTimesOut = false
+        var syncV3Status = 404
+        var syncV3StatusCalls = 0
         var approvedForHead = false
         private var resetScope: JSONObject? = null
         private var resetSpki: String? = null
@@ -829,6 +831,11 @@ class SyncV2P6ProductTest {
             val bootstrap = path.endsWith("/bootstrap")
             val owner = if (request.header("Authorization") == "Bearer other-session") nextOwner else user
             val (status, body) = when {
+                path.endsWith("/sync/v3/status") -> {
+                    syncV3StatusCalls++
+                    syncV3Status to JSONObject().put("error", JSONObject().put("code",
+                        if (syncV3Status == 426) "protocol_upgrade_required" else "not_found"))
+                }
                 path.endsWith("/entitlement") -> 200 to memberJson()
                 resetScope != null && path.endsWith("/devices/register") -> {
                     val payload = okio.Buffer().also { request.body!!.writeTo(it) }.readUtf8().let(::JSONObject)
@@ -1577,6 +1584,19 @@ class SyncV2P6ProductTest {
             assertEquals(unsupported,entry.service.formatStatus.value.upgradeRequired)
             assertEquals(if(unsupported)com.lightningstudio.watchrss.phone.BuildConfig.VERSION_CODE else 0,entry.settings.formatUpgradeRequiredVersion)
         }}}
+    }
+
+    @Test fun authenticatedV3UpgradeStopsBeforeV2Publication() {
+        Server().use { server -> Host(server, "v3-upgrade").use { host -> ServiceEntry(host).use { entry ->
+            entry.approvedForHead = true
+            entry.syncV3Status = 426
+            assertTrue(runCatching { entry.sync(true) }.isFailure)
+            assertEquals(1, entry.bootstraps)
+            assertEquals(1, entry.syncV3StatusCalls)
+            assertEquals(0, server.http.requestCount)
+            assertEquals(0, entry.legacyCalls)
+            assertTrue(entry.service.formatStatus.value.upgradeRequired)
+        } } }
     }
 
     @Test fun fix1ImportedArticleWithoutBodyDoesNotCompleteRestoreOrOpenReader() {

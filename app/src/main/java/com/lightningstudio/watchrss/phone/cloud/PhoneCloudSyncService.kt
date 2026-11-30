@@ -10,6 +10,13 @@ import com.lightningstudio.watchrss.phone.syncv2.SyncV2RoundBudget
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct
 import com.lightningstudio.watchrss.phone.network.CloudHttpDeadline
 import com.lightningstudio.watchrss.phone.network.LogoutHttpTimeout
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3DualTrack
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3HttpError
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3Migration
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3PhoneRuntime
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3RepackWorker
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3Track
+import com.lightningstudio.watchrss.phone.syncv3.syncV3Track
 import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -1835,7 +1842,7 @@ class PhoneCloudSyncService(
                 val admission = if (product == null) settings.admitCycle() else null
                 update(CloudSyncPhase.CHECKING, "正在检查云端")
                 if (product != null) {
-                    syncV2Pass(session, product, manual, restoreCurrent)
+                    syncCurrentTrack(session, product, manual, restoreCurrent)
                     empty
                 } else {
                     val bootstrap = validatedBootstrap(session)
@@ -1852,7 +1859,8 @@ class PhoneCloudSyncService(
                 update(if (paused.value) CloudSyncPhase.PAUSED else CloudSyncPhase.IDLE, "等待继续同步")
                 throw error
             }
-            if (error is SyncV2CloudError && error.code == "device_revoked") {
+            if ((error is SyncV2CloudError && error.code == "device_revoked") ||
+                (error is SyncV3HttpError && error.code == "device_revoked")) {
                 invalidateEpoch(session, "cloud_device_revoked")
                 throw error
             }
@@ -1879,6 +1887,7 @@ class PhoneCloudSyncService(
             } else if (_state.value.phase !in setOf(CloudSyncPhase.NEEDS_RECOVERY,CloudSyncPhase.ERROR)) {
                 val code = when {
                     error is SyncV2CloudError -> error.code
+                    error is SyncV3HttpError -> error.code
                     error is java.net.SocketTimeoutException ||
                         (error is java.io.InterruptedIOException && error.message == "timeout") -> "sync_timeout"
                     error.message == "device_alias_recovery_required" -> "device_alias_recovery_required"
@@ -1922,18 +1931,140 @@ class PhoneCloudSyncService(
         }
     }.getOrDefault(0L)
 
+    private var migrationRetryScope: String? = null
+    private var migrationRetryUntil = 0L
+
+    private fun syncV3Activated(session: PhoneAccountSession) =
+        keyManager.syncV2Read(session.userId, "sync-v3-active") == "1"
+
+    private fun openSyncV3(session: PhoneAccountSession, bootstrap: CloudBootstrap): SyncV3PhoneRuntime {
+        val epoch = bootstrap.libraryEpoch
+        val generation = accountGeneration
+        val check = {
+            check(generation == accountGeneration)
+            checkCloudEpoch(session, epoch)
+            check(!cloudResetPaused(session) && !paused.value)
+        }
+        check()
+        val keys = localKeys(session)
+        verifyKeys(session, bootstrap, keys)
+        return SyncV3PhoneRuntime(client.syncV3(session), requireNotNull(syncV2Database).invoke(), client.scopeId(session),
+            session.userId.lowercase(java.util.Locale.ROOT), deviceId, keys.mapValues { it.value.copyOf() },
+            java.io.File(appContext.cacheDir, "sync-v3-rounds"), appContext.filesDir, repository.books, check)
+    }
+
+    private suspend fun syncCurrentTrack(
+        session: PhoneAccountSession, product: SyncV2PhoneProduct, manual: Boolean, restoreCurrent: Boolean
+    ) {
+        // Authenticate the account and observe reset/upgrade signals before probing
+        // the optional v3 endpoint. The v2 round keeps its original total budget.
+        val budget = SyncV2RoundBudget(syncV2RoundTimeoutMillis)
+        val bootstrap = try {
+            budget.run { validatedBootstrap(session, requireV2Announcement = true) }
+        } catch (error: SyncV2CloudError) {
+            if (error.code != "sync_timeout") throw error
+            update(CloudSyncPhase.ERROR, SyncV2View.errorText("sync_timeout"), errorCode = "sync_timeout")
+            return
+        }
+        if (cloudResetPaused(session)) return
+        if (!bootstrap.member.readable || bootstrap.devices.none { it.deviceId == deviceId && it.revokedAt == null }) {
+            syncV2Pass(session, product, manual, restoreCurrent, bootstrap, budget)
+            return
+        }
+        val http = client.syncV3(session)
+        val scope = client.scopeId(session)
+        if (migrationRetryScope != scope) {
+            migrationRetryScope = scope
+            migrationRetryUntil = 0
+        }
+        val track = SyncV3DualTrack(http,
+            v2 = {
+                syncV2Pass(session, product, manual, restoreCurrent, bootstrap, budget)
+                if (_state.value.errorCode == "feature_disabled")
+                    throw SyncV2CloudError("feature_disabled")
+            },
+            v3 = { status ->
+                val ready = prepareCloudSyncKeys(session,
+                    if (bootstrap.syncV2 == null) validatedBootstrap(session) else bootstrap)
+                if (!cloudResetPaused(session)) {
+                    checkApprovalOwner(session)
+                    if (!syncV3Activated(session)) keyManager.syncV2Write(session.userId, "sync-v3-active", "1")
+                    product.release()
+                    openSyncV3(session, ready).use { runtime ->
+                        val roundStatus = if (restoreCurrent) JSONObject(status.toString()).put("writable", false) else status
+                        runtime.round(roundStatus)
+                        if (roundStatus.getBoolean("writable") && runtime.hasRepack()) SyncV3RepackWorker.schedule(appContext)
+                    }
+                    settings.formatUpgradeRequiredVersion = 0
+                    _formatStatus.value = _formatStatus.value.copy(upgradeRequired = false)
+                    update(CloudSyncPhase.COMPLETE, if (restoreCurrent) "当前云端资料库已恢复" else "云同步完成", ready.member,
+                        completedAt = maxOf(System.currentTimeMillis(), _state.value.lastCompletedAt + 1))
+                }
+            },
+            migrate = migrate@{ status ->
+                if (restoreCurrent || android.os.SystemClock.elapsedRealtime() < migrationRetryUntil ||
+                    syncV3Track(status) == SyncV3Track.FENCED && status.isNull("libraryId")) return@migrate false
+                val battery = appContext.getSystemService(android.os.BatteryManager::class.java)
+                val admission = SyncV3Migration.Admission(enabled = true, hasKey = hasTrustedCloudKey(session),
+                    v2Idle = !bluetoothFence.active && product.migrationIdle, charging = battery?.isCharging == true,
+                    batteryPercent = battery?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 0)
+                if (!admission.canDrive) return@migrate false
+                val announcement = bootstrap.syncV2 ?: return@migrate false
+                if (cloudResetPaused(session)) return@migrate false
+                val ready = prepareCloudSyncKeys(session, bootstrap)
+                val outcome = try {
+                    openSyncV3(session, ready).use { runtime ->
+                        runtime.migration(status, admission) { fence -> product.followV3Fence(announcement, session.userId, fence) }
+                    }
+                } catch (error: SyncV3HttpError) {
+                    if (error.status == 503 && error.reason == "disabled") return@migrate false
+                    throw error
+                }
+                outcome.retryMillis?.let { migrationRetryUntil = android.os.SystemClock.elapsedRealtime() + it.coerceIn(1000, 86_400_000) }
+                outcome.status == "active"
+            },
+            alreadyV3 = { syncV3Activated(session) },
+            allowProvision = { !restoreCurrent && hasTrustedCloudKey(session) }
+        ).round()
+        if (track == SyncV3Track.FENCED)
+            update(CloudSyncPhase.IDLE, "云端正在迁移，稍后继续同步", errorCode = "migrating")
+    }
+
+    internal suspend fun repackSyncV3(): Boolean = withContext(Dispatchers.IO) {
+        syncMutex.run(false, { false }) {
+            val session = accountRepository.session.value ?: return@run true
+            if (paused.value || cloudResetPaused(session) || !syncV3Activated(session)) return@run true
+            if (bluetoothFence.active) return@run false
+            val status = client.syncV3(session).status()
+            if (syncV3Track(status) != SyncV3Track.V3) return@run true
+            val bootstrap = prepareCloudSyncKeys(session, validatedBootstrap(session))
+            if (cloudResetPaused(session)) return@run true
+            openSyncV3(session, bootstrap).use { runtime ->
+                runtime.repack(status) { networkGate.allowsPrivateBodies(CloudNetworkPolicy.WIFI_BODIES_ANY_STATE, manual = false) && !bluetoothFence.active }
+            }
+        }
+    }
+
+    internal suspend fun <T> withSyncV3BookRelay(block: suspend (SyncV3PhoneRuntime) -> T): T? =
+        withContext(Dispatchers.IO) {
+            val session = accountRepository.session.value ?: return@withContext null
+            val bootstrap = trustedBootstrap ?: return@withContext null
+            if (!syncV3Activated(session) || !session.isUsableForAuthentication ||
+                paused.value || cloudResetPaused(session) || libraryOwnerConflict(session.userId)) return@withContext null
+            openSyncV3(session, bootstrap).use { block(it) }
+        }
+
     private suspend fun syncV2Pass(
         session: PhoneAccountSession,
         product: SyncV2PhoneProduct,
         manual: Boolean,
-        restoreCurrent: Boolean
+        restoreCurrent: Boolean,
+        bootstrap: CloudBootstrap,
+        budget: SyncV2RoundBudget
     ) {
-        val budget = SyncV2RoundBudget(syncV2RoundTimeoutMillis)
-        var memberRead: CloudMemberState? = null
+        var memberRead = bootstrap.member
         val round = try {
             val ready = budget.run {
-                val bootstrap = validatedBootstrap(session, requireV2Announcement = true)
-                memberRead = bootstrap.member
                 if (!cloudResetPaused(session) && bootstrap.syncV2 != null) prepareCloudSyncKeys(session, bootstrap)
                 else bootstrap
             }
@@ -1962,7 +2093,7 @@ class PhoneCloudSyncService(
         }
         if (round == null) {
             if (cloudResetPaused(session)) return
-            update(CloudSyncPhase.ERROR, SyncV2View.errorText("sync_timeout"), memberRead ?: _state.value.member,
+            update(CloudSyncPhase.ERROR, SyncV2View.errorText("sync_timeout"), memberRead,
                 errorCode = "sync_timeout")
             return
         }

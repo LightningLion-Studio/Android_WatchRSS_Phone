@@ -80,6 +80,38 @@ internal class SyncV2BodyChannel(private val projection:SyncV2Projection,private
         }
     }
 
+    fun migrationBookCarriers(): Map<String, SyncV2BodyCodec.BookCarrier> = buildMap {
+        var after = ""
+        while (true) {
+            val entries = projection.bodyCloudRowsPage("book", after, 16)
+            if (entries.isEmpty()) break
+            for (entry in entries) {
+                val row = entry.getJSONObject("row")
+                if (row.getBoolean("deleted") || row.isNull("bodyRevision")) continue
+                val binding = binding(entry)
+                val directory = File(root, "${binding.entityKey}/${binding.bodyRevision}")
+                var next = ""
+                var found: SyncV2BodyCodec.BookCarrier? = null
+                do {
+                    val page = http.list(binding.entityKey, binding.bodyRevision, next)
+                    val carriers = page.getJSONArray("carriers")
+                    for (i in 0 until carriers.length()) {
+                        val descriptor = carriers.getJSONObject(i).getJSONObject("descriptor")
+                        val id = descriptor.getJSONObject("body").getString("carrierId")
+                        found = SyncV2BodyCodec.bookCarrier(descriptor, identity.scope, binding,
+                            carrierPublicKey(descriptor), this@SyncV2BodyChannel.keys::read) { hash, length ->
+                            http.download(id, hash, length, directory, life::check)
+                        }
+                        break
+                    }
+                    next = page.opt("nextAfter") as? String ?: ""
+                } while (found == null && next.isNotEmpty())
+                if (found != null) put(binding.logicalId, found)
+            }
+            after = entries.last().getJSONObject("row").getString("entityKey")
+        }
+    }
+
     fun refreshReferences(): List<String> {
         projection.migrateBodyAssetCandidates()
         val heldNotes = projection.accountLocalRows(projection.heldOriginals()).mapNotNull {

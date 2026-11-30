@@ -119,8 +119,8 @@ internal object SyncV3Bluetooth {
             }
         }
 
-        fun send(blobId: String, count: Int, range: IntRange, transfer: Long, stream: Int,
-                 readRecord: (Int) -> ByteArray): Int {
+        suspend fun send(blobId: String, count: Int, range: IntRange, transfer: Long, stream: Int,
+                         readRecord: suspend (Int) -> ByteArray): Int {
             check(authenticated)
             val identity = SyncV2Codec.unhex(blobId, 16)
             require(count in 1..4096 && !range.isEmpty() && range.first >= 0 && range.last < count)

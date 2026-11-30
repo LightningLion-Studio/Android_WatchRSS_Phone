@@ -57,14 +57,18 @@ internal class SyncV2CloudSync(private val client:SyncV2CloudClient,private val 
 
     fun readCurrent():String = readCurrentResult().status
 
-    internal fun readCurrentResult(published: PublishedDelta? = null):ReadResult {
+    internal fun readCurrentResult(
+        published: PublishedDelta? = null,
+        checkHead: (String, String?) -> Unit = { _, _ -> }
+    ):ReadResult {
         capabilities() // Every error, including busy, ends this round. No catch-and-continue.
         // Use the authenticated checkpoint's own fixed window. A later negotiate may legitimately race it.
         val window=client.checkpoint(now()).getJSONObject("body");fresh(window);val id=window.getString("windowId")
-        val signing=keys(id)
         val serverRevision=window.getString("serverRevision")
-        val noteSegmentsRead=client.noteSegmentsRead()
         val account=window.getJSONObject("account")
+        checkHead(serverRevision, account.opt("commitOid") as? String)
+        val signing=keys(id)
+        val noteSegmentsRead=client.noteSegmentsRead()
         if(account.isNull("commitOid")) {
             if(projection.state().body.optJSONObject("account")!=null)SyncV2Codec.fail("replay_detected")
             return ReadResult("empty-account",false,serverRevision)

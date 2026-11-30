@@ -220,6 +220,74 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
         }
     }
 
+    internal data class V3FenceHead(
+        val books: Map<String, SyncV2BodyCodec.BookCarrier>,
+        val sourceIds: Map<String, String>,
+        val detachedRssState: List<JSONObject>
+    )
+
+    internal val migrationIdle get() = !mutex.isLocked
+
+    /** Read the authenticated v2 control head under the product's own lock. No v2 publication. */
+    internal suspend fun followV3Fence(
+        syncV2: JSONObject, userId: String, fence: JSONObject
+    ): V3FenceHead = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            SyncV2CloudClient.runCancellable {
+                val account = current()?.takeIf { it.userId == userId } ?: SyncV2Codec.fail("authentication_required")
+                if (runtime?.account?.owner() != account.owner()) release()
+                announcement = JSONObject(syncV2.toString())
+                val live = runtime ?: open(account, syncV2, allowCreate = false)
+                live.life.check()
+                live.keys.refreshAuthenticated(keys, account.userId) { verifyKeys(account, it) }
+                val before = live.projection.state().body
+                if (listOf("pendingChoice", "pendingPublish", "pendingAccountAction").any { !before.isNull(it) })
+                    SyncV2Codec.fail("client_migration_v2_busy")
+
+                val head = fence.opt("commitOid") as? String
+                val receipt = live.actions.refresh(checkHead = { revision, oid ->
+                    verifyV3FenceHead(fence, revision, oid)
+                })
+                val after = live.projection.state().body
+                if (receipt.getBoolean("projectionPaused") || !after.isNull("pendingChoice") ||
+                    head != null && after.optJSONObject("appliedAccount")?.optString("oid") != head)
+                    SyncV2Codec.fail("client_migration_head_unavailable")
+                val control = live.projection.cloudRows()
+                if (control.any { it.has(SyncV2NoteWiring.ISOLATED_KEY) })
+                    SyncV2Codec.fail("client_migration_head_unavailable")
+                val sparse = control.filter { record ->
+                    record.getJSONObject("meta").getString("kind") in setOf("source", "rss-state")
+                }.map { record ->
+                    val meta = record.getJSONObject("meta")
+                    record.put("value", SyncV2Business.join(meta.getString("kind"), meta, record.getJSONObject("state")))
+                }
+                val sources = sparse.filter { it.getJSONObject("meta").getString("kind") == "source" }
+                    .associate { record -> record.getJSONObject("value").let { it.getString("url") to it.optString("sourceId") } }
+                val cached = mutableSetOf<Pair<String, String>>()
+                for ((url, id) in sources) {
+                    val canonical = runCatching { com.lightningstudio.watchrss.phone.cloud.CloudRssSourceIdentity.sourceKey(url) }
+                        .getOrNull() ?: continue
+                    live.projection.accountDatabase.controlQuery("""
+                        SELECT articleId FROM phone_articles WHERE rssSourceUrl=? AND
+                        (isRead=1 OR readingPositionChangedAt>0 OR favoriteSaved=1 OR watchLaterSaved=1
+                         OR favoriteChangedAt>0 OR watchLaterChangedAt>0 OR deletedAt>0)
+                    """, arrayOf(url)).use { rows ->
+                        while (rows.moveToNext()) {
+                            val hash = SyncV2Codec.hex(SyncV2Codec.sha(SyncV2Codec.utf8(rows.getString(0))))
+                            cached.add(canonical to hash)
+                            if (id.isNotEmpty()) cached.add(id to hash)
+                        }
+                    }
+                }
+                val detached = sparse.filter { it.getJSONObject("meta").getString("kind") == "rss-state" }
+                    .map { it.getJSONObject("value") }.filter {
+                        (it.getString("sourceId") to it.getString("articleIdHash")) !in cached
+                    }
+                V3FenceHead(live.bodies?.migrationBookCarriers().orEmpty(), sources, detached)
+            }
+        }
+    }
+
     private suspend fun syncLocked(
         syncV2: JSONObject, manual: Boolean, restoreCurrent: Boolean, expectedUserId: String?,
         initializeOnly: Boolean, roundBudget: SyncV2RoundBudget?
@@ -611,5 +679,13 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
                 bodyStart==currentBodyWatermark())projection.saveBodyWatermark(bodyStart.encode())
             return false
         }
+    }
+}
+
+internal fun verifyV3FenceHead(fence: JSONObject, serverRevision: String, commitOid: String?) {
+    val expectedRevision = fence.getString("serverRevision")
+    if (SyncV2Codec.d64(expectedRevision) != SyncV2Codec.d64(serverRevision) ||
+        (fence.opt("commitOid") as? String) != commitOid) {
+        SyncV2Codec.fail("client_migration_head_unavailable")
     }
 }

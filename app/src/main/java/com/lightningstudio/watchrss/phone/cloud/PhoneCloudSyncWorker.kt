@@ -30,7 +30,7 @@ class PhoneCloudSyncWorker(
             }
         }.getOrElse { error ->
             if (error is CancellationException) throw error
-            if (runAttemptCount < 3 && error !is IllegalArgumentException && !(error is CloudHttpException && error.status == 426)) {
+            if (runAttemptCount < 3 && error !is IllegalArgumentException && !(error is CloudHttpException && error.status == 426) && !serverRequiresCloudClientUpgrade(error)) {
                 Result.retry()
             } else {
                 Result.failure()

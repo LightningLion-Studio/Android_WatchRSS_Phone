@@ -19,7 +19,8 @@ internal data class SyncV3Entity(
 
 internal data class SyncV3Intent(
     val entity: SyncV3Entity, val expectedVersion: String,
-    val references: List<String> = emptyList(), val legacyCarriers: List<String> = emptyList()
+    val references: List<String> = emptyList(), val legacyCarriers: List<String> = emptyList(),
+    val localToken: String? = null
 ) {
     fun write(codec: SyncV3OpCodec, keyVersion: Long): JSONObject = codec.seal(
         entity.key.type, entity.key.id, keyVersion, entity.hlc, entity.payload, entity.deleted
@@ -49,7 +50,9 @@ internal interface SyncV3Store {
 
 internal class SyncV3Engine(
     private val http: SyncV3Http, private val codec: SyncV3OpCodec, private val store: SyncV3Store,
-    private val manifestReader: ((ByteArray) -> JSONObject)? = null
+    private val manifestReader: ((ByteArray) -> JSONObject)? = null,
+    private val prepareIncoming: suspend (String, List<SyncV3Entity>) -> Unit = { _, _ -> },
+    private val prepareOutgoing: suspend (String, Long, SyncV3Intent) -> SyncV3Intent = { _, _, intent -> intent }
 ) {
     fun decode(envelope: JSONObject): SyncV3Entity {
         val key = SyncV3EntityKey(envelope.getString("entityType"), envelope.getString("entityId"))
@@ -92,7 +95,7 @@ internal class SyncV3Engine(
             }
             if (status.getBoolean("writable")) {
                 val intents = store.pending().sortedBy { it.entity.key.order }
-                for (intent in intents) submit(library, keyVersion, intent)
+                for (intent in intents) submit(library, keyVersion, prepareOutgoing(library, keyVersion, intent))
             }
         } catch (error: SyncV3HttpError) {
             if (error.code == "library_changed") store.invalidateLibrary()
@@ -102,6 +105,7 @@ internal class SyncV3Engine(
 
     private suspend fun adopt(library: String, status: JSONObject) {
         val (after, entities) = snapshot(library)
+        prepareIncoming(library, entities)
         store.adopt(library, after, entities, status.optJSONObject("migration")?.optString("adoptMode") == "union")
     }
 
@@ -115,6 +119,7 @@ internal class SyncV3Engine(
             if (SyncV2Codec.d64(next) < SyncV2Codec.d64(after) || (more && next == after))
                 throw SyncV3Error("client_response_invalid")
             val entities = page.getJSONArray("ops").objects().map(::decode)
+            prepareIncoming(library, entities)
             store.apply(library, next, entities.sortedBy { it.key.order })
             after = next
         } while (more)
@@ -150,6 +155,7 @@ internal class SyncV3Engine(
                         return@repeat
                     }
                     val remote = decode(envelope)
+                    prepareIncoming(library, listOf(remote))
                     if (remote.key != original.entity.key || remote.version != revision) throw SyncV3Error("client_response_invalid")
                     if (remote.deleted && remote.key.type in setOf("book", "channel", "folder")) {
                         store.acknowledge(original, remote)
@@ -195,7 +201,7 @@ internal class SyncV3Engine(
         }
     }
 
-    private suspend fun references(library: String, payload: JSONObject): List<String> {
+    internal suspend fun references(library: String, payload: JSONObject): List<String> {
         val fields = listOf("bodyManifestCid", "catalogCid", "privateHistoryHeadCid", "contentCid")
         val manifests = fields.mapNotNull { field -> payload.opt(field) as? String } +
             payload.optJSONArray("attachments")?.objects().orEmpty().mapNotNull { it.opt("manifestCid") as? String }
@@ -210,7 +216,7 @@ internal class SyncV3Engine(
         return result.sorted()
     }
 
-    private fun carriers(payload: JSONObject) = (
+    internal fun carriers(payload: JSONObject) = (
         listOfNotNull(payload.optJSONObject("legacyBody")?.opt("carrierId") as? String) +
             payload.optJSONArray("attachments")?.objects().orEmpty().mapNotNull { it.opt("legacyCarrierId") as? String }
         ).distinct().sorted()

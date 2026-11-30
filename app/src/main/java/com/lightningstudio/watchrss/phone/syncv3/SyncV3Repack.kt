@@ -17,6 +17,7 @@ internal class SyncV3Repack(
 
     suspend fun run(library: String, version: Long, current: SyncV3Entity, source: File,
                     foreground: Boolean = false, hlc: String = current.hlc,
+                    remember: (File) -> Unit = {},
                     submit: suspend (SyncV3Intent) -> Unit): Boolean = slots.withPermit {
         if (!foreground && !onWifi()) return@withPermit false
         if (current.key.type != "book" || current.deleted || current.payload.isNull("legacyBody") ||
@@ -45,6 +46,7 @@ internal class SyncV3Repack(
                     .put("catalogCid", packed.catalog.cid).put("legacyBody", org.json.JSONObject.NULL)
                     .put("bodyFormat", "watchrss-book-jsonl.v1")
                 submit(SyncV3Intent(current.copy(payload = updated, hlc = hlc), current.version, cids))
+                spool.listFiles()?.forEach(remember)
                 true
             } finally {
                 spool.deleteRecursively()

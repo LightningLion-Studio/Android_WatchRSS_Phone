@@ -66,7 +66,7 @@ class SyncV3WorkflowTest {
         val last = byteArrayOf(5, 7)
         val identity = blobCodec.identity(SyncV3BlobKind.BOOK_BODY, 1, SyncV2Codec.sha(first + last))
         val fullSize = (first.size + last.size).toLong()
-        val record = blobCodec.seal(identity, 1, fullSize, last.size, 1, last)
+        val record = blobCodec.seal(identity, 0, fullSize, first.size, 0, first)
         val blobId = SyncV2Codec.hex(identity.id)
         val sender = SyncV3Bluetooth.Sender(phoneRx, phoneTx)
         val watches = java.util.concurrent.Executors.newSingleThreadExecutor()
@@ -91,18 +91,19 @@ class SyncV3WorkflowTest {
                     SyncV2Codec.b64(SyncV3Bluetooth.proof(keys, 1, session, "watch", "phone", nonce, phoneNonce))))
                 assertEquals(blobId, readControl(1).getString("blobId"))
                 control(1, JSONObject().put("action", "v3.haveChunksAck").put("presentBitmap",
-                    SyncV2Codec.b64(byteArrayOf(1))))
+                    SyncV2Codec.b64(byteArrayOf(2))))
                 val chunk = SyncV3Bluetooth.read(watchRx)
                 assertEquals(1, chunk.flags)
+                assertEquals(65616, record.size)
                 assertArrayEquals(record, chunk.payload.copyOfRange(36, chunk.payload.size))
-                val ack = java.nio.ByteBuffer.allocate(16).putInt(7).putInt(1).putInt(0).putInt(1).array()
+                val ack = java.nio.ByteBuffer.allocate(16).putInt(7).putInt(0).putInt(0).putInt(1).array()
                 SyncV3Bluetooth.write(watchTx, SyncV3Bluetooth.Frame(SyncV3Bluetooth.ACK, 0, 1, ack))
             }
             val phone = java.util.concurrent.Executors.newSingleThreadExecutor()
             try {
                 val sent = phone.submit<Int> {
                     sender.authenticate(keys, 1, "phone", "watch")
-                    sender.send(blobId, 2, 0..1, 7, 1) { index -> assertEquals(1, index); record }
+                    runBlocking { sender.send(blobId, 2, 0..1, 7, 1) { index -> assertEquals(0, index); record } }
                 }
                 watch.get(5, java.util.concurrent.TimeUnit.SECONDS)
                 assertEquals(1, sent.get(5, java.util.concurrent.TimeUnit.SECONDS))
@@ -116,7 +117,9 @@ class SyncV3WorkflowTest {
             phoneTx.close()
             watchTx.close()
         }
-        assertFalse(SyncV3Bluetooth.supported(JSONObject()))
+        assertFalse(SyncV3Bluetooth.supported(JSONObject().put("supportsBookSyncV1", true)))
+        assertTrue(SyncV3Bluetooth.supported(JSONObject().put("syncV3", SyncV3Bluetooth.capability())))
+        assertFalse(SyncV3Bluetooth.supported(JSONObject().put("syncV3", SyncV3Bluetooth.capability().put("maxChunkWireBytes", 65536))))
     }
 
     private fun track(value: String) = JSONObject().put("migrationState", value)
@@ -142,6 +145,7 @@ class SyncV3WorkflowTest {
             fail("426 accepted")
         } catch (error: SyncV3HttpError) {
             assertEquals(426, error.status)
+            assertTrue(com.lightningstudio.watchrss.phone.cloud.serverRequiresCloudClientUpgrade(error))
         }
     }
 
@@ -215,6 +219,52 @@ class SyncV3WorkflowTest {
         assertEquals("active", driver.drive(admission.copy(charging = true), "head", 1).status)
         assertEquals(library, copied)
         assertEquals(listOf("migration/begin", "migration/fence", "bootstrap", "migration/activate"), paths)
+    }
+
+    @Test fun mismatchedV2FenceNeverImportsAndMatchingFenceActivates() = runBlocking {
+        var observedRevision = "41"
+        val head = "a".repeat(64)
+        val calls = mutableListOf<String>()
+        val client = http { request ->
+            calls.add(request.path)
+            200 to when (request.path) {
+                "migration/begin" -> JSONObject().put("status", "granted").put("state", "precopy").put("libraryId", library)
+                "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
+                    .put("serverRevision", "42").put("commitOid", head)
+                "bootstrap" -> JSONObject().put("libraryId", library).put("snapshotSeq", "0")
+                    .put("entities", JSONArray()).put("hasMore", false)
+                "migration/activate" -> JSONObject().put("status", "active").put("libraryId", library)
+                "migration/abort" -> JSONObject()
+                else -> error(request.path)
+            }
+        }
+        val driver = SyncV3Migration(client, SyncV3Engine(client, codec, State()), codec, object : SyncV3Migration.Input {
+            override suspend fun preCopy(library: String) = Unit
+            override suspend fun project(fence: JSONObject): List<SyncV3Intent> {
+                com.lightningstudio.watchrss.phone.syncv2.verifyV3FenceHead(fence, observedRevision, head)
+                return emptyList()
+            }
+        }, now = { 0L })
+        val power = SyncV3Migration.Admission(true, true, true, false, 80)
+        assertEquals("retry", driver.drive(power, "head", 1).status)
+        assertEquals(listOf("migration/begin", "migration/fence", "migration/abort"), calls)
+        calls.clear()
+        observedRevision = "42"
+        assertEquals("active", driver.drive(power, "head", 1).status)
+        assertEquals(listOf("migration/begin", "migration/fence", "bootstrap", "migration/activate"), calls)
+    }
+
+    @Test fun unavailableV3StatusKeepsExistingV2OnlyUntilV3WasObserved() = runBlocking {
+        var knownV3 = false
+        var legacy = 0
+        val client = http { 503 to JSONObject().put("error", JSONObject().put("code", "service_unavailable")
+            .put("details", JSONObject().put("reason", "disabled"))) }
+        val router = SyncV3DualTrack(client, { legacy++ }, { error("unexpected v3") }, { false },
+            alreadyV3 = { knownV3 })
+        assertEquals(SyncV3Track.V2, router.round())
+        knownV3 = true
+        assertEquals(503, runCatching { router.round() }.exceptionOrNull().let { (it as SyncV3HttpError).status })
+        assertEquals(1, legacy)
     }
 
     @Test fun migrationSplitsLargeOpsAndImportsOwnersFirst() = runBlocking {

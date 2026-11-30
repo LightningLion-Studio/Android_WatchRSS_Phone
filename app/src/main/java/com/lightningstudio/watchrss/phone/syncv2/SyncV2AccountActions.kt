@@ -110,13 +110,14 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         maxPages: Int = 16,
         budgetMillis: Long = 290_000,
         published: SyncV2CloudSync.PublishedDelta? = null,
+        checkHead: (String, String?) -> Unit = { _, _ -> },
         beforeApply: (String) -> Unit = {}
     ): JSONObject {
         gate()
         rejectedObjects.purge()
         require(maxPages in 1..4096 && budgetMillis in 1..290_000)
         syncFiles()
-        val read=cloud.readCurrentResult(published)
+        val read=cloud.readCurrentResult(published, checkHead)
         beforeApply(read.status)
         val before=projection.state()
         val unchanged=read.reused && projection.isUnchangedAccount(before)

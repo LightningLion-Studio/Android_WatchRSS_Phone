@@ -37,6 +37,7 @@ internal class SyncV3Migration(
         if (!admission.canDrive) return Outcome("defer")
         val lease = http.beginMigration()
         val status = lease.getString("status")
+        if (status == "already_active") return Outcome("active")
         if (status !in setOf("granted", "resumed")) return Outcome(status,
             lease.optLong("retryAfterMillis").takeIf { it > 0 })
         val library = lease.getString("libraryId")
@@ -173,7 +174,9 @@ internal class SyncV3DualTrack(
     private val http: SyncV3Http, private val v2: suspend () -> Unit,
     private val v3: suspend (JSONObject) -> Unit,
     private val migrate: suspend (JSONObject) -> Boolean,
-    private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000 }
+    private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val alreadyV3: () -> Boolean = { false },
+    private val allowProvision: () -> Boolean = { true }
 ) {
     private var blockedUntil: Long? = null
     private var failures = 0
@@ -195,7 +198,17 @@ internal class SyncV3DualTrack(
     }
 
     private suspend fun runRound(): SyncV3Track {
-        val status = http.status()
+        val status = try {
+            http.status()
+        } catch (error: SyncV3HttpError) {
+            if (!alreadyV3() && (error.status == 404 || error.status == 503 && error.reason == "disabled")) {
+                try { v2() } catch (v2Error: com.lightningstudio.watchrss.phone.syncv2.SyncV2CloudError) {
+                    if (v2Error.code != "feature_disabled") throw v2Error
+                }
+                return SyncV3Track.V2
+            }
+            throw error
+        }
         return when (val track = syncV3Track(status)) {
             SyncV3Track.V2 -> {
                 if (!migrate(status)) {
@@ -204,12 +217,18 @@ internal class SyncV3DualTrack(
             }
             SyncV3Track.FENCED -> if (migrate(status)) afterProvision() else track
             SyncV3Track.V3 -> { v3(status); track }
-            SyncV3Track.PROVISION -> when (http.provision().getString("status")) {
+            SyncV3Track.PROVISION -> if (!allowProvision()) runV2() else when (provision()) {
                 "active" -> afterProvision()
                 "has_v2", "has_v1" -> runV2()
                 else -> throw SyncV3Error("client_response_invalid")
             }
         }
+    }
+    private suspend fun provision(): String = try {
+        http.provision().getString("status")
+    } catch (error: SyncV3HttpError) {
+        if (error.status == 503 && error.reason == "disabled" || error.status == 403 || error.status == 402) "has_v2"
+        else throw error
     }
     private suspend fun runV2(): SyncV3Track {
         try {

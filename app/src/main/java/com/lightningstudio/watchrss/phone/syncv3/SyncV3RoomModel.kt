@@ -1,0 +1,442 @@
+package com.lightningstudio.watchrss.phone.syncv3
+
+import com.lightningstudio.watchrss.phone.cloud.CloudRssSourceIdentity
+import com.lightningstudio.watchrss.phone.data.book.BookPackageFiles
+import com.lightningstudio.watchrss.phone.data.book.BookSync
+import com.lightningstudio.watchrss.phone.data.book.SMALL_BOOK_JSON
+import com.lightningstudio.watchrss.phone.data.book.readStoredBookJson
+import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
+import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
+import com.lightningstudio.watchrss.phone.data.note.MarkdownNoteCodec
+import com.lightningstudio.watchrss.phone.data.note.NoteAssetFiles
+import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneApply
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+
+internal class SyncV3RoomModel(
+    private val room: PhoneCompanionDatabase, private val keys: SyncV3Keys, private val device: String
+) {
+    private val db get() = room.openHelper.writableDatabase
+    private val projection = SyncV3PhoneProjection(room, device)
+    private fun hlc(at: Long) = String.format(Locale.ROOT, "%013d-0000-%s", at.coerceIn(0, 9_999_999_999_999), device)
+    private fun at(value: JSONObject, vararg names: String) = names.maxOf { value.optLong(it) }
+
+    fun capture(
+        known: Map<SyncV3EntityKey, SyncV3Entity>, only: SyncV3EntityKey? = null
+    ): List<SyncV3Intent> = buildList {
+        fun wants(vararg types: String) = only == null || only.type in types
+        fun selected(table: String, columns: String, idColumn: String) =
+            if (only == null) db.v3Rows("SELECT $columns FROM $table")
+            else db.v3Rows("SELECT $columns FROM $table WHERE $idColumn=?", only.id)
+        val bookUrls = mutableSetOf<String>()
+        val channels = mutableMapOf<String, SyncV3Intent>()
+        val knownBookmarks = known.values.filter { it.key.type == "bookmark" }.associateBy { it.payload.stringOrNull("articleId") }
+        val knownChannels = known.values.filter { it.key.type == "channel" }.associateBy { url(it.payload) }
+        fun add(type: String, id: String, clock: Long, payload: JSONObject, token: JSONObject = payload): SyncV3Intent {
+            val key = SyncV3EntityKey(type, id)
+            val deleted = payload.flag("deleted")
+            val intent = SyncV3Intent(SyncV3Entity(key, known[key]?.version ?: "0", hlc(clock), payload, deleted),
+                known[key]?.version ?: "0", localToken = v3Cid(jsonBytes(token)))
+            if (only == null || only == key) add(intent)
+            return intent
+        }
+        if (only != null && wants("channel", "channel_cursor", "bookmark")) {
+            bookUrls.addAll(db.v3Rows("SELECT sourceUrl FROM imported_books WHERE sourceUrl IS NOT NULL").map { it.getString("sourceUrl") })
+        }
+        if (wants("book", "book_progress")) for (header in selected("imported_books",
+            "bookId,packageSha256,packageBytes,sourceUrl,$SMALL_BOOK_JSON", "bookId")) {
+            val id = header.getString("bookId")
+            val row = JSONObject(readStoredBookJson({ sql, args -> db.query(sql, args) }, id, header.getString("stateJson")))
+            val source = url(row) ?: "watchrss://book/$id"
+            bookUrls.add(source)
+            val prior = known[SyncV3EntityKey("book", id)]?.payload
+            val hash = header.optString("packageSha256")
+            val usePrior = hash.isEmpty() || hash == prior?.stringOrNull("sourceHash")
+            val payload = (if (usePrior) prior?.copyJson() else null) ?: JSONObject()
+            payload.put("bookId", id).put("title", row.optString("title")).put("sourceUrl", source)
+                .put("fingerprint", row.optString("fingerprint")).put("chapterCount", row.getInt("chapterCount"))
+                .put("kind", row.optString("kind", "txt")).put("catalogPageSize", 100)
+                .put("addedAtMs", prior?.optLong("addedAtMs") ?: row.optLong("updatedAt"))
+                .put("updatedAtMs", row.optLong("updatedAt")).put("deletedAtMs", row.optLong("deletedAt"))
+                .put("deleted", row.flag("deleted")).put("bodyFormat", "watchrss-book-jsonl.v1")
+            row.stringOrNull("instanceId")?.let { payload.put("instanceId", it) }
+            row.optJSONObject("lifecycle")?.let { payload.put("lifecycle", it) }
+            if (!usePrior) payload.put("sourceHash", hash).put("plainTotalBytes", header.getLong("packageBytes"))
+            val token = payload.copyJson().apply {
+                for (name in listOf("legacyBody", "sourceHash", "plainTotalBytes", "bodyManifestCid", "catalogCid", "coverCid")) remove(name)
+            }.put("packageHash", hash)
+            add("book", id, at(row, "updatedAt", "deletedAt"), payload, token)
+            if (wants("book_progress") && !row.flag("deleted") && known[SyncV3EntityKey("book", id)]?.deleted != true) {
+                val base = known[SyncV3EntityKey("book_progress", id)]?.payload
+                val progress = projection.bookProgress(row, base)
+                if (progress != null) add("book_progress", id, stampTime(progress.hlc), progress.payload)
+            }
+        }
+        if (wants("channel", "channel_cursor", "bookmark")) for (row in db.v3Rows("SELECT * FROM phone_rss_sources")) {
+            val source = row.getString("url")
+            if (source in bookUrls || ImportedContentIds.isImportedContentUrl(source) || source.startsWith("watchrss://book/")) continue
+            val canonical = runCatching { CloudRssSourceIdentity.canonicalUrl(source) }.getOrNull() ?: continue
+            val id = knownChannels[source]?.key?.id ?: keys.entityId(1, "channel", canonical)
+            val prior = known[SyncV3EntityKey("channel", id)]?.payload
+            val payload = (prior?.copyJson() ?: JSONObject()).put("channelId", id).put("url", source)
+                .put("canonicalUrl", canonical).put("title", row.getString("title"))
+                .put("description", row.getString("description")).put("siteUrl", row.opt("siteUrl"))
+                .put("iconUrl", row.opt("imageUrl")).put("pinned", row.flag("isPinned"))
+                .put("sortOrder", row.getLong("sortOrder")).put("addedAtMs", row.getLong("createdAt"))
+                .put("updatedAtMs", row.getLong("updatedAt")).put("deletedAtMs", row.getLong("deletedAt"))
+                .put("deleted", row.flag("deleted")).put("useOriginalContent", row.flag("useOriginalContent"))
+                .put("continuePlaybackInBackground", row.flag("continuePlaybackInBackground"))
+            if (!payload.has("kind")) payload.put("kind", "encrypted_private")
+            channels[source] = add("channel", id, at(row, "updatedAt", "deletedAt"), payload)
+        }
+        if (wants("channel_cursor")) for (channel in channels.values.filter {
+            !it.entity.deleted && known[it.entity.key]?.deleted != true && (only == null || only.id == it.entity.key.id)
+        }) {
+            val id = channel.entity.key.id
+            val url = channel.entity.payload.getString("url")
+            val prior = known[SyncV3EntityKey("channel_cursor", id)]
+            val state = cursorProjection(id, url, prior)
+            if (state != null) add("channel_cursor", id, state.first, state.second)
+        }
+        val candidates = linkedSetOf<String>()
+        if (wants("bookmark")) {
+            val knownId = only?.let { known[it]?.payload?.stringOrNull("articleId") }
+            if (knownId != null) candidates.add(knownId)
+            else {
+                var after = ""
+                do {
+                    val batch = projection.bookmarkIds(after)
+                    candidates.addAll(batch)
+                    after = batch.lastOrNull() ?: break
+                } while (true)
+                if (only == null) candidates.addAll(knownBookmarks.keys.filterNotNull())
+            }
+        }
+        for (articleId in candidates) {
+            val row = db.v3Rows("""SELECT articleId,url,title,rssSourceUrl,importedAt,updatedAt,isRead,
+                favoriteSaved,favoriteChangedAt,watchLaterSaved,watchLaterChangedAt,
+                independentSaved,independentChangedAt,deleted,deletedAt FROM phone_articles
+                WHERE articleId=? AND NOT EXISTS(SELECT 1 FROM imported_book_chapters WHERE articleId=?)""",
+                articleId, articleId).singleOrNull() ?: continue
+            if (ImportedContentIds.isImportedContentUrl(row.getString("url"))) continue
+            val prior = knownBookmarks[articleId]
+            val channel = channels[row.stringOrNull("rssSourceUrl")]?.entity
+            if (channel?.deleted == true || channel?.let { known[it.key]?.deleted } == true) continue
+            val itemId = prior?.payload?.stringOrNull("itemId") ?: articleId
+            val id = prior?.key?.id ?: keys.entityId(1, "bookmark", (channel?.key?.id ?: "") + "\n" + itemId)
+            val clock = at(row, "favoriteChangedAt", "watchLaterChangedAt", "independentChangedAt", "deletedAt")
+            val starred = row.flag("favoriteSaved")
+            val later = row.flag("watchLaterSaved")
+            val independent = row.flag("independentSaved")
+            val deleted = row.flag("deleted") || !(starred || later || independent)
+            val payload = (prior?.payload?.copyJson() ?: JSONObject()).put("bookmarkId", id)
+                .put("channelId", channel?.key?.id ?: prior?.payload?.stringOrNull("channelId") ?: JSONObject.NULL)
+                .put("itemId", itemId).put("articleId", articleId).put("title", row.getString("title"))
+                .put("url", row.getString("url")).put("publishedAtMs", published(row))
+                .put("updatedHlc", hlc(clock)).put("savedAtMs", clock)
+                .put("starred", starred).put("readLater", later).put("independent", independent)
+                .put("read", row.flag("isRead")).put("deleted", deleted).put("deletedAtMs", if (deleted) clock else 0)
+            if (!payload.has("highlights")) payload.put("highlights", JSONArray()).put("deletedHighlightIds", JSONArray())
+            add("bookmark", id, clock, payload)
+        }
+        if (wants("folder")) for (row in selected("note_folders", "*", "folderId")) {
+            val id = row.getString("folderId")
+            add("folder", id, at(row, "updatedAt", "deletedAt"), JSONObject().put("folderId", id)
+                .put("name", row.getString("name")).put("sortOrder", row.getLong("sortOrder"))
+                .put("updatedAtMs", row.getLong("updatedAt")).put("deletedAtMs", row.getLong("deletedAt"))
+                .put("deleted", row.flag("deleted")))
+        }
+        // Query note metadata only. Read large Markdown by id outside the Room write transaction.
+        if (wants("note")) for (row in selected("notes",
+            "noteId,folderId,title,pinned,createdAt,updatedAt,deleted,deletedAt,contentHash", "noteId")) {
+            val id = row.getString("noteId")
+            val prior = known[SyncV3EntityKey("note", id)]?.payload
+            val payload = (prior?.copyJson() ?: JSONObject()).put("noteId", id)
+                .put("folderId", row.opt("folderId")).put("title", row.getString("title")).put("pinned", row.flag("pinned"))
+                .put("createdAtMs", row.getLong("createdAt")).put("updatedAtMs", row.getLong("updatedAt"))
+                .put("deletedAtMs", row.getLong("deletedAt")).put("deleted", row.flag("deleted"))
+            add("note", id, at(row, "updatedAt", "deletedAt"), payload, row)
+        }
+    }
+
+    private fun rssRows(url: String) = db.v3Rows("""SELECT articleId,importedAt,updatedAt,isRead,readingPositionChangedAt
+        FROM phone_articles a WHERE rssSourceUrl=? AND (isRead=1 OR readingPositionChangedAt>0)
+        AND NOT EXISTS(SELECT 1 FROM imported_book_chapters c WHERE c.articleId=a.articleId)""", url)
+
+    private fun cursorProjection(id: String, source: String, prior: SyncV3Entity?): Pair<Long, JSONObject>? {
+        val rows = rssRows(source)
+        if (rows.isEmpty() && prior == null) return null
+        val old = prior?.payload
+        var floor = old?.optLong("readCursorTimeMs") ?: 0
+        val floorHlc = old?.optString("readCursorHlc") ?: hlc(0)
+        var latest = prior?.hlc?.let(::stampTime) ?: 0L
+        val stamps = old?.optJSONObject("itemStamps")?.copyJson() ?: JSONObject()
+        val unread = old?.optJSONArray("unreadExceptionItemIds")?.strings().orEmpty().toMutableSet()
+        val extra = old?.optJSONArray("extraReadItemIds")?.strings().orEmpty().toMutableSet()
+        for (row in rows) {
+            val item = row.getString("articleId")
+            val stamp = stamps.optJSONObject(item)?.optJSONObject("read")?.optString("hlc") ?: floorHlc
+            val clock = row.optLong("readingPositionChangedAt").takeIf { it > 0 } ?: row.optLong("updatedAt")
+            if (clock <= stampTime(stamp)) continue
+            latest = maxOf(latest, clock)
+            val read = row.flag("isRead")
+            unread.remove(item)
+            extra.remove(item)
+            if (read == (published(row) <= floor)) stamps.remove(item)
+            else {
+                (if (read) extra else unread).add(item)
+                stamps.put(item, JSONObject().put("read", JSONObject().put("hlc", hlc(clock)).put("v", if (read) 1 else 0)))
+            }
+        }
+        if (extra.size > 256) {
+            val times = rows.associate { it.getString("articleId") to published(it) }
+            val ordered = extra.filter { (times[it] ?: 0) > floor }.sortedBy { times.getValue(it) }
+            val advance = extra.size - 256
+            if (ordered.size < advance) throw SyncV3Error("client_item_time_unavailable")
+            floor = times.getValue(ordered[advance - 1])
+            for (item in ordered.takeWhile { times.getValue(it) <= floor }) {
+                extra.remove(item)
+                stamps.remove(item)
+            }
+        }
+        if (unread.size > 256 || extra.size > 256) throw SyncV3Error("client_state_limit")
+        return latest to JSONObject().put("channelId", id).put("readCursorTimeMs", floor)
+            .put("readCursorHlc", if (floor != old?.optLong("readCursorTimeMs") && floor > 0) hlc(latest) else floorHlc)
+            .put("itemStamps", stamps).put("extraReadItemIds", JSONArray(extra.sorted()))
+            .put("unreadExceptionItemIds", JSONArray(unread.sorted()))
+            .put("privateHistoryHeadCid", old?.opt("privateHistoryHeadCid") ?: JSONObject.NULL)
+    }
+
+    fun itemTimes(known: Collection<SyncV3Entity>, id: String): Map<String, Long> {
+        val channel = known.firstOrNull { it.key == SyncV3EntityKey("channel", id) } ?: return emptyMap()
+        val items = url(channel.payload)?.let(::rssRows).orEmpty().associate { it.getString("articleId") to published(it) }
+        return items + known.filter { it.key.type == "bookmark" && it.payload.stringOrNull("channelId") == id }
+            .associate { it.payload.optString("itemId") to it.payload.optLong("publishedAtMs") }
+    }
+
+    fun ownerDeleted(row: SyncV3Entity, known: Map<SyncV3EntityKey, SyncV3Entity>): Boolean = when (row.key.type) {
+        "book_progress" -> known[SyncV3EntityKey("book", row.key.id)]?.deleted == true
+        "channel_cursor" -> known[SyncV3EntityKey("channel", row.key.id)]?.deleted == true
+        else -> false
+    }
+
+    fun ownedBy(child: SyncV3Entity, owner: SyncV3Entity): Boolean = when (owner.key.type) {
+        "book" -> child.key == SyncV3EntityKey("book_progress", owner.key.id)
+        "channel" -> child.key == SyncV3EntityKey("channel_cursor", owner.key.id)
+        "folder" -> child.key.type == "note" && child.payload.stringOrNull("folderId") == owner.key.id
+        else -> false
+    }
+
+    fun remove(row: SyncV3Entity, known: Map<SyncV3EntityKey, SyncV3Entity>) =
+        apply(row.copy(deleted = true), known, emptyMap())
+
+    data class DownloadedAsset(val revision: BookPackageFiles.Revision)
+
+    fun apply(
+        entity: SyncV3Entity, known: Map<SyncV3EntityKey, SyncV3Entity>, markdown: Map<String, String>,
+        assets: Map<String, DownloadedAsset> = emptyMap()
+    ) {
+        val p = entity.payload
+        val id = entity.key.id
+        val previous = known[entity.key]?.payload
+        val mark = stampTime(entity.hlc)
+        val by = entity.hlc.substringAfterLast("-0000-", entity.hlc.drop(19))
+        val writer = SyncV2PhoneApply(db)
+        fun upsert(table: String, key: String, fields: JSONObject) = writer.upsert(table, listOf(key), fields)
+        when (entity.key.type) {
+            "book" -> {
+                val old = db.v3Rows("SELECT $SMALL_BOOK_JSON FROM imported_books WHERE bookId=?", id).singleOrNull()
+                val state = old?.let { JSONObject(readStoredBookJson({ sql, args -> db.query(sql, args) }, id, it.getString("stateJson"))) }
+                    ?: JSONObject()
+                if (entity.deleted && state.length() == 0) return
+                val source = url(p) ?: url(state) ?: "watchrss://book/$id"
+                state.put("bookId", id).put("sourceUrl", source).put("deleted", entity.deleted)
+                    .put("deletedAt", if (entity.deleted) mark else 0).put("updatedAt", p.optLong("updatedAtMs", p.optLong("updatedAt", mark)))
+                    .put("sourceDeviceId", by)
+                if (!entity.deleted) {
+                    state.put("title", p.optString("title")).put("chapterCount", p.getInt("chapterCount"))
+                        .put("kind", p.optString("kind", "txt")).put("fingerprint", p.optString("fingerprint"))
+                    p.stringOrNull("instanceId")?.let { state.put("instanceId", it) }
+                    p.optJSONObject("lifecycle")?.let { state.put("lifecycle", it) }
+                }
+                if (!state.has("deletionClock")) state.put("deletionClock", 0).put("deletedChapters", JSONArray())
+                upsert("imported_books", "bookId", JSONObject().put("bookId", id).put("sourceUrl", source)
+                    .put("stateJson", state.toString()))
+                if (entity.deleted) {
+                    db.execSQL("DELETE FROM imported_book_reading WHERE bookId=?", arrayOf(id))
+                    db.execSQL("""UPDATE phone_articles SET deleted=1,deletedAt=? WHERE articleId IN
+                        (SELECT articleId FROM imported_book_chapters WHERE bookId=?)""", arrayOf<Any?>(mark, id))
+                    db.execSQL("UPDATE phone_rss_sources SET deleted=1,deletedAt=? WHERE url=?", arrayOf<Any?>(mark, source))
+                } else {
+                    known[SyncV3EntityKey("book_progress", id)]?.let(::applyBookProgress)
+                }
+            }
+            "book_progress" -> applyBookProgress(entity)
+            "channel" -> {
+                val source = url(p) ?: url(previous) ?: return
+                if (ImportedContentIds.isImportedContentUrl(source)) return
+                if (entity.deleted) {
+                    db.execSQL("UPDATE phone_rss_sources SET deleted=1,deletedAt=? WHERE url=?", arrayOf<Any?>(mark, source))
+                    db.execSQL("""UPDATE phone_articles SET isRead=0,readingProgress=0,readingPositionBytes=0,
+                        readingPositionChangedAt=0 WHERE rssSourceUrl=? AND (isRead!=0 OR readingPositionChangedAt!=0)""", arrayOf(source))
+                } else {
+                    upsert("phone_rss_sources", "url", JSONObject().put("url", source).put("title", p.optString("title"))
+                        .put("description", p.optString("description")).put("siteUrl", p.opt("siteUrl") ?: JSONObject.NULL)
+                        .put("imageUrl", p.opt("iconUrl") ?: JSONObject.NULL).put("sourceDeviceId", by)
+                        .put("createdAt", p.optLong("addedAtMs")).put("updatedAt", mark).put("deleted", false)
+                        .put("deletedAt", 0).put("isPinned", p.flag("pinned")).put("sortOrder", p.optLong("sortOrder"))
+                        .put("useOriginalContent", p.flag("useOriginalContent"))
+                        .put("continuePlaybackInBackground", p.flag("continuePlaybackInBackground")))
+                    known[SyncV3EntityKey("channel_cursor", id)]?.let { applyCursor(it, source) }
+                }
+            }
+            "channel_cursor" -> url(known[SyncV3EntityKey("channel", id)]?.payload)?.let { applyCursor(entity, it) }
+            "bookmark" -> {
+                val article = p.stringOrNull("articleId") ?: previous?.stringOrNull("articleId") ?: p.stringOrNull("itemId") ?: return
+                val source = p.stringOrNull("channelId")?.let { known[SyncV3EntityKey("channel", it)]?.payload }
+                val fields = JSONObject().put("articleId", article)
+                if (!entity.deleted) {
+                    val link = p.stringOrNull("url")?.takeUnless(ImportedContentIds::isImportedContentUrl) ?: return
+                    fields.put("url", link).put("title", p.optString("title")).put("sourceDeviceId", by)
+                        .put("rssSourceUrl", url(source) ?: JSONObject.NULL).put("importedAt", p.optLong("publishedAtMs"))
+                        .put("isRead", p.flag("read"))
+                } else if (db.v3Rows("SELECT articleId FROM phone_articles WHERE articleId=?", article).isEmpty()) return
+                for ((local, remote) in listOf("favorite" to "starred", "watchLater" to "readLater", "independent" to "independent")) {
+                    fields.put("${local}Saved", !entity.deleted && p.flag(remote)).put("${local}ChangedAt", mark)
+                }
+                upsert("phone_articles", "articleId", fields)
+            }
+            "folder" -> {
+                upsert("note_folders", "folderId", JSONObject().put("folderId", id).put("name", p.optString("name"))
+                    .put("sortOrder", p.optLong("sortOrder")).put("modifiedBy", by).put("updatedAt", mark)
+                    .put("deleted", entity.deleted).put("deletedAt", if (entity.deleted) mark else 0))
+                if (entity.deleted) db.execSQL("UPDATE notes SET folderId=NULL WHERE folderId=?", arrayOf(id))
+            }
+            "note" -> {
+                val fields = JSONObject().put("noteId", id).put("modifiedBy", by).put("updatedAt", mark)
+                    .put("deleted", entity.deleted).put("deletedAt", if (entity.deleted) mark else 0)
+                if (!entity.deleted) {
+                    val folder = p.stringOrNull("folderId")?.takeUnless { known[SyncV3EntityKey("folder", it)]?.deleted == true }
+                    val hash = p.getString("contentSha256")
+                    val text = markdown[hash] ?: throw SyncV3Error("client_blob_unavailable")
+                    fields.put("folderId", folder ?: JSONObject.NULL).put("title", p.optString("title"))
+                        .put("pinned", p.flag("pinned")).put("createdAt", p.optLong("createdAtMs"))
+                        .put("markdown", text).put("plainText", MarkdownNoteCodec.toPlainText(text)).put("baseMarkdown", text)
+                        .put("baseContentHash", hash).put("contentHash", hash)
+                } else if (db.v3Rows("SELECT noteId FROM notes WHERE noteId=?", id).isEmpty()) return
+                upsert("notes", "noteId", fields)
+                if (!entity.deleted) for (attachment in p.optJSONArray("attachments")?.objects().orEmpty()) {
+                    val key = attachment.getString("assetId")
+                    val cid = attachment.stringOrNull("manifestCid") ?: continue
+                    val asset = assets[cid] ?: continue
+                    require(NoteAssetFiles.isSafe(key))
+                    val knownAsset = db.v3Rows("SELECT assetId,storageKey FROM note_assets WHERE sha256=?", asset.revision.sha256)
+                        .firstOrNull()
+                    // The existing unique hash register shares an original between notes.
+                    // Publish the authenticated content reference under each Markdown locator.
+                    if (knownAsset == null || knownAsset.getString("storageKey") == key) {
+                        val assetId = knownAsset?.getString("assetId") ?: java.util.UUID.nameUUIDFromBytes(key.toByteArray()).toString()
+                        upsert("note_assets", "assetId", JSONObject().put("assetId", assetId).put("noteId", id)
+                            .put("storageKey", key).put("sha256", asset.revision.sha256).put("byteCount", asset.revision.bytes)
+                            .put("displayName", attachment.optString("originalFilename")).put("mimeType", attachment.optString("mime"))
+                            .put("createdAt", mark).put("isOriginal", true).put("deleted", false))
+                    }
+                    NoteAssetFiles.publish(db, key, asset.revision)
+                }
+            }
+        }
+    }
+
+    private fun applyCursor(entity: SyncV3Entity, source: String) {
+        val value = entity.payload
+        val floor = value.optLong("readCursorTimeMs")
+        val floorClock = stampTime(value.optString("readCursorHlc"))
+        if (!entity.deleted && floor > 0) {
+            db.execSQL("""UPDATE phone_articles SET isRead=1,readingPositionChangedAt=?
+                WHERE rssSourceUrl=? AND COALESCE(NULLIF(importedAt,0), updatedAt)<=?
+                AND readingPositionChangedAt<?""", arrayOf<Any?>(floorClock, source, floor, floorClock))
+        }
+        val stamps = value.optJSONObject("itemStamps") ?: return
+        for (item in stamps.keys()) {
+            val stamp = stamps.getJSONObject(item).optJSONObject("read") ?: continue
+            val at = stampTime(stamp.getString("hlc"))
+            db.execSQL("""UPDATE phone_articles SET isRead=?,readingPositionChangedAt=?
+                WHERE rssSourceUrl=? AND readingPositionChangedAt<=? AND articleId=?""",
+                arrayOf<Any?>(stamp.getInt("v"), at, source, maxOf(at, floorClock), item))
+        }
+    }
+
+    private fun applyBookProgress(entity: SyncV3Entity) {
+        val id = entity.key.id
+        if (entity.deleted) {
+            db.execSQL("DELETE FROM imported_book_reading WHERE bookId=?", arrayOf(id))
+            return
+        }
+        val row = db.v3Rows("SELECT $SMALL_BOOK_JSON FROM imported_books WHERE bookId=?", id).singleOrNull() ?: return
+        val book = JSONObject(readStoredBookJson({ sql, args -> db.query(sql, args) }, id, row.getString("stateJson")))
+        val p = entity.payload
+        val count = book.getInt("chapterCount")
+        val floor = p.getInt("readMaxOrdinal").also { require(it in 0..count) }
+        val floorAt = stampTime(p.getString("readMaxHlc"))
+        val cursor = p.getInt("currentOrdinal").also { require(it in 0..count) }
+        val stamps = p.getJSONObject("ordinalStamps")
+        val deletions = p.getJSONArray("deletedOrdinals").ints().also { require(it.all { n -> n in 1..count }) }
+        val deletionAt = deletions.maxOfOrNull { stampTime(stamps.optJSONObject(it.toString())?.optJSONObject("deleted")?.optString("hlc").orEmpty()) } ?: 0
+        book.put("deletedChapters", JSONArray(deletions)).put("deletionClock", deletionAt)
+        db.execSQL("UPDATE imported_books SET stateJson=? WHERE bookId=? AND stateJson IS NOT ?",
+            arrayOf(book.toString(), id, book.toString()))
+        if (floor > 0) db.execSQL("""UPDATE phone_articles SET isRead=1,readingPositionChangedAt=?
+            WHERE readingPositionChangedAt<? AND articleId IN
+            (SELECT articleId FROM imported_book_chapters WHERE bookId=? AND chapterIndex<=?)""",
+            arrayOf<Any?>(floorAt, floorAt, id, floor))
+        val explicit = stamps.keys().asSequence().map(String::toInt).toMutableSet()
+        if (cursor > 0) explicit.add(cursor)
+        val reading = db.v3Rows("SELECT chapterIndex,stateJson FROM imported_book_reading WHERE bookId=?", id)
+            .associate { it.getInt("chapterIndex") to JSONObject(it.getString("stateJson")) }
+        val unread = p.getJSONArray("unreadExceptions").ints().toSet()
+        val extra = p.getJSONArray("extraRead").ints().toSet()
+        val stars = p.getJSONArray("starredOrdinals").ints().toSet()
+        for (ordinal in explicit + reading.keys) {
+            require(ordinal in 1..count)
+            val fields = stamps.optJSONObject(ordinal.toString())
+            val readStamp = fields?.optJSONObject("read")
+            val starStamp = fields?.optJSONObject("starred")
+            val read = ordinal in extra || ordinal <= floor && ordinal !in unread
+            val readAt = stampTime(readStamp?.optString("hlc").orEmpty()).takeIf { readStamp != null }
+                ?: if (ordinal <= floor) floorAt else 0
+            val cursorAt = if (ordinal == cursor) stampTime(p.optString("cursorHlc")) else 0
+            val state = reading[ordinal]?.copyJson() ?: JSONObject().put("bookId", id).put("chapterIndex", ordinal)
+                .put("sourceDeviceId", entity.hlc.drop(19)).put("readingPositionContentHash", "")
+            if (maxOf(readAt, cursorAt) >= state.optLong("readingPositionChangedAt")) {
+                state.put("isRead", read).put("readingPositionChangedAt", maxOf(readAt, cursorAt))
+                    .put("readingPositionBytes", if (cursor == ordinal) p.getLong("currentOffsetBytes") else 0)
+                    .put("readingProgress", if (cursor == ordinal) p.getInt("currentProgressMicros") / 1_000_000.0 else if (read) 1.0 else 0.0)
+            }
+            val starAt = stampTime(starStamp?.optString("hlc").orEmpty())
+            if (starAt >= state.optLong("favoriteChangedAt")) {
+                state.put("favoriteSaved", ordinal in stars).put("favoriteChangedAt", starAt)
+                    .put("favoriteSortOrder", starAt)
+            }
+            val article = db.v3Rows("SELECT articleId FROM imported_book_chapters WHERE bookId=? AND chapterIndex=?",
+                id, ordinal).singleOrNull()?.getString("articleId")
+            SyncV2PhoneApply(db).upsert("imported_book_reading", listOf("bookId", "chapterIndex"),
+                JSONObject().put("bookId", id).put("chapterIndex", ordinal).put("stateJson", state.toString()))
+            if (article != null) {
+                db.execSQL("""UPDATE phone_articles SET isRead=?,readingProgress=?,readingPositionBytes=?,readingPositionChangedAt=?
+                    WHERE articleId=? AND readingPositionChangedAt<=?""", arrayOf<Any?>(state.flag("isRead"),
+                    state.optDouble("readingProgress", 0.0), state.optLong("readingPositionBytes"), state.optLong("readingPositionChangedAt"),
+                    article, maxOf(floorAt, state.optLong("readingPositionChangedAt"))))
+                db.execSQL("UPDATE phone_articles SET favoriteSaved=?,favoriteChangedAt=? WHERE articleId=? AND favoriteChangedAt<=?",
+                    arrayOf<Any?>(state.flag("favoriteSaved"), state.optLong("favoriteChangedAt"), article, state.optLong("favoriteChangedAt")))
+            }
+        }
+        for (ordinal in deletions) db.execSQL("""UPDATE phone_articles SET deleted=1,deletedAt=? WHERE articleId IN
+            (SELECT articleId FROM imported_book_chapters WHERE bookId=? AND chapterIndex=?)""", arrayOf<Any?>(deletionAt, id, ordinal))
+    }
+
+    private fun url(value: JSONObject?): String? =
+        value?.stringOrNull("url") ?: value?.stringOrNull("sourceUrl") ?: value?.stringOrNull("canonicalUrl")
+
+    private fun published(row: JSONObject) = row.optLong("importedAt").takeIf { it > 0 } ?: row.optLong("updatedAt")
+}

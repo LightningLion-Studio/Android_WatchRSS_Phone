@@ -881,6 +881,7 @@ internal class CloudDeviceSessionRefreshException : IOException("设备登录状
 internal class CloudDeviceAuthorizationException : IOException("设备身份需要重新验证，请前往账号页面完成验证")
 
 internal fun serverRequiresCloudClientUpgrade(error:Throwable):Boolean =
+    error is com.lightningstudio.watchrss.phone.syncv3.SyncV3HttpError && error.status == 426 ||
     error is com.lightningstudio.watchrss.phone.syncv2.SyncV2CloudError && error.code=="upgrade_required" ||
         error is CloudHttpException && error.status==426 && error.serverResponse && declaresCloudClientUpgrade(error.detail)
 

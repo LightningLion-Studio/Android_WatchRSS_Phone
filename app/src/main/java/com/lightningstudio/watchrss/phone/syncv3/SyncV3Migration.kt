@@ -1,0 +1,232 @@
+package com.lightningstudio.watchrss.phone.syncv3
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
+
+internal class SyncV3Migration(
+    private val http: SyncV3Http,
+    private val engine: SyncV3Engine,
+    private val codec: SyncV3OpCodec,
+    private val input: Input,
+    private val now: () -> Long = System::currentTimeMillis
+) {
+    /** Implemented by the phone business projection under its account and sync locks. */
+    interface Input {
+        suspend fun preCopy(library: String)
+        /** Pull the fenced v2 head and include the current local dirty set in the projection. */
+        suspend fun project(fence: JSONObject): List<SyncV3Intent>
+    }
+
+    data class Admission(val enabled: Boolean, val hasKey: Boolean, val v2Idle: Boolean,
+                         val charging: Boolean, val batteryPercent: Int) {
+        val canDrive get() = enabled && hasKey && v2Idle && (charging || batteryPercent >= 20)
+    }
+
+    data class Outcome(val status: String, val retryMillis: Long? = null)
+
+    suspend fun drive(admission: Admission, mode: String, version: Long): Outcome {
+        require(mode in setOf("head", "local"))
+        if (!admission.canDrive) return Outcome("defer")
+        val lease = http.beginMigration()
+        val status = lease.getString("status")
+        if (status !in setOf("granted", "resumed")) return Outcome(status,
+            lease.optLong("retryAfterMillis").takeIf { it > 0 })
+        val library = lease.getString("libraryId")
+        val fenced = AtomicBoolean(lease.optString("state") == "fenced")
+        try {
+            return coroutineScope {
+                val heartbeat = launch {
+                    while (true) {
+                        delay(30_000)
+                        http.heartbeat(JSONObject().put("stage", if (fenced.get()) "fenced" else "precopy"))
+                    }
+                }
+                try {
+                    if (!fenced.get()) input.preCopy(library)
+                    if (fenced.get() && lease.getLong("fenceDeadlineMs") - now() < 60_000)
+                        throw SyncV3Error("fence_expired")
+                    // The backend's fence operation is idempotent for the elected driver.
+                    val frozen = http.fence(mode)
+                    fenced.set(true)
+                    if (frozen.getString("libraryId") != library) throw SyncV3Error("library_changed")
+                    val remaining = minOf(300_000, frozen.getLong("fenceDeadlineMs") - now())
+                    if (remaining <= 0) throw SyncV3Error("fence_expired")
+                    withTimeout(remaining) {
+                        repeat(4) { round ->
+                            val intents = input.project(frozen).sortedBy { it.entity.key.order }
+                            val expected = import(library, version, intents)
+                            try {
+                                val active = http.activate(expected)
+                                if (active.getString("status") != "active" || active.getString("libraryId") != library)
+                                    throw SyncV3Error("client_response_invalid")
+                                return@withTimeout Outcome("active")
+                            } catch (error: SyncV3HttpError) {
+                                if (error.reason != "v2_head_moved" || round == 3) throw error
+                            }
+                        }
+                        error("migration retry exhausted")
+                    }
+                } finally {
+                    heartbeat.cancel()
+                }
+            }
+        } catch (error: Exception) {
+            if (fenced.get()) withContext(NonCancellable) {
+                runCatching {
+                    withTimeout(10_000) { http.abort("phone_migration_interrupted") }
+                }
+            }
+            if (error is CancellationException && error !is kotlinx.coroutines.TimeoutCancellationException) throw error
+            if (error is SyncV3HttpError && error.status == 426) throw error
+            val serverDelay = (error as? SyncV3HttpError)?.retryMillis
+            val attempt = lease.optInt("attempt", 1).coerceIn(1, 5)
+            return Outcome("retry", serverDelay ?: if (fenced.get()) 300_000L shl (attempt - 1) else 30_000L)
+        }
+    }
+
+    private suspend fun import(library: String, version: Long, intents: List<SyncV3Intent>): JSONObject {
+        val expected = intents.associateBy { it.entity.key }
+        if (expected.size != intents.size) throw SyncV3Error("client_duplicate_entity")
+        for (batch in batches(intents, version)) {
+            val references = batch.map { it.first }.filterNot { it.entity.deleted }.flatMap { it.references }.distinct()
+            for (cids in references.chunked(32)) {
+                if (http.checkBlobs(library, cids).isNotEmpty()) throw SyncV3Error("client_blob_unavailable")
+            }
+            val operations = batch.map { it.second }
+            val response = http.ops(library, operations, importing = true)
+                .getJSONArray("results").objects()
+            if (response.size != batch.size) throw SyncV3Error("client_response_invalid")
+            for ((index, result) in response.withIndex()) {
+                if (result.getString("opId") != operations[index].getString("opId"))
+                    throw SyncV3Error("client_response_invalid")
+                when (result.getString("status")) {
+                    "applied", "duplicate_applied" -> Unit
+                    "conflict" -> {
+                        val remote = result.optJSONObject("latestEntity")?.let(engine::decode)
+                            ?: throw SyncV3Error("client_migration_projection_changed")
+                        val local = batch[index].first
+                        if (remote.key != local.entity.key) throw SyncV3Error("client_response_invalid")
+                        if (!same(remote, local.entity)) {
+                            val replace = local.copy(expectedVersion = remote.version).write(codec, version)
+                            val retry = http.ops(library, listOf(replace), importing = true)
+                                .getJSONArray("results").objects().single()
+                            if (retry.getString("status") !in setOf("applied", "duplicate_applied"))
+                                throw SyncV3Error("client_migration_projection_changed")
+                        }
+                    }
+                    else -> throw SyncV3Error("client_response_invalid")
+                }
+            }
+        }
+        val (_, actual) = engine.snapshot(library)
+        if (actual.size != expected.size || actual.any { entity ->
+            expected[entity.key]?.let { same(it.entity, entity) } != true
+        }) throw SyncV3Error("client_migration_projection_changed")
+        val live = intents.filterNot { it.entity.deleted }
+        val counts = JSONObject(live.groupingBy { it.entity.key.type }.eachCount())
+        return JSONObject().put("entities", counts).put("refs", live.sumOf { it.references.distinct().size })
+            .put("legacyRefs", live.sumOf { it.legacyCarriers.distinct().size })
+    }
+
+    private fun batches(intents: List<SyncV3Intent>, version: Long) = sequence {
+        var batch = mutableListOf<Pair<SyncV3Intent, JSONObject>>()
+        var size = 10 // {"ops":[]}
+        for (intent in intents) {
+            val op = intent.copy(expectedVersion = "0").write(codec, version)
+            val bytes = jsonBytes(op).size + 1
+            if (batch.size == 64 || size + bytes > 512 * 1024) {
+                yield(batch)
+                batch = mutableListOf()
+                size = 10
+            }
+            batch.add(intent to op)
+            size += bytes
+        }
+        if (batch.isNotEmpty()) yield(batch)
+    }
+
+    private fun same(a: SyncV3Entity, b: SyncV3Entity) =
+        a.deleted == b.deleted && jsonBytes(a.payload).contentEquals(jsonBytes(b.payload))
+}
+
+internal enum class SyncV3Track { V2, FENCED, V3, PROVISION }
+
+internal fun syncV3Track(status: JSONObject): SyncV3Track = when (status.getString("migrationState")) {
+    "no_library" -> SyncV3Track.PROVISION
+    "not_started" -> SyncV3Track.V2
+    "migrating" -> SyncV3Track.FENCED
+    "v3_ready", "v2_retired" -> SyncV3Track.V3
+    else -> throw SyncV3Error("client_response_invalid")
+}
+
+internal class SyncV3DualTrack(
+    private val http: SyncV3Http, private val v2: suspend () -> Unit,
+    private val v3: suspend (JSONObject) -> Unit,
+    private val migrate: suspend (JSONObject) -> Boolean,
+    private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000 }
+) {
+    private var blockedUntil: Long? = null
+    private var failures = 0
+    private val mutex = kotlinx.coroutines.sync.Mutex()
+
+    suspend fun round(): SyncV3Track = mutex.withLock {
+        val remaining = blockedUntil?.let { it - elapsedMillis() } ?: 0L
+        if (remaining > 0) throw SyncV3HttpError(503, "service_unavailable", null, remaining)
+        try {
+            runRound().also { failures = 0 }
+        } catch (error: SyncV3HttpError) {
+            if (error.reason in setOf("disabled", "migrating") || error.status == 429) {
+                val delay = error.retryMillis ?: (5_000L shl failures.coerceAtMost(6))
+                blockedUntil = elapsedMillis() + delay.coerceIn(1000L, 86_400_000L)
+                failures = (failures + 1).coerceAtMost(6)
+            }
+            throw error
+        }
+    }
+
+    private suspend fun runRound(): SyncV3Track {
+        val status = http.status()
+        return when (val track = syncV3Track(status)) {
+            SyncV3Track.V2 -> {
+                if (!migrate(status)) {
+                    runV2()
+                } else afterProvision()
+            }
+            SyncV3Track.FENCED -> if (migrate(status)) afterProvision() else track
+            SyncV3Track.V3 -> { v3(status); track }
+            SyncV3Track.PROVISION -> when (http.provision().getString("status")) {
+                "active" -> afterProvision()
+                "has_v2", "has_v1" -> runV2()
+                else -> throw SyncV3Error("client_response_invalid")
+            }
+        }
+    }
+    private suspend fun runV2(): SyncV3Track {
+        try {
+            v2()
+            return SyncV3Track.V2
+        } catch (error: com.lightningstudio.watchrss.phone.syncv2.SyncV2CloudError) {
+            if (error.code != "feature_disabled") throw error
+            val status = http.status()
+            return when (val track = syncV3Track(status)) {
+                SyncV3Track.V3 -> { v3(status); track }
+                else -> track
+            }
+        }
+    }
+
+    private suspend fun afterProvision(): SyncV3Track {
+        val status = http.status()
+        if (syncV3Track(status) != SyncV3Track.V3) throw SyncV3Error("client_response_invalid")
+        v3(status)
+        return SyncV3Track.V3
+    }
+}

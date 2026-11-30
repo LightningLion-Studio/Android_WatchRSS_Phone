@@ -50,6 +50,16 @@ class PhoneCloudClient(
             requireNotNull(currentDeviceId),epoch,generation,session.accessToken,environment.supabaseAnonKey,
             deviceAccessToken()?.takeIf{it.isNotBlank()}?.let{"Bearer $it"})
     }
+    internal fun syncV3(session: PhoneAccountSession): com.lightningstudio.watchrss.phone.syncv3.SyncV3Http {
+        checkSession(session)
+        val device = requireNotNull(currentDeviceId)
+        return com.lightningstudio.watchrss.phone.syncv3.SyncV3Http(backendBaseUrl, device) { builder ->
+            check(device == currentDeviceId)
+            request(session, builder.header("X-WatchRSS-App-Version-Code",
+                com.lightningstudio.watchrss.phone.BuildConfig.VERSION_CODE.toString()), returnSyncV3Errors = true)
+        }
+    }
+
     private suspend fun <T> withDeviceSession(userId: String, request: suspend (String?) -> T): T {
         val gate = deviceSessionRequest?.invoke()
         return if (gate != null) gate.withDeviceSession(userId, request) else request(deviceAccessToken())
@@ -610,7 +620,8 @@ class PhoneCloudClient(
         session: PhoneAccountSession,
         builder: Request.Builder,
         expectedEpoch: String? = null,
-        uploadAttempt: CloudUploadAttempt? = null
+        uploadAttempt: CloudUploadAttempt? = null,
+        returnSyncV3Errors: Boolean = false
     ): okhttp3.Response = withContext(Dispatchers.IO) {
         val requestGeneration = epochRequestGeneration()
         checkSession(session)
@@ -740,6 +751,7 @@ class PhoneCloudClient(
             }
         }
         response.also {
+            if (returnSyncV3Errors) return@also
             if (it.code in setOf(409, 426)) {
                 val error = runCatching { JSONObject(it.peekBody(4096).string()) }.getOrNull()
                 val nested = error?.optJSONObject("error")

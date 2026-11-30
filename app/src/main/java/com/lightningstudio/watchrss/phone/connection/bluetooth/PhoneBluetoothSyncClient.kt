@@ -457,13 +457,16 @@ class PhoneBluetoothSyncClient(
     private val context: Context,
     private val debugLog: BluetoothDebugLog,
     // Installed repo only. The default leaves every legacy probe byte unchanged.
-    private val syncObjectsCapability: (() -> JSONObject?)? = null
+    private val syncObjectsCapability: (() -> JSONObject?)? = null,
+    private val offerSyncV3: () -> Boolean = { false }
 ) {
     private val capabilitiesByAddress = mutableMapOf<String, PhoneWatchCapabilities>()
     private val connectionMutex = Mutex()
 
     private suspend fun withSyncObjectsProbe(original:JSONObject):JSONObject {
         val request = b2Probe(original)
+        if (offerSyncV3()) request.put("syncV3",
+            com.lightningstudio.watchrss.phone.syncv3.SyncV3Bluetooth.capability())
         if(!com.lightningstudio.watchrss.phone.BuildConfig.SYNC_OBJECTS_V2_LOCAL_OBJECTS)return request
         val capability=syncObjectsCapability?.invoke()?:return request
         if(capability.opt("supportsSyncObjectsV2")!=true)return request
@@ -487,6 +490,34 @@ class PhoneBluetoothSyncClient(
             }
         }
     }
+    /** The caller keeps the existing JSON transfer path when this probe lacks WRB3. */
+    internal suspend fun <T> withSyncV3Transport(
+        session: PhoneSyncSession, sessionId: String,
+        keys: com.lightningstudio.watchrss.phone.syncv3.SyncV3Keys, version: Long,
+        phoneDeviceId: String, watchDeviceId: String,
+        block: suspend (com.lightningstudio.watchrss.phone.syncv3.SyncV3Bluetooth.Sender) -> T
+    ): T? = withContext(Dispatchers.IO) {
+        val probe = session.bindingProbe ?: return@withContext null
+        val protocol = com.lightningstudio.watchrss.phone.syncv3.SyncV3Bluetooth
+        if (!offerSyncV3() || !protocol.supported(probe)) return@withContext null
+        check(session.isPersistent && !session.legacyFallback && probe.optBoolean("success"))
+        executeSessionOperation(session, sessionId, "syncV3", allowTransparentReplay = false) {
+            connectionMutex.withLock {
+                val transport = session.transport ?: error("persistent transport closed")
+                check(!transport.owner.startsWith("ip:"))
+                try {
+                    val sender = com.lightningstudio.watchrss.phone.syncv3.SyncV3Bluetooth.Sender(
+                        transport.inputStream, transport.outputStream
+                    )
+                    sender.authenticate(keys, version, phoneDeviceId, watchDeviceId)
+                    block(sender)
+                } finally {
+                    session.close()
+                }
+            }
+        }
+    }
+
     /** Explicit B2 handoff. The same raw streams retain trailing switch bytes.
      * This connection is closed after B2; it never returns to the legacy exchange loop. */
     internal suspend fun <T> withBinaryTransport(session: PhoneSyncSession, generation: Long,

@@ -1,0 +1,248 @@
+package com.lightningstudio.watchrss.phone.syncv3
+
+import com.lightningstudio.watchrss.phone.syncv2.SyncV2Codec
+import kotlinx.coroutines.runBlocking
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class SyncV3WorkflowTest {
+    @get:Rule val scratch = TemporaryFolder()
+    private val library = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+    private val keys = SyncV3Keys("11111111-2222-4333-8444-555555555555") { ByteArray(32) { 42 } }
+    private val codec = SyncV3OpCodec(keys)
+    private val hlc = "1735689600000-0000-phone"
+
+    private fun http(respond: (Request) -> Pair<Int, JSONObject>) = SyncV3Http("https://example.invalid", "phone") { builder ->
+        val request = builder.build()
+        assertEquals("3", request.header("X-WatchRSS-Sync-Capability"))
+        assertEquals("phone", request.header("X-WatchRSS-Device-Id"))
+        val (status, body) = respond(request)
+        Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(status).message("fixture")
+            .body(body.toString().toResponseBody()).build()
+    }
+
+    private val Request.path get() = url.encodedPath.removePrefix("/functions/v1/sync/v3/")
+    private fun Request.json() = Buffer().let {
+        checkNotNull(body).writeTo(it)
+        JSONObject(it.readUtf8())
+    }
+
+    private class State : SyncV3Store {
+        var cursor: SyncV3Store.Cursor? = null
+        var adopts = 0
+        var ack: SyncV3Entity? = null
+        override fun cursor() = cursor
+        override fun invalidateLibrary() { cursor = null }
+        override fun adopt(library: String, after: String, entities: List<SyncV3Entity>, union: Boolean) {
+            cursor = SyncV3Store.Cursor(library, after)
+            adopts++
+        }
+        override fun apply(library: String, after: String, entities: List<SyncV3Entity>) {
+            cursor = SyncV3Store.Cursor(library, after)
+        }
+        override fun pending() = emptyList<SyncV3Intent>()
+        override fun acknowledge(original: SyncV3Intent, uploaded: SyncV3Entity) { ack = uploaded }
+        override fun saveConflictCopy(intent: SyncV3Intent) = error("unexpected copy")
+        override fun blob(cid: String): ByteArray? = null
+        override fun itemTimes(channelId: String) = emptyMap<String, Long>()
+    }
+
+    @Test fun bluetoothReusesCachedRecordsAndSkipsBitmapHits() {
+        val phoneRx = java.io.PipedInputStream(131072)
+        val watchTx = java.io.PipedOutputStream(phoneRx)
+        val watchRx = java.io.PipedInputStream(131072)
+        val phoneTx = java.io.PipedOutputStream(watchRx)
+        val blobCodec = SyncV3BlobCodec(keys)
+        val first = ByteArray(V3_BLOCK) { 3 }
+        val last = byteArrayOf(5, 7)
+        val identity = blobCodec.identity(SyncV3BlobKind.BOOK_BODY, 1, SyncV2Codec.sha(first + last))
+        val fullSize = (first.size + last.size).toLong()
+        val record = blobCodec.seal(identity, 1, fullSize, last.size, 1, last)
+        val blobId = SyncV2Codec.hex(identity.id)
+        val sender = SyncV3Bluetooth.Sender(phoneRx, phoneTx)
+        val watches = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            val watch = watches.submit {
+                fun readControl(stream: Int): JSONObject {
+                    val frame = SyncV3Bluetooth.read(watchRx)
+                    assertEquals(SyncV3Bluetooth.CONTROL, frame.type)
+                    assertEquals(stream, frame.stream)
+                    return JSONObject(String(frame.payload, Charsets.UTF_8))
+                }
+                fun control(stream: Int, value: JSONObject) = SyncV3Bluetooth.write(watchTx,
+                    SyncV3Bluetooth.Frame(SyncV3Bluetooth.CONTROL, 0, stream, jsonBytes(value)))
+                val hello = readControl(0)
+                val nonce = "ac".repeat(16)
+                val session = hello.getString("sessionId")
+                val phoneNonce = hello.getString("nonce")
+                control(0, hello.copyJson().put("deviceId", "watch").put("nonce", nonce))
+                assertEquals(SyncV2Codec.b64(SyncV3Bluetooth.proof(keys, 1, session, "phone", "watch",
+                    phoneNonce, nonce)), readControl(0).getString("proof"))
+                control(0, JSONObject().put("action", "AUTH_PROOF").put("proof",
+                    SyncV2Codec.b64(SyncV3Bluetooth.proof(keys, 1, session, "watch", "phone", nonce, phoneNonce))))
+                assertEquals(blobId, readControl(1).getString("blobId"))
+                control(1, JSONObject().put("action", "v3.haveChunksAck").put("presentBitmap",
+                    SyncV2Codec.b64(byteArrayOf(1))))
+                val chunk = SyncV3Bluetooth.read(watchRx)
+                assertEquals(1, chunk.flags)
+                assertArrayEquals(record, chunk.payload.copyOfRange(36, chunk.payload.size))
+                val ack = java.nio.ByteBuffer.allocate(16).putInt(7).putInt(1).putInt(0).putInt(1).array()
+                SyncV3Bluetooth.write(watchTx, SyncV3Bluetooth.Frame(SyncV3Bluetooth.ACK, 0, 1, ack))
+            }
+            val phone = java.util.concurrent.Executors.newSingleThreadExecutor()
+            try {
+                val sent = phone.submit<Int> {
+                    sender.authenticate(keys, 1, "phone", "watch")
+                    sender.send(blobId, 2, 0..1, 7, 1) { index -> assertEquals(1, index); record }
+                }
+                watch.get(5, java.util.concurrent.TimeUnit.SECONDS)
+                assertEquals(1, sent.get(5, java.util.concurrent.TimeUnit.SECONDS))
+            } finally {
+                phone.shutdownNow()
+            }
+        } finally {
+            watches.shutdownNow()
+            phoneRx.close()
+            watchRx.close()
+            phoneTx.close()
+            watchTx.close()
+        }
+        assertFalse(SyncV3Bluetooth.supported(JSONObject()))
+    }
+
+    private fun track(value: String) = JSONObject().put("migrationState", value)
+
+    @Test fun trackUsesV2UntilActivationAndNeverUsesItDuringFence() = runBlocking {
+        var state = "not_started"
+        val client = http { request -> assertEquals("status", request.path); 200 to track(state) }
+        val calls = mutableListOf<String>()
+        val router = SyncV3DualTrack(client, { calls.add("v2") }, { calls.add("v3") }, { false })
+        assertEquals(SyncV3Track.V2, router.round())
+        state = "migrating"
+        assertEquals(SyncV3Track.FENCED, router.round())
+        state = "v3_ready"
+        assertEquals(SyncV3Track.V3, router.round())
+        assertEquals(listOf("v2", "v3"), calls)
+    }
+
+    @Test fun upgradeRequiredDoesNotFallBackToV2() = runBlocking {
+        val client = http { 426 to JSONObject().put("error", JSONObject().put("code", "protocol_upgrade_required")) }
+        val router = SyncV3DualTrack(client, { error("v2 invoked") }, { error("v3 invoked") }, { false })
+        try {
+            router.round()
+            fail("426 accepted")
+        } catch (error: SyncV3HttpError) {
+            assertEquals(426, error.status)
+        }
+    }
+
+    @Test fun expiredCursorBootstrapsThenPatchesFromSnapshotBoundary() = runBlocking {
+        val called = mutableListOf<String>()
+        val client = http { request ->
+            assertEquals(library, request.header("X-WatchRSS-Library-Id"))
+            called.add(request.path + ":" + request.url.encodedQuery.orEmpty())
+            when {
+                request.url.queryParameter("after") == "4" ->
+                    410 to JSONObject().put("error", JSONObject().put("code", "cursor_expired"))
+                request.path == "bootstrap" -> 200 to JSONObject().put("libraryId", library)
+                    .put("snapshotSeq", "12").put("hasMore", false).put("entities", JSONArray())
+                request.url.queryParameter("after") == "12" -> 200 to JSONObject().put("libraryId", library)
+                    .put("nextAfter", "13").put("hasMore", false).put("ops", JSONArray())
+                else -> error(request.url)
+            }
+        }
+        val store = State().apply { cursor = SyncV3Store.Cursor(library, "4") }
+        SyncV3Engine(client, codec, store).round(track("v3_ready").put("libraryId", library)
+            .put("activeKeyVersion", 1).put("writable", false))
+        assertEquals(1, store.adopts)
+        assertEquals("13", store.cursor?.after)
+        assertEquals(listOf("updates:after=4", "bootstrap:", "updates:after=12"), called)
+    }
+
+    @Test fun missingConflictEntityResetsExpectedVersion() = runBlocking {
+        val expected = mutableListOf<String>()
+        val client = http { request ->
+            assertEquals("ops", request.path)
+            val op = request.json().getJSONArray("ops").getJSONObject(0)
+            expected.add(op.getString("expectedVersion"))
+            val result = JSONObject().put("opId", op.getString("opId"))
+            if (expected.size == 1) result.put("status", "conflict").put("currentVersion", "0")
+                .put("latestEntity", JSONObject.NULL)
+            else result.put("status", "applied").put("newVersion", "1")
+            200 to JSONObject().put("results", JSONArray(listOf(result)))
+        }
+        val store = State()
+        val entity = SyncV3Entity(SyncV3EntityKey("book", "book-1"), "3", hlc, JSONObject().put("title", "title"))
+        SyncV3Engine(client, codec, store).submit(library, 1, SyncV3Intent(entity, "3"))
+        assertEquals(listOf("3", "0"), expected)
+        assertEquals("1", store.ack?.version)
+    }
+
+    @Test fun admissionAndMigrationPrecopyUseElectedLibrary() = runBlocking {
+        val paths = mutableListOf<String>()
+        val client = http { request ->
+            paths.add(request.path)
+            200 to when (request.path) {
+                "migration/begin" -> JSONObject().put("status", "granted").put("libraryId", library).put("state", "precopy")
+                "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
+                "bootstrap" -> JSONObject().put("libraryId", library).put("snapshotSeq", "0").put("entities", JSONArray())
+                    .put("hasMore", false)
+                "migration/activate" -> {
+                    assertEquals(0, request.json().getJSONObject("expected").getInt("refs"))
+                    JSONObject().put("status", "active").put("libraryId", library)
+                }
+                else -> error(request.path)
+            }
+        }
+        var copied: String? = null
+        val engine = SyncV3Engine(client, codec, State())
+        val driver = SyncV3Migration(client, engine, codec, object : SyncV3Migration.Input {
+            override suspend fun preCopy(library: String) { copied = library }
+            override suspend fun project(fence: JSONObject) = emptyList<SyncV3Intent>()
+        }, now = { 0L })
+        val admission = SyncV3Migration.Admission(true, true, true, false, 19)
+        assertEquals("defer", driver.drive(admission, "head", 1).status)
+        assertTrue(paths.isEmpty())
+        assertEquals("active", driver.drive(admission.copy(charging = true), "head", 1).status)
+        assertEquals(library, copied)
+        assertEquals(listOf("migration/begin", "migration/fence", "bootstrap", "migration/activate"), paths)
+    }
+
+    @Test fun repackWaitsForWifiAndReusesStoredSegments() = runBlocking {
+        var wifi = false
+        val transferred = mutableListOf<String>()
+        val source = scratch.newFile()
+        source.writeText("{\"format\":\"watchrss-book\",\"version\":1,\"chapterCount\":1}\n" +
+            "{\"chapterIndex\":1,\"title\":\"one\"}\n")
+        val client = http { request ->
+            transferred.add(request.path)
+            assertEquals(library, request.header("X-WatchRSS-Library-Id"))
+            val cids = request.json().getJSONArray("cids").strings()
+            200 to JSONObject().put("present", JSONArray(cids.map { JSONObject().put("cid", it) }))
+                .put("missing", JSONArray())
+        }
+        val task = SyncV3Repack(client, SyncV3BlobCodec(keys), scratch.root) { wifi }
+        val payload = JSONObject().put("legacyBody", JSONObject().put("carrierId", "11".repeat(16)))
+            .put("chapterCount", 1).put("sourceHash", SyncV2Codec.hex(SyncV2Codec.sha(source.readBytes())))
+        val book = SyncV3Entity(SyncV3EntityKey("book", "book-1"), "5", hlc, payload)
+        assertFalse(task.run(library, 1, book, source) { error("submitted off Wi-Fi") })
+        assertTrue(transferred.isEmpty())
+        wifi = true
+        var intent: SyncV3Intent? = null
+        assertTrue(task.run(library, 1, book, source) { intent = it })
+        assertEquals(listOf("blobs/check"), transferred)
+        val update = checkNotNull(intent)
+        assertTrue(update.entity.payload.isNull("legacyBody"))
+        assertEquals("5", update.expectedVersion)
+        assertEquals(4, update.references.size)
+    }
+}

@@ -35,6 +35,8 @@ internal class SyncV2BodyRepository(private val db:SupportSQLiteDatabase,private
         return if (kind == "asset") NoteAssetFiles.current(db, files, id) else BookPackageFiles.legacy(bookDirectory, id)
     }
 
+    fun hasReadableAsset(id: String): Boolean = NoteAssetFiles.readable(db, files, id)?.isFile == true
+
     fun read(kind: String, id: String): ByteArray? {
         val selected = if (kind == "book") {
             db.controlQuery("SELECT stateJson FROM imported_books WHERE bookId=?", arrayOf(id)).use {

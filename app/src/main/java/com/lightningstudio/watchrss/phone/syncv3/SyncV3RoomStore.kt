@@ -3,6 +3,7 @@ package com.lightningstudio.watchrss.phone.syncv3
 import android.database.Cursor
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
+import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct
 import org.json.JSONObject
 
 /** Account-scoped wire state and the existing Room business tables share a write transaction. */
@@ -12,6 +13,7 @@ internal class SyncV3RoomStore(
     keys: SyncV3Keys,
     device: String,
     private val check: () -> Unit,
+    private val diagnostic: (String) -> Unit = {},
     private val readBlob: (String) -> ByteArray? = { null }
 ) : SyncV3Store {
     private val db get() = room.openHelper.writableDatabase
@@ -21,6 +23,9 @@ internal class SyncV3RoomStore(
 
     init {
         transaction {
+            db.execSQL("""CREATE TABLE IF NOT EXISTS syncv3_rebase (
+                scope TEXT NOT NULL, type TEXT NOT NULL, id TEXT NOT NULL, droppedToken TEXT,
+                PRIMARY KEY(scope,type,id))""")
             db.execSQL("CREATE TABLE IF NOT EXISTS syncv3_cursor (scope TEXT PRIMARY KEY, library TEXT NOT NULL, seq TEXT NOT NULL)")
             db.execSQL("""CREATE TABLE IF NOT EXISTS syncv3_entity (
                 scope TEXT NOT NULL, type TEXT NOT NULL, id TEXT NOT NULL, revision TEXT NOT NULL,
@@ -38,7 +43,11 @@ internal class SyncV3RoomStore(
         })
     }
 
-    override fun cursor(): SyncV3Store.Cursor? {
+    override fun cursor(): SyncV3Store.Cursor? = adoptionRecord()?.takeIf { it.after.isNotEmpty() }
+
+    override fun observedLibrary(): String? = adoptionRecord()?.library
+
+    private fun adoptionRecord(): SyncV3Store.Cursor? {
         check()
         return db.query("SELECT library,seq FROM syncv3_cursor WHERE scope=?", arrayOf(scope)).use {
             if (it.moveToFirst()) SyncV3Store.Cursor(it.getString(0), it.getString(1)) else null
@@ -59,7 +68,16 @@ internal class SyncV3RoomStore(
     }
 
     fun entities(): List<SyncV3Entity> = transaction { saved().values.map { it.entity } }
-    fun migrationIntents(): List<SyncV3Intent> = transaction { model.capture(emptyMap()) }
+    fun migrationIntents(head: SyncV2PhoneProduct.V3FenceHead? = null): List<SyncV3Intent> =
+        transaction { model.capture(emptyMap(), fence = head) }
+
+    private fun rebases(): Map<SyncV3EntityKey, String?> = db.query(
+        "SELECT type,id,droppedToken FROM syncv3_rebase WHERE scope=?", arrayOf(scope)
+    ).use { rows ->
+        buildMap {
+            while (rows.moveToNext()) put(SyncV3EntityKey(rows.getString(0), rows.getString(1)), rows.getString(2))
+        }
+    }
 
     override fun invalidateLibrary() = transaction {
         // Keep the local edit witness while removing every locator authorized by the old library.
@@ -77,26 +95,35 @@ internal class SyncV3RoomStore(
         }
         val local = model.capture(scrubbed).associateBy { it.entity.key }
         for ((key, oldRow) in old) {
-            save(scrubbed.getValue(key), local[key]?.localToken.takeUnless { dirty(prior[key], oldRow) }, oldRow.conflict)
+            val pending = dirty(prior[key], oldRow)
+            save(scrubbed.getValue(key), local[key]?.localToken.takeUnless { pending }, oldRow.conflict)
+            if (pending && key.type in setOf("book", "note")) {
+                db.execSQL("INSERT OR IGNORE INTO syncv3_rebase VALUES(?,?,?,NULL)", arrayOf(scope, key.type, key.id))
+            }
         }
         db.execSQL("DELETE FROM syncv3_cursor WHERE scope=?", arrayOf(scope))
     }
 
-    override fun adopt(library: String, after: String, entities: List<SyncV3Entity>, union: Boolean) =
-        applyPage(library, after, entities, snapshot = !union)
+    override fun adopt(
+        library: String, after: String, entities: List<SyncV3Entity>, union: Boolean, writable: Boolean
+    ) = applyPage(library, after, entities, snapshot = !union, writable = writable)
 
-    override fun apply(library: String, after: String, entities: List<SyncV3Entity>) =
-        applyPage(library, after, entities, snapshot = false)
+    override fun apply(library: String, after: String, entities: List<SyncV3Entity>) {
+        applyPage(library, after, entities, snapshot = false, writable = true)
+    }
 
-    private fun applyPage(library: String, after: String, entities: List<SyncV3Entity>, snapshot: Boolean) = transaction {
-        val active = cursor()
+    private fun applyPage(
+        library: String, after: String, entities: List<SyncV3Entity>, snapshot: Boolean, writable: Boolean
+    ): Boolean = transaction {
+        val active = adoptionRecord()
         if (active != null && active.library != library) throw SyncV3Error("library_changed")
         if (entities.isEmpty() && !snapshot) {
             writeCursor(library, after)
-            return@transaction
+            return@transaction true
         }
         val before = saved()
-        val initial = active == null
+        val initial = active?.after.isNullOrEmpty()
+        var deferred = false
         val local = model.capture(before.mapValues { it.value.entity }).associateBy { it.entity.key }
         val changed = mutableSetOf<SyncV3EntityKey>()
         val effective = before.mapValuesTo(linkedMapOf()) { it.value.entity }
@@ -117,14 +144,43 @@ internal class SyncV3RoomStore(
             val prior = before[key]
             if (!snapshot && effective[key]?.let { revision(entity) <= revision(it) } == true) continue
             if (model.ownerDeleted(entity, effective)) continue
+            val candidate = local[key]
+            val localHash = if (initial && key.type == "note") model.unsyncedNoteHash(key.id) else null
+            val localNote = candidate?.entity?.payload
+            val remote = entity.payload
+            val divergentNote = localHash != null && localNote != null && (
+                entity.deleted || localHash != remote.stringOrNull("contentSha256") ||
+                    localNote.optString("title") != remote.optString("title") ||
+                    localNote.stringOrNull("folderId") != remote.stringOrNull("folderId") ||
+                    localNote.flag("pinned") != remote.flag("pinned")
+                )
+            if (divergentNote && !writable) {
+                deferred = true
+                continue
+            }
+            if (divergentNote) {
+                val copyId = syncV3ConflictId(candidate, witness = candidate.localToken)
+                val copyKey = key.copy(id = copyId)
+                val body = model.noteMarkdown(key.id)
+                val hash = v3Cid(body.toByteArray(Charsets.UTF_8))
+                rememberNote(hash, body)
+                val copy = candidate.entity.payload.copyJson().put("noteId", copyId)
+                    .put("contentSha256", hash).put("contentCid", JSONObject.NULL).put("conflictOfNoteId", key.id)
+                saveConflictCopy(candidate.entity.copy(key = copyKey, version = "0", payload = copy), effective)
+                // A copy whose old locators were removed must follow the same recovery rules.
+                db.execSQL("""INSERT OR IGNORE INTO syncv3_rebase
+                    SELECT scope,type,?,NULL FROM syncv3_rebase WHERE scope=? AND type=? AND id=?""",
+                    arrayOf(copyId, scope, key.type, key.id))
+            }
             // During initial adoption local rows newer than the cloud remain pending.
-            val preserve = !(entity.deleted && key.type in OWNERS) && if (initial && prior == null)
-                local[key]?.entity?.hlc?.let { it > entity.hlc } == true
-            else dirty(local[key], prior)
+            val preserve = !divergentNote && !(entity.deleted && key.type in OWNERS) && if (initial && prior == null)
+                candidate?.entity?.hlc?.let { it > entity.hlc } == true
+            else dirty(candidate, prior)
             // Retain the old CAS base. The server will return the newer version when
             // the dirty intent submits, so state registers and concurrent notes can merge.
             if (preserve) continue
             model.apply(entity, effective, markdown, assets)
+            clearRebase(key)
             changed.add(key)
             effective[key] = entity
             save(entity, null)
@@ -147,7 +203,10 @@ internal class SyncV3RoomStore(
                 save(entity, projected[key]?.localToken)
             }
         }
-        writeCursor(library, after)
+        // A deferred snapshot still owns the locators projected from it.
+        // Keep its library identity without advancing the updates checkpoint.
+        writeCursor(library, if (deferred) "" else after)
+        !deferred
     }
 
     private fun writeCursor(library: String, after: String) =
@@ -155,7 +214,27 @@ internal class SyncV3RoomStore(
 
     override fun pending(): List<SyncV3Intent> = transaction {
         val known = saved()
-        model.capture(known.mapValues { it.value.entity }).filter { dirty(it, known[it.entity.key]) }
+        val recovering = rebases()
+        model.capture(known.mapValues { it.value.entity }).mapNotNull { intent ->
+            val key = intent.entity.key
+            if (!dirty(intent, known[key]) || intent.localToken == recovering[key]) null
+            else intent.copy(rebasing = key in recovering)
+        }
+    }
+
+    override fun dropMissingLocalBody(intent: SyncV3Intent) {
+        if (!intent.rebasing || intent.localToken == null) return
+        val dropped = transaction {
+            val key = intent.entity.key
+            val known = saved().mapValues { it.value.entity }
+            if (model.capture(known, key).singleOrNull()?.localToken != intent.localToken) {
+                return@transaction false
+            }
+            db.execSQL("UPDATE syncv3_rebase SET droppedToken=? WHERE scope=? AND type=? AND id=?",
+                arrayOf(intent.localToken, scope, key.type, key.id))
+            true
+        }
+        if (dropped) diagnostic("sync_v3_rebase_dropped:${intent.entity.key.type}:client_blob_unavailable")
     }
 
     private fun dirty(candidate: SyncV3Intent?, saved: Saved?): Boolean =
@@ -173,6 +252,7 @@ internal class SyncV3RoomStore(
             model.apply(uploaded, current, markdown, assets)
             val baseline = model.capture(current + (uploaded.key to uploaded), uploaded.key).singleOrNull()
             save(uploaded, baseline?.localToken)
+            clearRebase(uploaded.key)
         } else {
             // Acknowledge the uploaded version without covering a later edit.
             save(uploaded, rows[uploaded.key]?.baseline)
@@ -184,9 +264,13 @@ internal class SyncV3RoomStore(
 
     override fun saveConflictCopy(intent: SyncV3Intent) = transaction {
         val current = saved().mapValues { it.value.entity }
-        if (current[intent.entity.key] == null) {
-            model.apply(intent.entity, current, markdown, assets)
-            save(intent.entity, null, conflict = true)
+        saveConflictCopy(intent.entity, current)
+    }
+
+    private fun saveConflictCopy(entity: SyncV3Entity, current: Map<SyncV3EntityKey, SyncV3Entity>) {
+        if (current[entity.key] == null) {
+            model.apply(entity, current, markdown, assets)
+            save(entity, null, conflict = true)
         }
     }
 
@@ -206,8 +290,13 @@ internal class SyncV3RoomStore(
         model.itemTimes(saved().values.map { it.entity }, channelId)
     }
 
-    private fun delete(key: SyncV3EntityKey) =
+    private fun clearRebase(key: SyncV3EntityKey) =
+        db.execSQL("DELETE FROM syncv3_rebase WHERE scope=? AND type=? AND id=?", arrayOf(scope, key.type, key.id))
+
+    private fun delete(key: SyncV3EntityKey) {
+        clearRebase(key)
         db.execSQL("DELETE FROM syncv3_entity WHERE scope=? AND type=? AND id=?", arrayOf(scope, key.type, key.id))
+    }
 
     private fun save(entity: SyncV3Entity, baseline: String?, conflict: Boolean = false) {
         db.execSQL("INSERT OR REPLACE INTO syncv3_entity VALUES(?,?,?,?,?,?,?,?,?)",

@@ -80,25 +80,26 @@ internal class SyncV2BodyChannel(private val projection:SyncV2Projection,private
         }
     }
 
-    fun migrationBookCarriers(): Map<String, SyncV2BodyCodec.BookCarrier> = buildMap {
+    fun migrationCarriers(kind: String): Map<String, SyncV2BodyCodec.MigrationCarrier> = buildMap {
         var after = ""
         while (true) {
-            val entries = projection.bodyCloudRowsPage("book", after, 16)
+            val entries = projection.bodyCloudRowsPage(kind, after, 16)
             if (entries.isEmpty()) break
             for (entry in entries) {
                 val row = entry.getJSONObject("row")
                 if (row.getBoolean("deleted") || row.isNull("bodyRevision")) continue
                 val binding = binding(entry)
+                if (kind == "asset" && repository.hasReadableAsset(binding.logicalId)) continue
                 val directory = File(root, "${binding.entityKey}/${binding.bodyRevision}")
                 var next = ""
-                var found: SyncV2BodyCodec.BookCarrier? = null
+                var found: SyncV2BodyCodec.MigrationCarrier? = null
                 do {
                     val page = http.list(binding.entityKey, binding.bodyRevision, next)
                     val carriers = page.getJSONArray("carriers")
                     for (i in 0 until carriers.length()) {
                         val descriptor = carriers.getJSONObject(i).getJSONObject("descriptor")
                         val id = descriptor.getJSONObject("body").getString("carrierId")
-                        found = SyncV2BodyCodec.bookCarrier(descriptor, identity.scope, binding,
+                        found = SyncV2BodyCodec.migrationCarrier(descriptor, identity.scope, binding,
                             carrierPublicKey(descriptor), this@SyncV2BodyChannel.keys::read) { hash, length ->
                             http.download(id, hash, length, directory, life::check)
                         }

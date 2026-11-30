@@ -116,7 +116,8 @@ class PhoneCloudSyncService(
     private val syncV2Database:(()->com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase)?=null,
     private val syncV2RoundTimeoutMillis: Long = SYNC_V2_ROUND_TIMEOUT_MS,
     private val cloudEntryEnabled: () -> Boolean = { true },
-    private val cloudResetAllowed: () -> Boolean = { true }
+    private val cloudResetAllowed: () -> Boolean = { true },
+    private val syncV3MigrationEnabled: () -> Boolean = { false }
 ) {
     private val appContext = context.applicationContext
     private val traceLog = com.lightningstudio.watchrss.phone.data.log.BluetoothDebugLog(context.applicationContext)
@@ -1950,7 +1951,7 @@ class PhoneCloudSyncService(
         verifyKeys(session, bootstrap, keys)
         return SyncV3PhoneRuntime(client.syncV3(session), requireNotNull(syncV2Database).invoke(), client.scopeId(session),
             session.userId.lowercase(java.util.Locale.ROOT), deviceId, keys.mapValues { it.value.copyOf() },
-            java.io.File(appContext.cacheDir, "sync-v3-rounds"), appContext.filesDir, repository.books, check)
+            java.io.File(appContext.cacheDir, "sync-v3-rounds"), appContext.filesDir, repository.books, check, ::traceSync)
     }
 
     private suspend fun syncCurrentTrack(
@@ -1990,10 +1991,17 @@ class PhoneCloudSyncService(
                     checkApprovalOwner(session)
                     if (!syncV3Activated(session)) keyManager.syncV2Write(session.userId, "sync-v3-active", "1")
                     product.release()
-                    openSyncV3(session, ready).use { runtime ->
+                    val adopted = openSyncV3(session, ready).use { runtime ->
                         val roundStatus = if (restoreCurrent) JSONObject(status.toString()).put("writable", false) else status
-                        runtime.round(roundStatus)
-                        if (roundStatus.getBoolean("writable") && runtime.hasRepack()) SyncV3RepackWorker.schedule(appContext)
+                        runtime.round(roundStatus).also { complete ->
+                            if (complete && roundStatus.getBoolean("writable") && runtime.hasRepack()) {
+                                SyncV3RepackWorker.schedule(appContext)
+                            }
+                        }
+                    }
+                    if (!adopted) {
+                        update(CloudSyncPhase.IDLE, "本机备忘录有未同步修改，云端资料库暂未接入", ready.member)
+                        return@SyncV3DualTrack
                     }
                     settings.formatUpgradeRequiredVersion = 0
                     _formatStatus.value = _formatStatus.value.copy(upgradeRequired = false)
@@ -2005,7 +2013,7 @@ class PhoneCloudSyncService(
                 if (restoreCurrent || android.os.SystemClock.elapsedRealtime() < migrationRetryUntil ||
                     syncV3Track(status) == SyncV3Track.FENCED && status.isNull("libraryId")) return@migrate false
                 val battery = appContext.getSystemService(android.os.BatteryManager::class.java)
-                val admission = SyncV3Migration.Admission(enabled = true, hasKey = hasTrustedCloudKey(session),
+                val admission = SyncV3Migration.Admission(enabled = syncV3MigrationEnabled(), hasKey = hasTrustedCloudKey(session),
                     v2Idle = !bluetoothFence.active && product.migrationIdle, charging = battery?.isCharging == true,
                     batteryPercent = battery?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 0)
                 if (!admission.canDrive) return@migrate false
@@ -2024,10 +2032,14 @@ class PhoneCloudSyncService(
                 outcome.status == "active"
             },
             alreadyV3 = { syncV3Activated(session) },
-            allowProvision = { !restoreCurrent && hasTrustedCloudKey(session) }
+            allowProvision = { !restoreCurrent && hasTrustedCloudKey(session) },
+            accountWritable = bootstrap.member.writable
         ).round()
-        if (track == SyncV3Track.FENCED)
-            update(CloudSyncPhase.IDLE, "云端正在迁移，稍后继续同步", errorCode = "migrating")
+        when (track) {
+            SyncV3Track.FENCED -> update(CloudSyncPhase.IDLE, "云端正在迁移，稍后继续同步", errorCode = "migrating")
+            SyncV3Track.NO_LIBRARY_READ_ONLY -> update(CloudSyncPhase.IDLE, "当前没有云端资料库", bootstrap.member)
+            else -> Unit
+        }
     }
 
     internal suspend fun repackSyncV3(): Boolean = withContext(Dispatchers.IO) {

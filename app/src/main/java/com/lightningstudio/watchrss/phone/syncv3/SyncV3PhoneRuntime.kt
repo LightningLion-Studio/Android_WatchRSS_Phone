@@ -6,6 +6,7 @@ import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
 import com.lightningstudio.watchrss.phone.data.note.NoteAssetFiles
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2Codec
+import com.lightningstudio.watchrss.phone.syncv2.SyncV2BodyCodec
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
@@ -24,7 +25,8 @@ internal class SyncV3PhoneRuntime(
     scratch: File,
     private val files: File,
     private val books: ImportedBookStore?,
-    private val check: () -> Unit
+    private val check: () -> Unit,
+    diagnostic: (String) -> Unit = {}
 ) : AutoCloseable {
     init { check(scratch.isDirectory || scratch.mkdirs() || scratch.isDirectory) }
     private val spool = java.nio.file.Files.createTempDirectory(scratch.toPath(), "round-").toFile()
@@ -32,7 +34,7 @@ internal class SyncV3PhoneRuntime(
     private val blobs = SyncV3BlobCodec(keys)
     private val cache = SyncV3WireCache(File(scratch, "ciphertext/$scope"))
     private val reader = SyncV3BlobReader(http, blobs) { cid -> localBlob(cid)?.readBytes() ?: cache.read(cid) }
-    private val store = SyncV3RoomStore(database, scope, keys, device, check) { cid -> localBlob(cid)?.readBytes() ?: cache.read(cid) }
+    private val store = SyncV3RoomStore(database, scope, keys, device, check, diagnostic = diagnostic) { cid -> localBlob(cid)?.readBytes() ?: cache.read(cid) }
     private val codec = SyncV3OpCodec(keys)
     private val engine = SyncV3Engine(http, codec, store, { parseCanonicalObject(blobs.open(it)) },
         ::prepareIncoming, ::prepareOutgoing)
@@ -44,9 +46,7 @@ internal class SyncV3PhoneRuntime(
 
     private fun stage(cid: String, bytes: ByteArray) { File(spool, cid).writeBytes(bytes) }
 
-    suspend fun round(status: JSONObject) {
-        engine.round(status)
-    }
+    suspend fun round(status: JSONObject): Boolean = engine.round(status)
 
     fun hasRepack() = store.entities().any { it.key.type == "book" && !it.deleted &&
         it.payload.optJSONObject("legacyBody") != null && it.payload.isNull("bodyManifestCid") }
@@ -70,10 +70,7 @@ internal class SyncV3PhoneRuntime(
                 library = frozenLibrary
                 val head = follow(fence)
                 check()
-                val local = store.migrationIntents()
-                val channels = local.filter { it.entity.key.type == "channel" }.associateBy { it.entity.payload.optString("url") }
-                val detached = migrateDetachedRssState(head, channels)
-                return (local + detached).map { intent ->
+                return store.migrationIntents(head).map { intent ->
                     val entity = intent.entity
                     val carrier = head.books[entity.key.id]
                     val prepared = if (entity.key.type == "book" && !entity.deleted && carrier != null &&
@@ -90,8 +87,7 @@ internal class SyncV3PhoneRuntime(
                         if (pool == null) intent else intent.copy(entity = entity.copy(payload = entity.payload.copyJson()
                             .put("publicSourceId", pool).put("kind", "public_rss")))
                     } else {
-                        if (entity.key.type == "book" && !entity.deleted) throw SyncV3Error("client_migration_carrier_missing")
-                        prepareOutgoing(frozenLibrary, version, intent)
+                        prepareOutgoing(frozenLibrary, version, intent, head.assets)
                     }
                     for (batch in prepared.references.chunked(32)) {
                         for (cid in http.checkBlobs(frozenLibrary, batch))
@@ -104,33 +100,17 @@ internal class SyncV3PhoneRuntime(
         }).drive(admission, "head", version)
     }
 
-    /** Keep v2 interaction registers for uncached RSS articles without inventing Room article rows. */
-    private fun migrateDetachedRssState(
-        head: SyncV2PhoneProduct.V3FenceHead, channels: Map<String, SyncV3Intent>
-    ): List<SyncV3Intent> {
-        val bySource = mutableMapOf<String, SyncV3Intent>()
-        for ((url, channel) in channels) {
-            head.sourceIds[url]?.takeIf(String::isNotBlank)?.let { bySource[it] = channel }
-            val canonical = channel.entity.payload.getString("canonicalUrl")
-            bySource[v3Cid(canonical.toByteArray(Charsets.UTF_8))] = channel
-        }
-        return head.detachedRssState.map { value ->
-            val source = value.getString("sourceId")
-            val item = value.getString("articleIdHash")
-            val channel = bySource[source]?.entity?.takeUnless { it.deleted }
-            val id = keys.entityId(1, "bookmark", "$source\n$item")
-            val at = listOf("favoriteChangedAt", "watchLaterChangedAt", "readingPositionChangedAt", "deletedAt")
-                .maxOf { value.optLong(it) }
-            val hlc = String.format(java.util.Locale.ROOT, "%013d-0000-%s", at, device)
-            val payload = value.copyJson().put("bookmarkId", id).put("itemId", item)
-                .put("channelId", channel?.key?.id ?: JSONObject.NULL).put("updatedHlc", hlc)
-                .put("starred", value.flag("favoriteSaved")).put("readLater", value.flag("watchLaterSaved"))
-                .put("read", value.flag("isRead")).put("highlights", JSONArray()).put("deletedHighlightIds", JSONArray())
-            SyncV3Intent(SyncV3Entity(SyncV3EntityKey("bookmark", id), "0", hlc, payload), "0")
-        }
-    }
+    private suspend fun prepareOutgoing(library: String, version: Long, intent: SyncV3Intent): SyncV3Intent =
+        prepareOutgoing(library, version, intent, emptyMap())
 
-    private suspend fun prepareOutgoing(library: String, version: Long, intent: SyncV3Intent): SyncV3Intent {
+    private suspend fun prepareOutgoing(
+        library: String, version: Long, intent: SyncV3Intent,
+        assets: Map<String, SyncV2BodyCodec.MigrationCarrier>
+    ): SyncV3Intent {
+        fun missingBody(): Nothing {
+            if (intent.rebasing) throw SyncV3MissingLocalBody()
+            throw SyncV3Error("client_blob_unavailable")
+        }
         check()
         val row = intent.entity
         val id = row.key.id
@@ -152,14 +132,16 @@ internal class SyncV3PhoneRuntime(
 
         val staged = mutableSetOf<String>()
         if (row.key.type == "book" && payload.isNull("legacyBody") && payload.isNull("bodyManifestCid")) {
-            val hash = payload.stringOrNull("sourceHash") ?: return intent
-            val file = books?.packageFile(id) ?: throw SyncV3Error("client_blob_unavailable")
+            val (file, localHash) = books?.packageForSync(id) ?: missingBody()
+            val hash = payload.stringOrNull("sourceHash") ?: localHash
+            if (hash != localHash) throw SyncV3Error("client_local_edit_changed")
             val packed = SyncV3Books.repack(file, spool, hash, payload.getInt("chapterCount"), blobs, version) { cid, wire ->
                 stage(cid, wire)
                 cache.retain(File(spool, cid))
                 staged.add(cid)
             }
-            payload.put("bodyManifestCid", packed.body.cid).put("catalogCid", packed.catalog.cid)
+            payload.put("sourceHash", hash).put("plainTotalBytes", packed.body.manifest.getLong("plainTotalBytes"))
+                .put("bodyManifestCid", packed.body.cid).put("catalogCid", packed.catalog.cid)
         }
         if (row.key.type == "note") {
             val note = database.noteDao().note(id) ?: throw SyncV3Error("client_local_edit_changed")
@@ -175,16 +157,24 @@ internal class SyncV3PhoneRuntime(
             val attachments = NoteAssetSyncPayload.referencedStorageKeys(note.markdown).sorted().map { key ->
                 existing[key]?.takeIf { !it.isNull("manifestCid") || !it.isNull("legacyCarrierId") } ?: run {
                     val file = NoteAssetFiles.readable(database.openHelper.readableDatabase, files, key)
-                        ?.takeIf { it.isFile && it.length() in 1..MAX_NOTE_BLOB }
-                        ?: throw SyncV3Error("client_blob_unavailable")
+                        ?.takeIf(File::isFile)
                     val metadata = database.openHelper.readableDatabase.v3Rows(
                         "SELECT mimeType,displayName FROM note_assets WHERE storageKey=? AND deleted=0 LIMIT 1", key
-                    ).firstOrNull()
-                    val raw = file.readBytes()
-                    JSONObject().put("assetId", key).put("mime", metadata?.optString("mimeType") ?: "application/octet-stream")
-                        .put("originalFilename", metadata?.optString("displayName") ?: key).put("bytes", raw.size)
-                        .put("manifestCid", pack(SyncV3BlobKind.ATTACHMENT, version, raw, staged))
-                        .put("legacyCarrierId", JSONObject.NULL)
+                    ).firstOrNull() ?: existing[key]
+                    val attachment = JSONObject().put("assetId", key)
+                        .put("mime", metadata?.stringOrNull("mimeType") ?: metadata?.stringOrNull("mime") ?: "application/octet-stream")
+                        .put("originalFilename", metadata?.stringOrNull("displayName") ?: metadata?.stringOrNull("originalFilename") ?: key)
+                    if (file == null) {
+                        val carrier = assets[key] ?: missingBody()
+                        attachment.put("bytes", carrier.bytes).put("manifestCid", JSONObject.NULL)
+                            .put("legacyCarrierId", carrier.id)
+                    } else {
+                        if (file.length() !in 1..MAX_NOTE_BLOB) throw SyncV3Error("client_state_limit")
+                        val raw = file.readBytes()
+                        attachment.put("bytes", raw.size)
+                            .put("manifestCid", pack(SyncV3BlobKind.ATTACHMENT, version, raw, staged))
+                            .put("legacyCarrierId", JSONObject.NULL)
+                    }
                 }
             }
             payload.put("attachments", JSONArray(attachments))
@@ -252,10 +242,9 @@ internal class SyncV3PhoneRuntime(
         val library = status.getString("libraryId")
         val version = status.getLong("activeKeyVersion")
         if (!status.getBoolean("writable")) return true
-        if (store.cursor()?.library != library) {
-            store.invalidateLibrary()
-            return true
-        }
+        val observed = store.observedLibrary()
+        if (observed != null && observed != library) store.invalidateLibrary()
+        if (store.cursor()?.library != library) return true
         val repacker = SyncV3Repack(http, blobs, spool, onUnmetered)
         val candidates = store.entities().filter { it.key.type == "book" && !it.deleted &&
             it.payload.optJSONObject("legacyBody") != null && it.payload.isNull("bodyManifestCid") }

@@ -10,6 +10,7 @@ import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
 import com.lightningstudio.watchrss.phone.data.note.MarkdownNoteCodec
 import com.lightningstudio.watchrss.phone.data.note.NoteAssetFiles
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneApply
+import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -23,7 +24,8 @@ internal class SyncV3RoomModel(
     private fun at(value: JSONObject, vararg names: String) = names.maxOf { value.optLong(it) }
 
     fun capture(
-        known: Map<SyncV3EntityKey, SyncV3Entity>, only: SyncV3EntityKey? = null
+        known: Map<SyncV3EntityKey, SyncV3Entity>, only: SyncV3EntityKey? = null,
+        fence: SyncV2PhoneProduct.V3FenceHead? = null
     ): List<SyncV3Intent> = buildList {
         fun wants(vararg types: String) = only == null || only.type in types
         fun selected(table: String, columns: String, idColumn: String) =
@@ -90,13 +92,41 @@ internal class SyncV3RoomModel(
             if (!payload.has("kind")) payload.put("kind", "encrypted_private")
             channels[source] = add("channel", id, at(row, "updatedAt", "deletedAt"), payload)
         }
+        val detached = if (fence == null) emptyMap() else {
+            val bySource = buildMap {
+                for ((url, channel) in channels) {
+                    if (channel.entity.deleted) continue
+                    val id = channel.entity.key.id
+                    val canonical = channel.entity.payload.getString("canonicalUrl")
+                    put(v3Cid(canonical.toByteArray(Charsets.UTF_8)), id)
+                    fence.sourceIds[url]?.takeIf(String::isNotBlank)?.let { put(it, id) }
+                }
+            }
+            fence.detachedRssState.filterNot { it.flag("deleted") }
+                .mapNotNull { row -> bySource[row.getString("sourceId")]?.let { it to row } }
+                .groupBy({ it.first }, { it.second })
+        }
         if (wants("channel_cursor")) for (channel in channels.values.filter {
             !it.entity.deleted && known[it.entity.key]?.deleted != true && (only == null || only.id == it.entity.key.id)
         }) {
             val id = channel.entity.key.id
             val url = channel.entity.payload.getString("url")
             val prior = known[SyncV3EntityKey("channel_cursor", id)]
-            val state = cursorProjection(id, url, prior)
+            val sparse = detached[id].orEmpty()
+            val state = cursorProjection(id, url, prior, sparse)
+            for (row in sparse) {
+                val starred = row.flag("favoriteSaved")
+                val later = row.flag("watchLaterSaved")
+                val independent = row.flag("independentSaved")
+                if (!(starred || later || independent)) continue
+                val item = row.getString("articleIdHash")
+                val bookmark = keys.entityId(1, "bookmark", "$id\n$item")
+                val clock = at(row, "favoriteChangedAt", "watchLaterChangedAt", "independentChangedAt")
+                add("bookmark", bookmark, clock, JSONObject().put("bookmarkId", bookmark)
+                    .put("channelId", id).put("itemId", item).put("updatedHlc", hlc(clock)).put("savedAtMs", clock)
+                    .put("starred", starred).put("readLater", later).put("independent", independent)
+                    .put("read", row.flag("isRead")).put("highlights", JSONArray()).put("deletedHighlightIds", JSONArray()))
+            }
             if (state != null) add("channel_cursor", id, state.first, state.second)
         }
         val candidates = linkedSetOf<String>()
@@ -130,6 +160,7 @@ internal class SyncV3RoomModel(
             val later = row.flag("watchLaterSaved")
             val independent = row.flag("independentSaved")
             val deleted = row.flag("deleted") || !(starred || later || independent)
+            if (fence != null && deleted) continue
             val payload = (prior?.payload?.copyJson() ?: JSONObject()).put("bookmarkId", id)
                 .put("channelId", channel?.key?.id ?: prior?.payload?.stringOrNull("channelId") ?: JSONObject.NULL)
                 .put("itemId", itemId).put("articleId", articleId).put("title", row.getString("title"))
@@ -142,9 +173,13 @@ internal class SyncV3RoomModel(
         }
         if (wants("folder")) for (row in selected("note_folders", "*", "folderId")) {
             val id = row.getString("folderId")
+            val updatedAt = row.getLong("updatedAt")
+            val prior = known[SyncV3EntityKey("folder", id)]?.payload
+            // The local folder schema stores only its last update time.
             add("folder", id, at(row, "updatedAt", "deletedAt"), JSONObject().put("folderId", id)
                 .put("name", row.getString("name")).put("sortOrder", row.getLong("sortOrder"))
-                .put("updatedAtMs", row.getLong("updatedAt")).put("deletedAtMs", row.getLong("deletedAt"))
+                .put("createdAtMs", prior?.optLong("createdAtMs", updatedAt) ?: updatedAt)
+                .put("updatedAtMs", updatedAt).put("deletedAtMs", row.getLong("deletedAt"))
                 .put("deleted", row.flag("deleted")))
         }
         // Query note metadata only. Read large Markdown by id outside the Room write transaction.
@@ -164,9 +199,20 @@ internal class SyncV3RoomModel(
         FROM phone_articles a WHERE rssSourceUrl=? AND (isRead=1 OR readingPositionChangedAt>0)
         AND NOT EXISTS(SELECT 1 FROM imported_book_chapters c WHERE c.articleId=a.articleId)""", url)
 
-    private fun cursorProjection(id: String, source: String, prior: SyncV3Entity?): Pair<Long, JSONObject>? {
+    fun unsyncedNoteHash(id: String): String? = db.v3Rows(
+        "SELECT contentHash FROM notes WHERE noteId=? AND deleted=0 AND contentHash IS NOT baseContentHash", id
+    ).singleOrNull()?.getString("contentHash")
+
+    fun noteMarkdown(id: String): String =
+        db.v3Rows("SELECT markdown FROM notes WHERE noteId=?", id).single().getString("markdown")
+
+    private fun cursorProjection(
+        id: String, source: String, prior: SyncV3Entity?, detached: List<JSONObject>
+    ): Pair<Long, JSONObject>? {
         val rows = rssRows(source)
-        if (rows.isEmpty() && prior == null) return null
+        if (rows.isEmpty() && detached.none { it.flag("isRead") || it.optLong("readingPositionChangedAt") > 0 } && prior == null) {
+            return null
+        }
         val old = prior?.payload
         var floor = old?.optLong("readCursorTimeMs") ?: 0
         val floorHlc = old?.optString("readCursorHlc") ?: hlc(0)
@@ -174,16 +220,18 @@ internal class SyncV3RoomModel(
         val stamps = old?.optJSONObject("itemStamps")?.copyJson() ?: JSONObject()
         val unread = old?.optJSONArray("unreadExceptionItemIds")?.strings().orEmpty().toMutableSet()
         val extra = old?.optJSONArray("extraReadItemIds")?.strings().orEmpty().toMutableSet()
-        for (row in rows) {
-            val item = row.getString("articleId")
+        for (row in rows + detached) {
+            val item = row.stringOrNull("articleId") ?: row.getString("articleIdHash")
+            val time = published(row)
             val stamp = stamps.optJSONObject(item)?.optJSONObject("read")?.optString("hlc") ?: floorHlc
-            val clock = row.optLong("readingPositionChangedAt").takeIf { it > 0 } ?: row.optLong("updatedAt")
+            val read = row.flag("isRead")
+            val clock = row.optLong("readingPositionChangedAt").takeIf { it > 0 }
+                ?: if (read) maxOf(1, row.optLong("updatedAt")) else 0
             if (clock <= stampTime(stamp)) continue
             latest = maxOf(latest, clock)
-            val read = row.flag("isRead")
             unread.remove(item)
             extra.remove(item)
-            if (read == (published(row) <= floor)) stamps.remove(item)
+            if (read == (time > 0 && time <= floor)) stamps.remove(item)
             else {
                 (if (read) extra else unread).add(item)
                 stamps.put(item, JSONObject().put("read", JSONObject().put("hlc", hlc(clock)).put("v", if (read) 1 else 0)))

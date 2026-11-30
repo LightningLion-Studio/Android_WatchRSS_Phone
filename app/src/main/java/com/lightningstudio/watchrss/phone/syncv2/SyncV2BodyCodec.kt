@@ -89,14 +89,20 @@ internal object SyncV2BodyCodec {
         if(!SyncV2Identity.verifySignature(publicKey,SyncV2Codec.lp(SyncV2Codec.utf8(DOMAIN),SyncV2Codec.utf8(SyncV2Codec.canonical(b))),d.getString("signature")))SyncV2Codec.fail("signature_invalid")
         return b
     }
-    data class BookCarrier(val id: String, val sha256: String, val bytes: Long)
+    data class MigrationCarrier(val id: String, val sha256: String, val bytes: Long)
 
-    /** Authenticate only the manifest. The original stays on the legacy carrier until repack. */
-    fun bookCarrier(d: JSONObject, scope: JSONObject, binding: Binding, publicKey: String,
-        key: (Long) -> ByteArray, read: (String, Int) -> ByteArray): BookCarrier {
-        require(binding.kind == "book")
+    /** Authenticate the carrier and obtain the logical body size for the v3 pointer. */
+    fun migrationCarrier(d: JSONObject, scope: JSONObject, binding: Binding, publicKey: String,
+        key: (Long) -> ByteArray, read: (String, Int) -> ByteArray): MigrationCarrier {
+        require(binding.kind in setOf("book", "asset"))
+        val expectedName = name(binding.kind, binding.logicalId)
         val body = verifyDescriptor(d, scope, binding, publicKey)
         val id = body.getString("carrierId")
+        if (binding.kind == "asset" && !body.isNull("sourceSnapshotId")) {
+            // A legacy ZIP manifest describes the archive, not the individual attachment.
+            val raw = open(d, scope, binding, publicKey, key, read)
+            return MigrationCarrier(id, hash(raw), raw.size.toLong())
+        }
         val ref = body.getJSONObject("manifest")
         val sha = ref.getString("sha256")
         val length = ref.getInt("sizeBytes")
@@ -118,13 +124,13 @@ internal object SyncV2BodyCodec {
                     .decryptManifest(root, body.getString("sourceSnapshotId"), wire)
                 legacy.requireReadable()
                 if (legacy.keyVersion.toLong() != body.getLong("keyVersion")) SyncV2Codec.fail("key_unavailable")
-                val spec = legacy.objects.singleOrNull { it.name == name("book", binding.logicalId) && it.entryRef == null }
+                val spec = legacy.objects.singleOrNull { it.name == expectedName && it.entryRef == null }
                     ?: SyncV2Codec.fail("source_identity_missing")
                 spec.toJson() to spec.toJson().getString("contentSha256")
             }
-            if (objectSpec.getString("name") != name("book", binding.logicalId) ||
-                revision("book", binding.entityKey, digest) != binding.bodyRevision) SyncV2Codec.fail("hash_mismatch")
-            return BookCarrier(id, digest, objectSpec.getLong("originalBytes"))
+            if (objectSpec.getString("name") != expectedName ||
+                revision(binding.kind, binding.entityKey, digest) != binding.bodyRevision) SyncV2Codec.fail("hash_mismatch")
+            return MigrationCarrier(id, digest, objectSpec.getLong("originalBytes"))
         } finally { root.fill(0) }
     }
 

@@ -160,7 +160,7 @@ internal class SyncV3Migration(
         a.deleted == b.deleted && jsonBytes(a.payload).contentEquals(jsonBytes(b.payload))
 }
 
-internal enum class SyncV3Track { V2, FENCED, V3, PROVISION }
+internal enum class SyncV3Track { V2, FENCED, V3, PROVISION, NO_LIBRARY_READ_ONLY }
 
 internal fun syncV3Track(status: JSONObject): SyncV3Track = when (status.getString("migrationState")) {
     "no_library" -> SyncV3Track.PROVISION
@@ -176,7 +176,8 @@ internal class SyncV3DualTrack(
     private val migrate: suspend (JSONObject) -> Boolean,
     private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000 },
     private val alreadyV3: () -> Boolean = { false },
-    private val allowProvision: () -> Boolean = { true }
+    private val allowProvision: () -> Boolean = { true },
+    private val accountWritable: Boolean = true
 ) {
     private var blockedUntil: Long? = null
     private var failures = 0
@@ -197,6 +198,12 @@ internal class SyncV3DualTrack(
         }
     }
 
+    private fun route(status: JSONObject): SyncV3Track {
+        val track = syncV3Track(status)
+        // Status writability describes an active v3 library. Provisioning uses account writability.
+        return if (track == SyncV3Track.PROVISION && !accountWritable) SyncV3Track.NO_LIBRARY_READ_ONLY else track
+    }
+
     private suspend fun runRound(): SyncV3Track {
         val status = try {
             http.status()
@@ -209,7 +216,7 @@ internal class SyncV3DualTrack(
             }
             throw error
         }
-        return when (val track = syncV3Track(status)) {
+        return when (val track = route(status)) {
             SyncV3Track.V2 -> {
                 if (!migrate(status)) {
                     runV2()
@@ -217,6 +224,7 @@ internal class SyncV3DualTrack(
             }
             SyncV3Track.FENCED -> if (migrate(status)) afterProvision() else track
             SyncV3Track.V3 -> { v3(status); track }
+            SyncV3Track.NO_LIBRARY_READ_ONLY -> track
             SyncV3Track.PROVISION -> if (!allowProvision()) runV2() else when (provision()) {
                 "active" -> afterProvision()
                 "has_v2", "has_v1" -> runV2()
@@ -237,7 +245,7 @@ internal class SyncV3DualTrack(
         } catch (error: com.lightningstudio.watchrss.phone.syncv2.SyncV2CloudError) {
             if (error.code != "feature_disabled") throw error
             val status = http.status()
-            return when (val track = syncV3Track(status)) {
+            return when (val track = route(status)) {
                 SyncV3Track.V3 -> { v3(status); track }
                 else -> track
             }

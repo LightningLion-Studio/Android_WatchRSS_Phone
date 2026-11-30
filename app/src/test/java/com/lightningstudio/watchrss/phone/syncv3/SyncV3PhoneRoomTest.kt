@@ -5,6 +5,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.work.NetworkType
 import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneApply
+import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -22,13 +23,13 @@ class SyncV3PhoneRoomTest {
     private lateinit var store: SyncV3RoomStore
     private val db get() = room.openHelper.writableDatabase
     private val writer get() = SyncV2PhoneApply(db)
+    private val keys = SyncV3Keys("11111111-2222-4333-8444-555555555555") { ByteArray(32) }
     private val hlc = "1735689600000-0000-watch"
     private val book = "a".repeat(64)
 
     @Before fun open() {
         room = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), PhoneCompanionDatabase::class.java)
             .allowMainThreadQueries().build()
-        val keys = SyncV3Keys("11111111-2222-4333-8444-555555555555") { ByteArray(32) }
         store = SyncV3RoomStore(room, "account", keys, "phone", {})
     }
 
@@ -42,6 +43,78 @@ class SyncV3PhoneRoomTest {
         .put("currentOffsetBytes", 6).put("currentProgressMicros", 10_000)
         .put("unreadExceptions", JSONArray()).put("extraRead", JSONArray()).put("starredOrdinals", JSONArray())
         .put("deletedOrdinals", JSONArray()).put("ordinalStamps", JSONObject())
+
+    @Test fun fencedRssProjectsReadStateAndUsesBookmarkNaturalKey() {
+        val feed = "https://example.org/feed"
+        val source = "public-source-id"
+        writer.upsert("phone_rss_sources", listOf("url"), JSONObject().put("url", feed))
+        writer.upsert("phone_articles", listOf("articleId"), JSONObject().put("articleId", "cached")
+            .put("url", "https://example.org/cached").put("rssSourceUrl", feed).put("importedAt", 100)
+            .put("isRead", true).put("readingPositionChangedAt", 200).put("favoriteChangedAt", 170))
+        fun detached(item: String) = JSONObject().put("sourceId", source).put("articleIdHash", item)
+        val local = store.migrationIntents(SyncV2PhoneProduct.V3FenceHead(emptyMap(), mapOf(feed to source), listOf(
+            detached("read-only").put("isRead", true).put("readingPositionChangedAt", 220),
+            detached("saved").put("favoriteSaved", true).put("favoriteChangedAt", 240),
+            detached("later").put("watchLaterSaved", true).put("watchLaterChangedAt", 250),
+            detached("standalone").put("independentSaved", true).put("independentChangedAt", 260)
+        )))
+        val channel = local.single { it.entity.key.type == "channel" }.entity.key.id
+        val cursor = local.single { it.entity.key.type == "channel_cursor" }.entity
+        assertEquals(channel, cursor.key.id)
+        assertEquals(listOf("cached", "read-only"), cursor.payload.getJSONArray("extraReadItemIds").strings())
+        val bookmarks = local.filter { it.entity.key.type == "bookmark" }.associateBy { it.entity.payload.getString("itemId") }
+        assertEquals(setOf("saved", "later", "standalone"), bookmarks.keys)
+        for ((item, intent) in bookmarks) {
+            assertEquals(channel, intent.entity.payload.getString("channelId"))
+            assertEquals(keys.entityId(1, "bookmark", "$channel\n$item"), intent.entity.key.id)
+        }
+    }
+
+    @Test fun firstReadOnlyAdoptionDefersDirtyNoteButProjectsCloudOnlyNote() {
+        writeLocalNote("shared", "local unsynced", "common ancestor")
+        val remote = cloudNote("shared", "remote")
+        val cloudOnly = cloudNote("cloud-only", "from cloud")
+        assertFalse(store.adopt("library", "1", listOf(remote, cloudOnly), union = false, writable = false))
+        assertNull(store.cursor())
+        assertEquals(mapOf("shared" to "local unsynced", "cloud-only" to "from cloud"), noteBodies())
+
+        assertFalse(store.adopt("library", "1", listOf(remote, cloudOnly), union = false, writable = false))
+        assertEquals("local unsynced", noteBodies().getValue("shared"))
+        assertTrue(store.adopt("library", "1", listOf(remote, cloudOnly), union = false, writable = true))
+        assertEquals("1", store.cursor()?.after)
+        assertEquals("remote", noteBodies().getValue("shared"))
+        assertEquals("local unsynced", noteBodies().getValue(store.pending().single().entity.key.id))
+    }
+
+    @Test fun firstWritableAdoptionCopiesLocalNoteBeforeNewerRemoteTombstone() {
+        writeLocalNote("shared", "local unsynced", "common ancestor")
+        val remoteDelete = row("note", "shared", JSONObject().put("noteId", "shared").put("deleted", true))
+        assertTrue(store.adopt("library", "1", listOf(remoteDelete), union = true, writable = true))
+        val copy = store.pending().single().entity
+        assertEquals("shared", copy.payload.getString("conflictOfNoteId"))
+        assertEquals(mapOf(copy.key.id to "local unsynced"), noteBodies())
+    }
+
+    @Test fun folderCaptureIncludesCreationTime() {
+        writer.upsert("note_folders", listOf("folderId"), JSONObject().put("folderId", "folder")
+            .put("name", "Folder").put("updatedAt", 11))
+        assertEquals(11L, store.migrationIntents().single().entity.payload.getLong("createdAtMs"))
+    }
+
+    private fun writeLocalNote(id: String, text: String, base: String) {
+        writer.upsert("notes", listOf("noteId"), JSONObject().put("noteId", id).put("markdown", text)
+            .put("contentHash", v3Cid(text.toByteArray())).put("baseContentHash", v3Cid(base.toByteArray()))
+            .put("baseMarkdown", base).put("updatedAt", 100))
+    }
+
+    private fun cloudNote(id: String, text: String): SyncV3Entity {
+        val digest = v3Cid(text.toByteArray())
+        store.rememberNote(digest, text)
+        return row("note", id, JSONObject().put("noteId", id).put("contentSha256", digest))
+    }
+
+    private fun noteBodies() = db.v3Rows("SELECT noteId,markdown FROM notes WHERE deleted=0")
+        .associate { it.getString("noteId") to it.getString("markdown") }
 
     @Test fun writesBusinessRowsAndCascadesOwnerTombstonesWithoutExpandingThePrefix() {
         val feed = "https://example.org/feed"

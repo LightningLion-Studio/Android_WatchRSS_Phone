@@ -221,9 +221,10 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
     }
 
     internal data class V3FenceHead(
-        val books: Map<String, SyncV2BodyCodec.BookCarrier>,
+        val books: Map<String, SyncV2BodyCodec.MigrationCarrier>,
         val sourceIds: Map<String, String>,
-        val detachedRssState: List<JSONObject>
+        val detachedRssState: List<JSONObject>,
+        val assets: Map<String, SyncV2BodyCodec.MigrationCarrier> = emptyMap()
     )
 
     internal val migrationIdle get() = !mutex.isLocked
@@ -283,7 +284,8 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
                     .map { it.getJSONObject("value") }.filter {
                         (it.getString("sourceId") to it.getString("articleIdHash")) !in cached
                     }
-                V3FenceHead(live.bodies?.migrationBookCarriers().orEmpty(), sources, detached)
+                V3FenceHead(live.bodies?.migrationCarriers("book").orEmpty(), sources, detached,
+                    live.bodies?.migrationCarriers("asset").orEmpty())
             }
         }
     }

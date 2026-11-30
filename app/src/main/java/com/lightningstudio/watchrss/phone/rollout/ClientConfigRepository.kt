@@ -219,6 +219,9 @@ internal class ClientConfigRepository(
     fun cloudSyncEntryAllowed(alreadyEnabled: Boolean): Boolean =
         alreadyEnabled || decide(currentSnapshot(), FeatureRegistry.cloudSyncEntry, eligible = true).enabled
 
+    fun syncV3MigrationEnabled(): Boolean =
+        decide(currentSnapshot(), FeatureRegistry.sync3, eligible = true).enabled
+
     fun cloudStorageResetAllowed(): Boolean =
         decide(currentSnapshot(), FeatureRegistry.cloudStorageReset, eligible = true).enabled
 

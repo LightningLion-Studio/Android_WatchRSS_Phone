@@ -42,14 +42,16 @@ class SyncV3WorkflowTest {
         var ack: SyncV3Entity? = null
         override fun cursor() = cursor
         override fun invalidateLibrary() { cursor = null }
-        override fun adopt(library: String, after: String, entities: List<SyncV3Entity>, union: Boolean) {
+        override fun adopt(library: String, after: String, entities: List<SyncV3Entity>, union: Boolean, writable: Boolean): Boolean {
             cursor = SyncV3Store.Cursor(library, after)
             adopts++
+            return true
         }
         override fun apply(library: String, after: String, entities: List<SyncV3Entity>) {
             cursor = SyncV3Store.Cursor(library, after)
         }
         override fun pending() = emptyList<SyncV3Intent>()
+        override fun dropMissingLocalBody(intent: SyncV3Intent) = error("unexpected drop")
         override fun acknowledge(original: SyncV3Intent, uploaded: SyncV3Entity) { ack = uploaded }
         override fun saveConflictCopy(intent: SyncV3Intent) = error("unexpected copy")
         override fun blob(cid: String): ByteArray? = null
@@ -123,6 +125,36 @@ class SyncV3WorkflowTest {
     }
 
     private fun track(value: String) = JSONObject().put("migrationState", value)
+
+    @Test fun readOnlyWithoutLibrarySkipsBothProvisionAndV2Fallback() = runBlocking {
+        val client = http { request ->
+            assertEquals("status", request.path)
+            200 to track("no_library").put("writable", false)
+        }
+        val router = SyncV3DualTrack(client, { error("v2 invoked") }, { error("v3 invoked") }, { error("migration invoked") },
+            accountWritable = false)
+        assertEquals(SyncV3Track.NO_LIBRARY_READ_ONLY, router.round())
+    }
+
+    @Test fun writableAccountProvisionsEvenThoughNoLibraryStatusIsNotWritable() = runBlocking {
+        var provisioned = false
+        var synced = false
+        val client = http { request ->
+            200 to when (request.path) {
+                "status" -> if (provisioned) track("v3_ready").put("writable", true)
+                    else track("no_library").put("writable", false)
+                "provision" -> {
+                    provisioned = true
+                    JSONObject().put("status", "active")
+                }
+                else -> error(request.path)
+            }
+        }
+        val router = SyncV3DualTrack(client, { error("v2 invoked") }, { synced = true }, { error("migration invoked") },
+            accountWritable = true)
+        assertEquals(SyncV3Track.V3, router.round())
+        assertTrue(provisioned && synced)
+    }
 
     @Test fun trackUsesV2UntilActivationAndNeverUsesItDuringFence() = runBlocking {
         var state = "not_started"
@@ -216,7 +248,19 @@ class SyncV3WorkflowTest {
         val admission = SyncV3Migration.Admission(true, true, true, false, 19)
         assertEquals("defer", driver.drive(admission, "head", 1).status)
         assertTrue(paths.isEmpty())
-        assertEquals("active", driver.drive(admission.copy(charging = true), "head", 1).status)
+        val flag = com.lightningstudio.watchrss.phone.features.FeatureRegistry.sync3
+        fun enabled(percent: Int): Boolean {
+            val config = com.lightningstudio.watchrss.phone.rollout.parseClientConfig(
+                JSONObject().put("configVersion", 1).put("ttlSeconds", 10).put("features",
+                    JSONObject().put("sync3_v1", JSONObject().put("percent", percent)
+                        .put("salt", "test").put("minAppVersionCode", 0))))
+            return com.lightningstudio.watchrss.phone.features.FeatureRolloutPolicy.decide(
+                config.rollout(flag), "install", true, 1, null
+            ).enabled
+        }
+        assertEquals("defer", driver.drive(admission.copy(enabled = enabled(0), charging = true), "head", 1).status)
+        assertTrue(paths.isEmpty())
+        assertEquals("active", driver.drive(admission.copy(enabled = enabled(100), charging = true), "head", 1).status)
         assertEquals(library, copied)
         assertEquals(listOf("migration/begin", "migration/fence", "bootstrap", "migration/activate"), paths)
     }

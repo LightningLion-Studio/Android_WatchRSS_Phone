@@ -372,6 +372,10 @@ class PhoneCompanionContainer(context: Context) {
             legacyDeviceId = deviceIdentity.deviceId,
             cloudEntryEnabled = { clientConfig.cloudSyncEntryAllowed(alreadyEnabled = false) },
             cloudResetAllowed = { clientConfig.cloudStorageResetAllowed() },
+            syncV3MigrationEnabled = {
+                clientConfig.refreshIfStale()
+                clientConfig.syncV3MigrationEnabled()
+            },
             client = PhoneCloudClient(
                 accountEnvironment,
                 deviceAccessToken = { appAccessCoordinator.deviceAccessToken },

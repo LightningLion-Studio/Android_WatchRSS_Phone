@@ -3,7 +3,7 @@ package com.lightningstudio.watchrss.phone.syncv3
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2Codec
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.UUID
+
 
 internal data class SyncV3EntityKey(val type: String, val id: String) {
     val order get() = when (type) {
@@ -20,7 +20,7 @@ internal data class SyncV3Entity(
 internal data class SyncV3Intent(
     val entity: SyncV3Entity, val expectedVersion: String,
     val references: List<String> = emptyList(), val legacyCarriers: List<String> = emptyList(),
-    val localToken: String? = null
+    val localToken: String? = null, val rebasing: Boolean = false
 ) {
     fun write(codec: SyncV3OpCodec, keyVersion: Long): JSONObject = codec.seal(
         entity.key.type, entity.key.id, keyVersion, entity.hlc, entity.payload, entity.deleted
@@ -29,18 +29,23 @@ internal data class SyncV3Intent(
         .put("legacyCarrierIds", JSONArray(if (entity.deleted) emptyList() else legacyCarriers.distinct().sorted()))
 }
 
+internal class SyncV3MissingLocalBody : IllegalStateException("client_blob_unavailable")
+
 /** The business store owns the transaction between projection, dirty intents, and the cursor. */
 internal interface SyncV3Store {
     data class Cursor(val library: String, val after: String)
     fun cursor(): Cursor?
+    fun observedLibrary(): String? = cursor()?.library
     /** Drop remote-origin carrier pointers and preserve local edits when the scope changes. */
     fun invalidateLibrary()
     /** Replace the remote projection, prune synced rows in head mode, and preserve dirty rows. */
-    fun adopt(library: String, after: String, entities: List<SyncV3Entity>, union: Boolean)
+    fun adopt(library: String, after: String, entities: List<SyncV3Entity>, union: Boolean, writable: Boolean = true): Boolean
     /** Apply the page and its cursor atomically, including owner tombstone cascades. */
     fun apply(library: String, after: String, entities: List<SyncV3Entity>)
     /** Capture immutable intents with their local edit revisions. */
     fun pending(): List<SyncV3Intent>
+    /** Stop retrying a captured edit whose body cannot be rebuilt after a library change. */
+    fun dropMissingLocalBody(intent: SyncV3Intent)
     /** Acknowledge only the captured edit, preserving later local edits. */
     fun acknowledge(original: SyncV3Intent, uploaded: SyncV3Entity)
     fun saveConflictCopy(intent: SyncV3Intent)
@@ -79,34 +84,45 @@ internal class SyncV3Engine(
         return requireNotNull(after) to entities
     }
 
-    suspend fun round(status: JSONObject) {
+    suspend fun round(status: JSONObject): Boolean {
         val library = status.getString("libraryId")
         val keyVersion = status.getLong("activeKeyVersion")
         try {
-            val cursor = store.cursor()
-            if (cursor != null && cursor.library != library) store.invalidateLibrary()
-            if (cursor?.library != library) adopt(library, status)
+            val observed = store.observedLibrary()
+            if (observed != null && observed != library) store.invalidateLibrary()
+            if (store.cursor() == null && !adopt(library, status)) return false
             try {
                 pull(library)
             } catch (error: SyncV3HttpError) {
                 if (error.status != 410) throw error
-                adopt(library, status)
+                if (!adopt(library, status)) return false
                 pull(library)
             }
             if (status.getBoolean("writable")) {
                 val intents = store.pending().sortedBy { it.entity.key.order }
-                for (intent in intents) submit(library, keyVersion, prepareOutgoing(library, keyVersion, intent))
+                for (intent in intents) {
+                    val prepared = try {
+                        prepareOutgoing(library, keyVersion, intent)
+                    } catch (_: SyncV3MissingLocalBody) {
+                        store.dropMissingLocalBody(intent)
+                        continue
+                    }
+                    submit(library, keyVersion, prepared)
+                }
             }
         } catch (error: SyncV3HttpError) {
             if (error.code == "library_changed") store.invalidateLibrary()
             throw error
         }
+        return true
     }
 
-    private suspend fun adopt(library: String, status: JSONObject) {
+    private suspend fun adopt(library: String, status: JSONObject): Boolean {
         val (after, entities) = snapshot(library)
         prepareIncoming(library, entities)
-        store.adopt(library, after, entities, status.optJSONObject("migration")?.optString("adoptMode") == "union")
+        return store.adopt(library, after, entities,
+            union = status.optJSONObject("migration")?.optString("adoptMode") == "union",
+            writable = status.getBoolean("writable"))
     }
 
     private suspend fun pull(library: String) {
@@ -165,7 +181,7 @@ internal class SyncV3Engine(
                     // Every CAS conflict starts again from the original local intent.
                     val local = original.entity
                     val resolution = SyncV3Merge.resolve(local.key.type, local.payload, remote.payload, local.hlc,
-                        remote.hlc, copyId(original), if (local.key.type == "channel_cursor") store.itemTimes(local.key.id) else emptyMap())
+                        remote.hlc, syncV3ConflictId(original), if (local.key.type == "channel_cursor") store.itemTimes(local.key.id) else emptyMap())
                     resolution.copy?.let { copy ->
                         val key = local.key.copy(id = copy.getString("noteId"))
                         store.saveConflictCopy(intent.copy(entity = local.copy(key = key, version = "0", payload = copy),
@@ -188,9 +204,6 @@ internal class SyncV3Engine(
         }
         throw SyncV3Error("client_conflict_retry")
     }
-
-    private fun copyId(intent: SyncV3Intent): String =
-        UUID.nameUUIDFromBytes(jsonBytes(JSONArray(listOf(intent.entity.key.id, intent.entity.hlc, intent.entity.payload)))).toString()
 
     private suspend fun refreshBlobs(library: String, references: List<String>, reportedMissing: Set<String> = emptySet()) {
         for (batch in references.distinct().chunked(32)) {
@@ -225,3 +238,8 @@ internal class SyncV3Engine(
         if (message.getString("libraryId") != library) throw SyncV3HttpError(409, "library_changed", null, null)
     }
 }
+
+internal fun syncV3ConflictId(intent: SyncV3Intent, witness: String? = null): String =
+    java.util.UUID.nameUUIDFromBytes(jsonBytes(JSONArray(listOf(
+        intent.entity.key.id, intent.entity.hlc, witness ?: intent.entity.payload
+    )))).toString()

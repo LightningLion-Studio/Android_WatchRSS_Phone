@@ -138,17 +138,19 @@ internal class SyncV3Migration(
 
     private fun batches(intents: List<SyncV3Intent>, version: Long) = sequence {
         var batch = mutableListOf<Pair<SyncV3Intent, JSONObject>>()
-        var size = 10 // {"ops":[]}
+        val baseBytes = 10 // {"ops":[]}
+        var size = baseBytes
         for (intent in intents) {
             val op = intent.copy(expectedVersion = "0").write(codec, version)
-            val bytes = jsonBytes(op).size + 1
-            if (batch.size == 64 || size + bytes > 512 * 1024) {
+            val bytes = jsonBytes(op).size
+            if (baseBytes + bytes > V3_OP_BATCH_BYTES) throw SyncV3Error("client_batch_limit")
+            if (batch.size == V3_OP_BATCH_COUNT || size + bytes + 1 > V3_OP_BATCH_BYTES) {
                 yield(batch)
                 batch = mutableListOf()
-                size = 10
+                size = baseBytes
             }
+            size += bytes + if (batch.isEmpty()) 0 else 1
             batch.add(intent to op)
-            size += bytes
         }
         if (batch.isNotEmpty()) yield(batch)
     }

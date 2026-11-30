@@ -217,6 +217,52 @@ class SyncV3WorkflowTest {
         assertEquals(listOf("migration/begin", "migration/fence", "bootstrap", "migration/activate"), paths)
     }
 
+    @Test fun migrationSplitsLargeOpsAndImportsOwnersFirst() = runBlocking {
+        val applied = mutableListOf<JSONObject>()
+        val sizes = mutableListOf<Int>()
+        val client = http { request ->
+            200 to when (request.path) {
+                "migration/begin" -> JSONObject().put("status", "granted").put("state", "precopy")
+                    .put("libraryId", library)
+                "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
+                "migration/import" -> {
+                    val rows = request.json().getJSONArray("ops").objects()
+                    val bytes = checkNotNull(request.body).contentLength()
+                    assertTrue(rows.size <= V3_OP_BATCH_COUNT)
+                    assertTrue(bytes <= V3_OP_BATCH_BYTES)
+                    sizes.add(rows.size)
+                    applied.addAll(rows.mapIndexed { index, row ->
+                        row.copyJson().put("revision", "1").put("lastSeq", (applied.size + 1 + index).toString())
+                    })
+                    JSONObject().put("results", JSONArray(rows.map {
+                        JSONObject().put("opId", it.getString("opId")).put("status", "applied")
+                    }))
+                }
+                "bootstrap" -> JSONObject().put("libraryId", library).put("snapshotSeq", applied.size.toString())
+                    .put("entities", JSONArray(applied)).put("hasMore", false)
+                "migration/activate" -> JSONObject().put("status", "active").put("libraryId", library)
+                else -> error(request.path)
+            }
+        }
+        fun intent(type: String, id: String, payload: JSONObject) =
+            SyncV3Intent(SyncV3Entity(SyncV3EntityKey(type, id), "0", hlc, payload), "0")
+        val engine = SyncV3Engine(client, codec, State())
+        val driver = SyncV3Migration(client, engine, codec, object : SyncV3Migration.Input {
+            override suspend fun preCopy(library: String) = Unit
+            override suspend fun project(fence: JSONObject) = listOf(
+                intent("book_progress", "a", JSONObject().put("synthetic", "x".repeat(230_000))),
+                intent("book_progress", "b", JSONObject().put("synthetic", "x".repeat(230_000))),
+                intent("book", "a", JSONObject()),
+                intent("book", "b", JSONObject())
+            )
+        }, now = { 0L })
+        val admission = SyncV3Migration.Admission(true, true, true, true, 100)
+        assertEquals("active", driver.drive(admission, "head", 1).status)
+        assertEquals(listOf(3, 1), sizes)
+        assertEquals(listOf("book", "book", "book_progress", "book_progress"),
+            applied.map { it.getString("entityType") })
+    }
+
     @Test fun repackWaitsForWifiAndReusesStoredSegments() = runBlocking {
         var wifi = false
         val transferred = mutableListOf<String>()

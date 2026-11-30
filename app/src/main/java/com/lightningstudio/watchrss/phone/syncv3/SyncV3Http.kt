@@ -11,6 +11,9 @@ import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal const val V3_OP_BATCH_BYTES = 480 * 1024
+internal const val V3_OP_BATCH_COUNT = 64
+
 internal class SyncV3HttpError(val status: Int, val code: String, val details: JSONObject?, val retryMillis: Long?) :
     IllegalStateException(code) {
     val reason get() = details?.optString("reason")
@@ -71,9 +74,15 @@ internal class SyncV3Http(baseUrl: String, private val device: String,
     }
     suspend fun updates(library: String, after: String) =
         get("updates", mapOf("after" to after), library)
-    suspend fun ops(library: String, ops: List<JSONObject>, importing: Boolean = false) =
-        post(if (importing) "migration/import" else "ops", JSONObject().put("ops", JSONArray(ops)),
-            if (importing) null else library)
+    suspend fun ops(library: String, ops: List<JSONObject>, importing: Boolean = false): JSONObject {
+        require(ops.size in 1..V3_OP_BATCH_COUNT)
+        val bytes = jsonBytes(JSONObject().put("ops", JSONArray(ops)))
+        if (bytes.size > V3_OP_BATCH_BYTES) throw SyncV3Error("client_batch_limit")
+        val path = if (importing) "migration/import" else "ops"
+        val builder = request(path, library = if (importing) null else library)
+            .post(bytes.toRequestBody("application/json".toMediaType()))
+        return call(builder, ::readJson)
+    }
     suspend fun recent(sourceIds: List<String>) =
         post("public/recent", JSONObject().put("sourceIds", JSONArray(sourceIds.also { require(it.size <= 64) }.map(::uuid))))
     suspend fun items(sourceId: String, before: String?, limit: Int = 20) = get("public/sources/${uuid(sourceId)}/items",

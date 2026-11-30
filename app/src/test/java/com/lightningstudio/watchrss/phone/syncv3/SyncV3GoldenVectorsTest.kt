@@ -348,7 +348,7 @@ class SyncV3GoldenVectorsTest {
         val wire = SyncV3Intent(entity, "0").write(ops, 1)
         val ciphertext = wire.b64("ciphertext")
         assertTrue(ciphertext.size in 65_537..V3_BOOK_PROGRESS_CIPHERTEXT_LIMIT)
-        assertTrue(jsonBytes(JSONObject().put("ops", JSONArray(listOf(wire)))).size <= 512 * 1024)
+        assertTrue(jsonBytes(JSONObject().put("ops", JSONArray(listOf(wire)))).size <= V3_OP_BATCH_BYTES)
         same(payload, ops.open(wire))
         same(payload, SyncV3Merge.bookProgress(payload, payload))
     }

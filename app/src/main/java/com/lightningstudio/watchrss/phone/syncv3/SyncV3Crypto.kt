@@ -9,6 +9,7 @@ import java.util.UUID
 
 internal class SyncV3Error(val code: String, cause: Throwable? = null) : IllegalStateException(code, cause)
 
+internal const val V3_BOOK_PROGRESS_CIPHERTEXT_LIMIT = 256 * 1024
 internal const val V3_CONTEXT = "wrss.sync.v3"
 internal fun u32(value: Long): ByteArray {
     require(value in 0..0xffffffffL)
@@ -94,7 +95,7 @@ internal class SyncV3OpCodec(private val keys: SyncV3Keys) {
         val plain = jsonBytes(payload)
         val limit = when {
             deleted -> 512
-            type == "book_progress" -> 65536
+            type == "book_progress" -> V3_BOOK_PROGRESS_CIPHERTEXT_LIMIT
             type in setOf("channel_cursor", "bookmark") -> 16384
             else -> 4096
         }

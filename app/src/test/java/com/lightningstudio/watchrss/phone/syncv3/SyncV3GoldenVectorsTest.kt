@@ -324,6 +324,35 @@ class SyncV3GoldenVectorsTest {
             if (ordinal <= result.floor) ordinal !in result.unread else ordinal in result.extra)
     }
 
+    @Test fun migratedTV16FitsRaisedCiphertextAndBatchLimits() {
+        val (i, _) = vector(16)
+        val sparse = SyncV3Merge.compressRead(i.getInt("chapterCount"),
+            expand(i.getJSONObject("read")), i.getJSONArray("starredOrdinals").ints())
+        val hlc = "1735689600000-0000-" + "a1".repeat(16)
+        val marks = JSONObject()
+        fun mark(index: Int, field: String, value: Int) {
+            val key = index.toString()
+            val chapter = marks.optJSONObject(key) ?: JSONObject().also { marks.put(key, it) }
+            chapter.put(field, JSONObject().put("hlc", hlc).put("v", value))
+        }
+        for (index in sparse.extra) mark(index, "read", 1)
+        for (index in sparse.unread) mark(index, "read", 0)
+        for (index in sparse.starred) mark(index, "starred", 1)
+        val payload = JSONObject().put("bookId", "book-1").put("readMaxOrdinal", sparse.floor)
+            .put("readMaxHlc", hlc).put("cursorHlc", hlc).put("currentOrdinal", 1)
+            .put("currentProgressMicros", 0).put("currentOffsetBytes", 0)
+            .put("extraRead", JSONArray(sparse.extra)).put("unreadExceptions", JSONArray(sparse.unread))
+            .put("starredOrdinals", JSONArray(sparse.starred)).put("deletedOrdinals", JSONArray())
+            .put("ordinalStamps", marks)
+        val entity = SyncV3Entity(SyncV3EntityKey("book_progress", "book-1"), "0", hlc, payload)
+        val wire = SyncV3Intent(entity, "0").write(ops, 1)
+        val ciphertext = wire.b64("ciphertext")
+        assertTrue(ciphertext.size in 65_537..V3_BOOK_PROGRESS_CIPHERTEXT_LIMIT)
+        assertTrue(jsonBytes(JSONObject().put("ops", JSONArray(listOf(wire)))).size <= 512 * 1024)
+        same(payload, ops.open(wire))
+        same(payload, SyncV3Merge.bookProgress(payload, payload))
+    }
+
     @Test fun TV17() {
         val (i, e) = vector(17)
         val merged = SyncV3Merge.resolve("note", i.getJSONObject("local"), i.getJSONObject("remote"),

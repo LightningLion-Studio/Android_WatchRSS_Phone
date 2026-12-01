@@ -1889,12 +1889,17 @@ class PhoneCloudSyncService(
                 val code = when {
                     error is SyncV2CloudError -> error.code
                     error is SyncV3HttpError -> error.code
+                    error is com.lightningstudio.watchrss.phone.syncv3.SyncV3Error -> error.code
                     error is java.net.SocketTimeoutException ||
                         (error is java.io.InterruptedIOException && error.message == "timeout") -> "sync_timeout"
                     error.message == "device_alias_recovery_required" -> "device_alias_recovery_required"
                     error.message == "reset_record_conflict" -> "reset_record_conflict"
                     else -> null
                 }
+                val frames = error.stackTrace.take(4).joinToString("<-") {
+                    "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}"
+                }
+                traceSync("sync-error:${error.javaClass.simpleName}:${code ?: "none"}:$frames")
                 update(CloudSyncPhase.ERROR, code?.let(SyncV2View::errorText) ?: error.message ?: "云同步失败",
                     errorCode = code)
             }

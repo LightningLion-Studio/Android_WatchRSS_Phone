@@ -78,7 +78,7 @@ class SyncV3PhoneRecoveryTest {
 
     private fun writeBookReading(id: String) {
         val reading = JSONObject().put("bookId", id).put("chapterIndex", 1).put("sourceDeviceId", "phone")
-            .put("isRead", true).put("readingProgress", 1.0).put("readingPositionBytes", 0)
+            .put("isRead", false).put("readingProgress", 0.42).put("readingPositionBytes", 128)
             .put("readingPositionContentHash", "").put("readingPositionChangedAt", 200)
         writer.upsert("imported_book_reading", listOf("bookId", "chapterIndex"),
             JSONObject().put("bookId", id).put("chapterIndex", 1).put("stateJson", reading.toString()))

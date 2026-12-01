@@ -454,7 +454,8 @@ internal class SyncV3RoomModel(
             val readAt = stampTime(readStamp?.optString("hlc").orEmpty()).takeIf { readStamp != null }
                 ?: if (ordinal <= floor) floorAt else 0
             val cursorAt = if (ordinal == cursor) stampTime(p.optString("cursorHlc")) else 0
-            val state = reading[ordinal]?.copyJson() ?: JSONObject().put("bookId", id).put("chapterIndex", ordinal)
+            val state = reading[ordinal]?.let { JSONObject(it.toString()) }
+                ?: JSONObject().put("bookId", id).put("chapterIndex", ordinal)
                 .put("sourceDeviceId", entity.hlc.drop(19)).put("readingPositionContentHash", "")
             if (maxOf(readAt, cursorAt) >= state.optLong("readingPositionChangedAt")) {
                 state.put("isRead", read).put("readingPositionChangedAt", maxOf(readAt, cursorAt))

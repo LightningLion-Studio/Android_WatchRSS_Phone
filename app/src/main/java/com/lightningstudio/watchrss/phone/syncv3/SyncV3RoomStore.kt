@@ -215,26 +215,36 @@ internal class SyncV3RoomStore(
     override fun pending(): List<SyncV3Intent> = transaction {
         val known = saved()
         val recovering = rebases()
-        model.capture(known.mapValues { it.value.entity }).mapNotNull { intent ->
+        val captured = model.capture(known.mapValues { it.value.entity })
+        val suppressedBooks = captured.asSequence()
+            .filter { it.entity.key.type == "book" && it.localToken == recovering[it.entity.key] }
+            .filter { known[it.entity.key]?.let { row -> !row.entity.deleted && row.entity.version != "0" } != true }
+            .map { it.entity.key.id }
+            .toSet()
+        captured.mapNotNull { intent ->
             val key = intent.entity.key
-            if (!dirty(intent, known[key]) || intent.localToken == recovering[key]) null
+            if (key.type == "book_progress" && key.id in suppressedBooks) null
+            else if (!dirty(intent, known[key]) || intent.localToken == recovering[key]) null
             else intent.copy(rebasing = key in recovering)
         }
     }
 
     override fun dropMissingLocalBody(intent: SyncV3Intent) {
-        if (!intent.rebasing || intent.localToken == null) return
+        if ((!intent.rebasing && intent.entity.key.type != "book") || intent.localToken == null) return
         val dropped = transaction {
             val key = intent.entity.key
             val known = saved().mapValues { it.value.entity }
             if (model.capture(known, key).singleOrNull()?.localToken != intent.localToken) {
                 return@transaction false
             }
-            db.execSQL("UPDATE syncv3_rebase SET droppedToken=? WHERE scope=? AND type=? AND id=?",
-                arrayOf(intent.localToken, scope, key.type, key.id))
+            db.execSQL("INSERT OR REPLACE INTO syncv3_rebase VALUES(?,?,?,?)",
+                arrayOf(scope, key.type, key.id, intent.localToken))
             true
         }
-        if (dropped) diagnostic("sync_v3_rebase_dropped:${intent.entity.key.type}:client_blob_unavailable")
+        if (dropped) {
+            val event = if (intent.rebasing) "sync_v3_rebase_dropped" else "sync_v3_missing_body_skipped"
+            diagnostic("$event:${intent.entity.key.type}:client_blob_unavailable")
+        }
     }
 
     private fun dirty(candidate: SyncV3Intent?, saved: Saved?): Boolean =

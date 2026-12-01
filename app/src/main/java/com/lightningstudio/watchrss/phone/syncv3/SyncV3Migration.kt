@@ -16,7 +16,8 @@ internal class SyncV3Migration(
     private val engine: SyncV3Engine,
     private val codec: SyncV3OpCodec,
     private val input: Input,
-    private val now: () -> Long = System::currentTimeMillis
+    private val now: () -> Long = System::currentTimeMillis,
+    private val diagnostic: (String) -> Unit = {}
 ) {
     /** Implemented by the phone business projection under its account and sync locks. */
     interface Input {
@@ -80,9 +81,11 @@ internal class SyncV3Migration(
                 }
             }
         } catch (error: Exception) {
+            val reason = abortReason(error)
+            diagnostic("sync_v3_migration_failed:fenced=${fenced.get()}:error=${error.javaClass.simpleName}:code=$reason")
             if (fenced.get()) withContext(NonCancellable) {
                 runCatching {
-                    withTimeout(10_000) { http.abort("phone_migration_interrupted") }
+                    withTimeout(10_000) { http.abort(reason) }
                 }
             }
             if (error is CancellationException && error !is kotlinx.coroutines.TimeoutCancellationException) throw error
@@ -91,6 +94,22 @@ internal class SyncV3Migration(
             val attempt = lease.optInt("attempt", 1).coerceIn(1, 5)
             return Outcome("retry", serverDelay ?: if (fenced.get()) 300_000L shl (attempt - 1) else 30_000L)
         }
+    }
+
+    private fun abortReason(error: Exception): String {
+        val raw = when (error) {
+            is SyncV3Error -> error.code
+            is SyncV3HttpError -> listOfNotNull(
+                "http_${error.status}",
+                error.code.takeIf(String::isNotBlank),
+                error.reason?.takeIf(String::isNotBlank)
+            ).joinToString(":")
+            is com.lightningstudio.watchrss.phone.syncv2.SyncV2CloudError -> error.code
+            is kotlinx.coroutines.TimeoutCancellationException -> "fence_timeout"
+            is CancellationException -> "migration_cancelled"
+            else -> error.javaClass.simpleName.ifBlank { "phone_migration_interrupted" }
+        }
+        return raw.filter { it in ' '..'~' }.take(128).ifEmpty { "phone_migration_interrupted" }
     }
 
     private suspend fun import(library: String, version: Long, intents: List<SyncV3Intent>): JSONObject {

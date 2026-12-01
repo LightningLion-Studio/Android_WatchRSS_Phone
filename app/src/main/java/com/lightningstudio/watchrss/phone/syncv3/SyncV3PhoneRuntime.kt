@@ -26,7 +26,7 @@ internal class SyncV3PhoneRuntime(
     private val files: File,
     private val books: ImportedBookStore?,
     private val check: () -> Unit,
-    diagnostic: (String) -> Unit = {}
+    private val diagnostic: (String) -> Unit = {}
 ) : AutoCloseable {
     init { check(scratch.isDirectory || scratch.mkdirs() || scratch.isDirectory) }
     private val spool = java.nio.file.Files.createTempDirectory(scratch.toPath(), "round-").toFile()
@@ -70,34 +70,66 @@ internal class SyncV3PhoneRuntime(
                 library = frozenLibrary
                 val head = follow(fence)
                 check()
-                return store.migrationIntents(head).map { intent ->
-                    val entity = intent.entity
-                    val carrier = head.books[entity.key.id]
-                    val prepared = if (entity.key.type == "book" && !entity.deleted && carrier != null &&
-                        entity.payload.stringOrNull("sourceHash").let { it == null || it == carrier.sha256 }) {
-                        val payload = entity.payload.copyJson().put("sourceHash", carrier.sha256)
-                            .put("plainTotalBytes", carrier.bytes).put("bodyManifestCid", JSONObject.NULL)
-                            .put("catalogCid", JSONObject.NULL).put("legacyBody", JSONObject().put("carrierId", carrier.id)
-                                .put("packageBytes", carrier.bytes))
-                        intent.copy(entity = entity.copy(payload = payload), legacyCarriers = listOf(carrier.id))
-                    } else if (entity.key.type == "channel" && !entity.deleted) {
-                        val pool = head.sourceIds[entity.payload.optString("url")]?.takeIf { id ->
-                            runCatching { java.util.UUID.fromString(id).toString() == id }.getOrDefault(false)
+                val skippedBooks = mutableSetOf<String>()
+                var skippedProgress = 0
+                val projected = buildList {
+                    for (intent in store.migrationIntents(head).sortedBy { it.entity.key.order }) {
+                        val entity = intent.entity
+                        if (entity.key.type == "book_progress" && entity.key.id in skippedBooks) {
+                            skippedProgress++
+                            continue
                         }
-                        if (pool == null) intent else intent.copy(entity = entity.copy(payload = entity.payload.copyJson()
-                            .put("publicSourceId", pool).put("kind", "public_rss")))
-                    } else {
-                        prepareOutgoing(frozenLibrary, version, intent, head.assets)
+                        val carrier = head.books[entity.key.id]
+                        val prepared = if (entity.key.type == "book" && !entity.deleted) {
+                            val sourceHash = entity.payload.stringOrNull("sourceHash")
+                            if (carrier != null && (sourceHash == null || sourceHash == carrier.sha256)) {
+                                bindLegacyCarrier(intent, carrier)
+                            } else if (entity.payload.isNull("legacyBody") && entity.payload.isNull("bodyManifestCid") &&
+                                books?.packageForSync(entity.key.id) == null
+                            ) {
+                                if (carrier != null) {
+                                    bindLegacyCarrier(intent, carrier)
+                                } else {
+                                    skippedBooks.add(entity.key.id)
+                                    continue
+                                }
+                            } else {
+                                prepareOutgoing(frozenLibrary, version, intent, head.assets)
+                            }
+                        } else if (entity.key.type == "channel" && !entity.deleted) {
+                            val pool = head.sourceIds[entity.payload.optString("url")]?.takeIf { id ->
+                                runCatching { java.util.UUID.fromString(id).toString() == id }.getOrDefault(false)
+                            }
+                            if (pool == null) intent else intent.copy(entity = entity.copy(payload = entity.payload.copyJson()
+                                .put("publicSourceId", pool).put("kind", "public_rss")))
+                        } else {
+                            prepareOutgoing(frozenLibrary, version, intent, head.assets)
+                        }
+                        for (batch in prepared.references.chunked(32)) {
+                            for (cid in http.checkBlobs(frozenLibrary, batch))
+                                http.putBlob(frozenLibrary, cid, localBlob(cid)?.readBytes()
+                                    ?: throw SyncV3Error("client_blob_unavailable"))
+                        }
+                        add(prepared)
                     }
-                    for (batch in prepared.references.chunked(32)) {
-                        for (cid in http.checkBlobs(frozenLibrary, batch))
-                            http.putBlob(frozenLibrary, cid, localBlob(cid)?.readBytes()
-                                ?: throw SyncV3Error("client_blob_unavailable"))
-                    }
-                    prepared
                 }
+                if (skippedBooks.isNotEmpty()) {
+                    diagnostic("sync_v3_migration_skipped_missing_book:books=${skippedBooks.size}:progress=$skippedProgress")
+                }
+                return projected
             }
-        }).drive(admission, "head", version)
+        }, diagnostic = diagnostic).drive(admission, "head", version)
+    }
+
+    private fun bindLegacyCarrier(
+        intent: SyncV3Intent, carrier: SyncV2BodyCodec.MigrationCarrier
+    ): SyncV3Intent {
+        val entity = intent.entity
+        val payload = entity.payload.copyJson().put("sourceHash", carrier.sha256)
+            .put("plainTotalBytes", carrier.bytes).put("bodyManifestCid", JSONObject.NULL)
+            .put("catalogCid", JSONObject.NULL).put("legacyBody", JSONObject().put("carrierId", carrier.id)
+                .put("packageBytes", carrier.bytes))
+        return intent.copy(entity = entity.copy(payload = payload), legacyCarriers = listOf(carrier.id))
     }
 
     private suspend fun prepareOutgoing(library: String, version: Long, intent: SyncV3Intent): SyncV3Intent =
@@ -132,7 +164,7 @@ internal class SyncV3PhoneRuntime(
 
         val staged = mutableSetOf<String>()
         if (row.key.type == "book" && payload.isNull("legacyBody") && payload.isNull("bodyManifestCid")) {
-            val (file, localHash) = books?.packageForSync(id) ?: missingBody()
+            val (file, localHash) = books?.packageForSync(id) ?: throw SyncV3MissingLocalBody()
             val hash = payload.stringOrNull("sourceHash") ?: localHash
             if (hash != localHash) throw SyncV3Error("client_local_edit_changed")
             val packed = SyncV3Books.repack(file, spool, hash, payload.getInt("chapterCount"), blobs, version) { cid, wire ->

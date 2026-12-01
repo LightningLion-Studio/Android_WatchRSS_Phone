@@ -100,10 +100,15 @@ internal class SyncV3Engine(
             }
             if (status.getBoolean("writable")) {
                 val intents = store.pending().sortedBy { it.entity.key.order }
+                val skippedBooks = mutableSetOf<String>()
                 for (intent in intents) {
+                    if (intent.entity.key.type == "book_progress" && intent.entity.key.id in skippedBooks) {
+                        continue
+                    }
                     val prepared = try {
                         prepareOutgoing(library, keyVersion, intent)
                     } catch (_: SyncV3MissingLocalBody) {
+                        if (intent.entity.key.type == "book") skippedBooks.add(intent.entity.key.id)
                         store.dropMissingLocalBody(intent)
                         continue
                     }

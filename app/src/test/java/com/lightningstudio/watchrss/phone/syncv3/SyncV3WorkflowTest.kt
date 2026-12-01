@@ -331,6 +331,32 @@ class SyncV3WorkflowTest {
         assertEquals(listOf("migration/begin", "migration/fence", "bootstrap", "migration/activate"), calls)
     }
 
+    @Test fun migrationFailureLogsAndAbortsWithRealErrorCode() = runBlocking {
+        var abortReason: String? = null
+        val diagnostics = mutableListOf<String>()
+        val client = http { request ->
+            200 to when (request.path) {
+                "migration/begin" -> JSONObject().put("status", "granted").put("state", "precopy").put("libraryId", library)
+                "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
+                "migration/abort" -> {
+                    abortReason = request.json().getString("reason")
+                    JSONObject().put("status", "aborted")
+                }
+                else -> error(request.path)
+            }
+        }
+        val driver = SyncV3Migration(client, SyncV3Engine(client, codec, State()), codec, object : SyncV3Migration.Input {
+            override suspend fun preCopy(library: String) = Unit
+            override suspend fun project(fence: JSONObject): List<SyncV3Intent> {
+                throw SyncV3Error("client_blob_unavailable")
+            }
+        }, now = { 0L }, diagnostic = diagnostics::add)
+        val outcome = driver.drive(SyncV3Migration.Admission(true, true, true, true, 100), "head", 1)
+        assertEquals("retry", outcome.status)
+        assertEquals("client_blob_unavailable", abortReason)
+        assertEquals(listOf("sync_v3_migration_failed:fenced=true:error=SyncV3Error:code=client_blob_unavailable"), diagnostics)
+    }
+
     @Test fun unavailableV3StatusKeepsExistingV2OnlyUntilV3WasObserved() = runBlocking {
         var knownV3 = false
         var legacy = 0

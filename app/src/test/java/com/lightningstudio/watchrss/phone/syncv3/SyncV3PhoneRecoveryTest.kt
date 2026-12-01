@@ -76,6 +76,60 @@ class SyncV3PhoneRecoveryTest {
         room.bookDao().put(BookEntity(id, state.toString(), v3Cid(original), original.size.toLong()))
     }
 
+    private fun writeBookReading(id: String) {
+        val reading = JSONObject().put("bookId", id).put("chapterIndex", 1).put("sourceDeviceId", "phone")
+            .put("isRead", true).put("readingProgress", 1.0).put("readingPositionBytes", 0)
+            .put("readingPositionContentHash", "").put("readingPositionChangedAt", 200)
+        writer.upsert("imported_book_reading", listOf("bookId", "chapterIndex"),
+            JSONObject().put("bookId", id).put("chapterIndex", 1).put("stateJson", reading.toString()))
+    }
+
+    @Test fun fencedMigrationSkipsShellBookAndItsProgressPreservingRoomAndSubsequentV3Rounds() = runBlocking {
+        val localBook = "c".repeat(64)
+        val carrierHash = "d".repeat(64)
+        writeBook(book, available = false)
+        db.execSQL("UPDATE imported_books SET packageSha256=? WHERE bookId=?", arrayOf(carrierHash, book))
+        writeBookReading(book)
+        writeBook(localBook, available = true)
+        writeBook(missingBook, available = false)
+        writeBookReading(missingBook)
+        writer.upsert("note_folders", listOf("folderId"), JSONObject().put("folderId", "folder").put("name", "Folder"))
+
+        val diagnostics = mutableListOf<String>()
+        val server = Server()
+        val head = SyncV2PhoneProduct.V3FenceHead(
+            mapOf(book to SyncV2BodyCodec.MigrationCarrier(legacy, carrierHash, 321)),
+            emptyMap(), emptyList()
+        )
+        val outcome = runtime(server, diagnostics::add).use {
+            it.migration(status(), SyncV3Migration.Admission(true, true, true, true, 100)) { head }
+        }
+
+        assertEquals("active", outcome.status)
+        val importedKeys = server.ops.map { it.getString("entityType") to it.getString("entityId") }.toSet()
+        assertEquals(
+            setOf("book" to book, "book_progress" to book, "book" to localBook, "folder" to "folder"),
+            importedKeys
+        )
+        assertTrue(server.ops.none { it.getString("entityId") == missingBook })
+        assertTrue(diagnostics.contains("sync_v3_migration_skipped_missing_book:books=1:progress=1"))
+        assertTrue(diagnostics.none { it.contains("Local title") })
+        assertEquals(3, db.v3Rows("SELECT bookId FROM imported_books").size)
+        assertEquals(2, db.v3Rows("SELECT bookId FROM imported_book_reading").size)
+
+        val opCountAfterMigration = server.ops.size
+        runtime(server, diagnostics::add).use { assertTrue(it.round(status())) }
+        assertEquals(opCountAfterMigration, server.ops.size)
+        assertTrue(store.pending().isEmpty())
+        val diagnosticCountAfterFirstRound = diagnostics.size
+
+        runtime(server, diagnostics::add).use { assertTrue(it.round(status())) }
+        assertEquals(opCountAfterMigration, server.ops.size)
+        assertEquals(diagnosticCountAfterFirstRound, diagnostics.size)
+        assertEquals(3, db.v3Rows("SELECT bookId FROM imported_books").size)
+        assertEquals(2, db.v3Rows("SELECT bookId FROM imported_book_reading").size)
+    }
+
     @Test fun fencedMigrationUploadsLocalBookAndLinksMissingAttachmentToOldCarrier() = runBlocking {
         writeBook(book, available = true)
         writeNote(markdown)

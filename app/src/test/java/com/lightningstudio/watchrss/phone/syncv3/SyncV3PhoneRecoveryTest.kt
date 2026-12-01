@@ -93,6 +93,7 @@ class SyncV3PhoneRecoveryTest {
         writeBook(localBook, available = true)
         writeBook(missingBook, available = false)
         writeBookReading(missingBook)
+        writeNote("![Missing](assets/missing.png)\nKeep markdown body")
         writer.upsert("note_folders", listOf("folderId"), JSONObject().put("folderId", "folder").put("name", "Folder"))
 
         val diagnostics = mutableListOf<String>()
@@ -108,12 +109,15 @@ class SyncV3PhoneRecoveryTest {
         assertEquals("active", outcome.status)
         val importedKeys = server.ops.map { it.getString("entityType") to it.getString("entityId") }.toSet()
         assertEquals(
-            setOf("book" to book, "book_progress" to book, "book" to localBook, "folder" to "folder"),
+            setOf("book" to book, "book_progress" to book, "book" to localBook, "folder" to "folder", "note" to "note"),
             importedKeys
         )
+        val notePayload = codec.open(server.ops.single { it.getString("entityType") == "note" && it.getString("entityId") == "note" })
+        assertEquals(0, notePayload.getJSONArray("attachments").length())
         assertTrue(server.ops.none { it.getString("entityId") == missingBook })
         assertTrue(diagnostics.contains("sync_v3_migration_skipped_missing_book:books=1:progress=1"))
-        assertTrue(diagnostics.none { it.contains("Local title") })
+        assertTrue(diagnostics.contains("sync_v3_missing_note_attachment_skipped:count=1"))
+        assertTrue(diagnostics.none { it.contains("Local title") || it.contains("missing.png") })
         assertEquals(3, db.v3Rows("SELECT bookId FROM imported_books").size)
         assertEquals(2, db.v3Rows("SELECT bookId FROM imported_book_reading").size)
 
@@ -193,7 +197,8 @@ class SyncV3PhoneRecoveryTest {
     }
 
     private inner class Server {
-        val blobs = mutableSetOf<String>()
+        val blobBytes = mutableMapOf<String, ByteArray>()
+        val blobs get() = blobBytes.keys
         val ops = mutableListOf<JSONObject>()
         val http = SyncV3Http("https://example.invalid", "phone") { builder ->
             val request = builder.build()
@@ -201,6 +206,18 @@ class SyncV3PhoneRecoveryTest {
             fun input(): JSONObject = Buffer().let { buffer ->
                 checkNotNull(request.body).writeTo(buffer)
                 JSONObject(buffer.readUtf8())
+            }
+            if (path.startsWith("blobs/") && request.method in setOf("HEAD", "GET")) {
+                val cid = path.substringAfter('/')
+                val bytes = checkNotNull(blobBytes[cid]) { "missing blob $cid" }
+                val range = request.header("Range")?.removePrefix("bytes=")?.split('-')?.map(String::toInt)
+                val slice = if (range == null) bytes else bytes.copyOfRange(range[0], range[1] + 1)
+                val code = if (range == null) 200 else 206
+                return@SyncV3Http Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(code).message("fixture")
+                    .header("ETag", "\"$cid\"")
+                    .header("Content-Length", slice.size.toString())
+                    .apply { if (range != null) header("Content-Range", "bytes ${range[0]}-${range[1]}/${bytes.size}") }
+                    .body((if (request.method == "HEAD") ByteArray(0) else slice).toResponseBody()).build()
             }
             val reply = when {
                 path == "migration/begin" -> JSONObject().put("status", "granted").put("libraryId", library).put("state", "precopy")
@@ -220,7 +237,8 @@ class SyncV3PhoneRecoveryTest {
                         .put("present", JSONArray(present.map { JSONObject().put("cid", it) }))
                 }
                 path.startsWith("blobs/") && request.method == "PUT" -> {
-                    blobs.add(path.substringAfter('/'))
+                    val raw = Buffer().also { checkNotNull(request.body).writeTo(it) }.readByteArray()
+                    blobBytes[path.substringAfter('/')] = raw
                     JSONObject()
                 }
                 path in setOf("migration/import", "ops") -> JSONObject().put("results",

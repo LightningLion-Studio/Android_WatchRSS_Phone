@@ -186,7 +186,8 @@ internal class SyncV3PhoneRuntime(
             payload.put("contentSha256", hash).put("contentBytes", body.size)
                 .put("excerpt", note.plainText.take(120))
             val existing = payload.optJSONArray("attachments")?.objects().orEmpty().associateBy { it.optString("assetId") }
-            val attachments = NoteAssetSyncPayload.referencedStorageKeys(note.markdown).sorted().map { key ->
+            var skippedAttachments = 0
+            val attachments = NoteAssetSyncPayload.referencedStorageKeys(note.markdown).sorted().mapNotNull { key ->
                 existing[key]?.takeIf { !it.isNull("manifestCid") || !it.isNull("legacyCarrierId") } ?: run {
                     val file = NoteAssetFiles.readable(database.openHelper.readableDatabase, files, key)
                         ?.takeIf(File::isFile)
@@ -197,9 +198,16 @@ internal class SyncV3PhoneRuntime(
                         .put("mime", metadata?.stringOrNull("mimeType") ?: metadata?.stringOrNull("mime") ?: "application/octet-stream")
                         .put("originalFilename", metadata?.stringOrNull("displayName") ?: metadata?.stringOrNull("originalFilename") ?: key)
                     if (file == null) {
-                        val carrier = assets[key] ?: missingBody()
-                        attachment.put("bytes", carrier.bytes).put("manifestCid", JSONObject.NULL)
-                            .put("legacyCarrierId", carrier.id)
+                        val carrier = assets[key]
+                        if (carrier != null) {
+                            attachment.put("bytes", carrier.bytes).put("manifestCid", JSONObject.NULL)
+                                .put("legacyCarrierId", carrier.id)
+                        } else if (intent.rebasing) {
+                            missingBody()
+                        } else {
+                            skippedAttachments++
+                            null
+                        }
                     } else {
                         if (file.length() !in 1..MAX_NOTE_BLOB) throw SyncV3Error("client_state_limit")
                         val raw = file.readBytes()
@@ -208,6 +216,9 @@ internal class SyncV3PhoneRuntime(
                             .put("legacyCarrierId", JSONObject.NULL)
                     }
                 }
+            }
+            if (skippedAttachments > 0) {
+                diagnostic("sync_v3_missing_note_attachment_skipped:count=$skippedAttachments")
             }
             payload.put("attachments", JSONArray(attachments))
             if (!store.isCurrent(intent)) throw SyncV3Error("client_local_edit_changed")
@@ -259,7 +270,9 @@ internal class SyncV3PhoneRuntime(
 
     private suspend fun readBlob(library: String, cid: String, kind: SyncV3BlobKind, size: Long): ByteArray {
         val manifest = reader.manifest(library, cid)
-        if (manifest.header.kind != kind || size !in 0L..MAX_NOTE_BLOB || manifest.header.total != size)
+        if (manifest.header.kind != kind || size !in 0L..MAX_NOTE_BLOB ||
+            manifest.value.getLong("plainTotalBytes") != size
+        )
             throw SyncV3Error("client_chunk_corrupt")
         val bytes = ByteArrayOutputStream(size.toInt())
         for (index in 0 until manifest.count) {

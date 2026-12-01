@@ -156,6 +156,39 @@ class SyncV3WorkflowTest {
         assertTrue(provisioned && synced)
     }
 
+    @Test fun writableNoLibrarySkipsProvisionWhenSync3FeatureDisabled() = runBlocking {
+        val paths = mutableListOf<String>()
+        var v2Runs = 0
+        val client = http { request ->
+            paths.add(request.path)
+            200 to when (request.path) {
+                "status" -> track("no_library").put("writable", false)
+                "provision" -> error("provision invoked while sync3_v1 is disabled")
+                else -> error(request.path)
+            }
+        }
+        val flag = com.lightningstudio.watchrss.phone.features.FeatureRegistry.sync3
+        val disabledConfig = com.lightningstudio.watchrss.phone.rollout.parseClientConfig(
+            JSONObject().put("configVersion", 1).put("ttlSeconds", 10).put("features",
+                JSONObject().put("sync3_v1", JSONObject().put("percent", 0)
+                    .put("salt", "test").put("minAppVersionCode", 0))))
+        val sync3Enabled = com.lightningstudio.watchrss.phone.features.FeatureRolloutPolicy.decide(
+            disabledConfig.rollout(flag), "install", true, 1, null
+        ).enabled
+        assertFalse(sync3Enabled)
+        val router = SyncV3DualTrack(
+            client,
+            v2 = { v2Runs++ },
+            v3 = { error("v3 invoked") },
+            migrate = { error("migration invoked") },
+            allowProvision = { sync3Enabled },
+            accountWritable = true
+        )
+        assertEquals(SyncV3Track.V2, router.round())
+        assertEquals(1, v2Runs)
+        assertEquals(listOf("status"), paths)
+    }
+
     @Test fun trackUsesV2UntilActivationAndNeverUsesItDuringFence() = runBlocking {
         var state = "not_started"
         val client = http { request -> assertEquals("status", request.path); 200 to track(state) }

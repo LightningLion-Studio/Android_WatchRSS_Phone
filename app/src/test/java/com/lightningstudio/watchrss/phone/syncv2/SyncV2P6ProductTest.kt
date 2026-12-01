@@ -768,7 +768,8 @@ class SyncV2P6ProductTest {
         sessionPreferences: SharedPreferences = MemoryPreferences(),
         statePreferences: SharedPreferences = MemoryPreferences(),
         cloudEntryEnabled: () -> Boolean = { true },
-        refreshHeadDevice: suspend (String, String) -> Boolean = { _, _ -> false }
+        refreshHeadDevice: suspend (String, String) -> Boolean = { _, _ -> false },
+        syncV3MigrationEnabled: () -> Boolean = { false }
     ):AutoCloseable {
         private val c=h.context
         private val epoch="11111111-1111-4111-8111-111111111111"
@@ -779,7 +780,9 @@ class SyncV2P6ProductTest {
         var announced=true;var failAuthentication=false;var unsupported=false;var legacyCalls=0;var bootstraps=0
         var bootstrapTimesOut = false
         var syncV3Status = 404
+        var syncV3StatusBody: JSONObject? = null
         var syncV3StatusCalls = 0
+        var syncV3ProvisionCalls = 0
         var approvedForHead = false
         private var resetScope: JSONObject? = null
         private var resetSpki: String? = null
@@ -833,8 +836,12 @@ class SyncV2P6ProductTest {
             val (status, body) = when {
                 path.endsWith("/sync/v3/status") -> {
                     syncV3StatusCalls++
-                    syncV3Status to JSONObject().put("error", JSONObject().put("code",
-                        if (syncV3Status == 426) "protocol_upgrade_required" else "not_found"))
+                    syncV3Status to (syncV3StatusBody ?: JSONObject().put("error", JSONObject().put("code",
+                        if (syncV3Status == 426) "protocol_upgrade_required" else "not_found")))
+                }
+                path.endsWith("/sync/v3/provision") -> {
+                    syncV3ProvisionCalls++
+                    500 to JSONObject().put("error", JSONObject().put("code", "unexpected_provision"))
                 }
                 path.endsWith("/entitlement") -> 200 to memberJson()
                 resetScope != null && path.endsWith("/devices/register") -> {
@@ -886,7 +893,8 @@ class SyncV2P6ProductTest {
             val caps=android.net.NetworkCapabilities();org.robolectric.Shadows.shadowOf(caps).addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);shadow.setNetworkCapabilities(manager.activeNetwork,caps)
             service=com.lightningstudio.watchrss.phone.cloud.PhoneCloudSyncService(c,account,com.lightningstudio.watchrss.phone.data.backup.WatchRssBackupService(c,h.room,repo,reader,h.id),repo,
                 com.lightningstudio.watchrss.phone.data.note.NoteRepository(h.room.noteDao(),h.id),h.id,client,keyManager=h.manager,settings=settings,syncV2Database={h.room},
-                syncV2RoundTimeoutMillis = roundTimeoutMillis ?: 330_000L, cloudEntryEnabled = cloudEntryEnabled)
+                syncV2RoundTimeoutMillis = roundTimeoutMillis ?: 330_000L, cloudEntryEnabled = cloudEntryEnabled,
+                syncV3MigrationEnabled = syncV3MigrationEnabled)
             // Replace only the local build gate with the existing real enabled product fixture.
             service.javaClass.getDeclaredField("syncV2Product\$delegate").apply{isAccessible=true}.set(service,lazy{h.product})
         }
@@ -2071,6 +2079,28 @@ class SyncV2P6ProductTest {
                 } finally {
                     server.unblock.countDown()
                 }
+            }
+        } }
+    }
+
+    @Test fun phoneCloudSyncServiceSkipsProvisionWhenSync3FeatureDisabledOnNoLibrary() = runBlocking {
+        Server().use { server -> Host(server, "no-lib-flag-off").use { host ->
+            ServiceEntry(host, syncV3MigrationEnabled = { false }).use { entry ->
+                entry.approvedForHead = true
+                entry.syncV3Status = 200
+                entry.syncV3StatusBody = JSONObject()
+                    .put("protocolVersion", 3)
+                    .put("accountId", user)
+                    .put("libraryId", JSONObject.NULL)
+                    .put("headSeq", "0")
+                    .put("retentionFloor", "1")
+                    .put("activeKeyVersion", 1)
+                    .put("writable", false)
+                    .put("migrationState", "no_library")
+                val result = entry.sync(manual = true)
+                assertTrue(result.completed)
+                assertEquals(1, entry.syncV3StatusCalls)
+                assertEquals(0, entry.syncV3ProvisionCalls)
             }
         } }
     }

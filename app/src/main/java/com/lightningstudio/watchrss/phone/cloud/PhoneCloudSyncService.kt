@@ -2032,7 +2032,7 @@ class PhoneCloudSyncService(
                 outcome.status == "active"
             },
             alreadyV3 = { syncV3Activated(session) },
-            allowProvision = { !restoreCurrent && hasTrustedCloudKey(session) },
+            allowProvision = { syncV3MigrationEnabled() && !restoreCurrent && hasTrustedCloudKey(session) },
             accountWritable = bootstrap.member.writable
         ).round()
         when (track) {

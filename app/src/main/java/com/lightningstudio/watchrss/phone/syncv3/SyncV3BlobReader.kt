@@ -12,8 +12,13 @@ internal class SyncV3BlobReader(
         val id get() = value.getString("blobId")
     }
 
+    suspend fun prefetch(library: String, cids: List<String>) {
+        val uncached = cids.distinct().filter { cid -> cached(cid)?.takeIf { v3Cid(it) == cid } == null }
+        if (uncached.isNotEmpty()) http.prefetchDownloadUrls(library, uncached)
+    }
+
     suspend fun manifest(library: String, cid: String): Manifest {
-        val record = cached(cid)?.takeIf { v3Cid(it) == cid } ?: http.blob(library, cid, http.headBlob(library, cid))
+        val record = cached(cid)?.takeIf { v3Cid(it) == cid } ?: http.readBlob(library, cid)
         val header = SyncV3BlobCodec.parseHeader(record)
         if (!header.manifest) corrupt()
         val value = parseCanonicalObject(codec.open(record))

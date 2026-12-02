@@ -17,7 +17,8 @@ internal class SyncV3Migration(
     private val codec: SyncV3OpCodec,
     private val input: Input,
     private val now: () -> Long = System::currentTimeMillis,
-    private val diagnostic: (String) -> Unit = {}
+    private val diagnostic: (String) -> Unit = {},
+    private val blob: (String) -> ByteArray? = { null }
 ) {
     /** Implemented by the phone business projection under its account and sync locks. */
     interface Input {
@@ -117,8 +118,8 @@ internal class SyncV3Migration(
         if (expected.size != intents.size) throw SyncV3Error("client_duplicate_entity")
         for (batch in batches(intents, version)) {
             val references = batch.map { it.first }.filterNot { it.entity.deleted }.flatMap { it.references }.distinct()
-            for (cids in references.chunked(32)) {
-                if (http.checkBlobs(library, cids).isNotEmpty()) throw SyncV3Error("client_blob_unavailable")
+            if (references.isNotEmpty()) {
+                http.uploadBlobs(library, references, readBlob = blob)
             }
             val operations = batch.map { it.second }
             val response = http.ops(library, operations, importing = true)

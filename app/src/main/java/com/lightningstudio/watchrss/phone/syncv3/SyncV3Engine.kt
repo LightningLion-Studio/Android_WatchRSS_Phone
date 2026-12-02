@@ -85,11 +85,15 @@ internal class SyncV3Engine(
     }
 
     suspend fun round(status: JSONObject): Boolean {
+        http.observeStatus(status)
         val library = status.getString("libraryId")
         val keyVersion = status.getLong("activeKeyVersion")
         try {
             val observed = store.observedLibrary()
-            if (observed != null && observed != library) store.invalidateLibrary()
+            if (observed != null && observed != library) {
+                http.clearDownloadUrlCache()
+                store.invalidateLibrary()
+            }
             if (store.cursor() == null && !adopt(library, status)) return false
             try {
                 pull(library)
@@ -116,7 +120,10 @@ internal class SyncV3Engine(
                 }
             }
         } catch (error: SyncV3HttpError) {
-            if (error.code == "library_changed") store.invalidateLibrary()
+            if (error.code == "library_changed") {
+                http.clearDownloadUrlCache()
+                store.invalidateLibrary()
+            }
             throw error
         }
         return true
@@ -211,12 +218,12 @@ internal class SyncV3Engine(
     }
 
     private suspend fun refreshBlobs(library: String, references: List<String>, reportedMissing: Set<String> = emptySet()) {
-        for (batch in references.distinct().chunked(32)) {
-            for (cid in http.checkBlobs(library, batch) + batch.filter { it in reportedMissing }) {
-                val bytes = store.blob(cid) ?: throw SyncV3Error("client_blob_unavailable")
-                http.putBlob(library, cid, bytes)
-            }
-        }
+        http.uploadBlobs(
+            library = library,
+            cids = references,
+            forceUpload = reportedMissing,
+            readBlob = store::blob
+        )
     }
 
     internal suspend fun references(library: String, payload: JSONObject): List<String> {
@@ -226,7 +233,7 @@ internal class SyncV3Engine(
         val result = mutableSetOf<String>()
         for (cid in manifests) {
             result.add(cid)
-            val bytes = store.blob(cid) ?: http.blob(library, cid, http.headBlob(library, cid))
+            val bytes = store.blob(cid) ?: http.readBlob(library, cid)
             val reader = manifestReader ?: throw SyncV3Error("client_key_unavailable")
             result.addAll(reader(bytes).getJSONArray("segments").objects().map { it.getString("cid") })
         }

@@ -56,6 +56,7 @@ internal class SyncV3PhoneRuntime(
         admission: SyncV3Migration.Admission,
         follow: suspend (JSONObject) -> SyncV2PhoneProduct.V3FenceHead
     ): SyncV3Migration.Outcome {
+        http.observeStatus(status)
         var library: String? = status.stringOrNull("libraryId")
         val version = status.getLong("activeKeyVersion")
         return SyncV3Migration(http, engine, codec, object : SyncV3Migration.Input {
@@ -105,11 +106,6 @@ internal class SyncV3PhoneRuntime(
                         } else {
                             prepareOutgoing(frozenLibrary, version, intent, head.assets)
                         }
-                        for (batch in prepared.references.chunked(32)) {
-                            for (cid in http.checkBlobs(frozenLibrary, batch))
-                                http.putBlob(frozenLibrary, cid, localBlob(cid)?.readBytes()
-                                    ?: throw SyncV3Error("client_blob_unavailable"))
-                        }
                         add(prepared)
                     }
                 }
@@ -118,7 +114,7 @@ internal class SyncV3PhoneRuntime(
                 }
                 return projected
             }
-        }, diagnostic = diagnostic).drive(admission, "head", version)
+        }, diagnostic = diagnostic, blob = { cid -> localBlob(cid)?.readBytes() ?: cache.read(cid) }).drive(admission, "head", version)
     }
 
     private fun bindLegacyCarrier(
@@ -274,6 +270,8 @@ internal class SyncV3PhoneRuntime(
             manifest.value.getLong("plainTotalBytes") != size
         )
             throw SyncV3Error("client_chunk_corrupt")
+        val segmentCids = manifest.value.getJSONArray("segments").objects().map { it.getString("cid") }
+        reader.prefetch(library, segmentCids)
         val bytes = ByteArrayOutputStream(size.toInt())
         for (index in 0 until manifest.count) {
             check()
@@ -284,11 +282,15 @@ internal class SyncV3PhoneRuntime(
 
     /** A bounded batch lets the worker relinquish the cloud lock before retrying. */
     suspend fun repack(status: JSONObject, onUnmetered: () -> Boolean): Boolean {
+        http.observeStatus(status)
         val library = status.getString("libraryId")
         val version = status.getLong("activeKeyVersion")
         if (!status.getBoolean("writable")) return true
         val observed = store.observedLibrary()
-        if (observed != null && observed != library) store.invalidateLibrary()
+        if (observed != null && observed != library) {
+            http.clearDownloadUrlCache()
+            store.invalidateLibrary()
+        }
         if (store.cursor()?.library != library) return true
         val repacker = SyncV3Repack(http, blobs, spool, onUnmetered)
         val candidates = store.entities().filter { it.key.type == "book" && !it.deleted &&

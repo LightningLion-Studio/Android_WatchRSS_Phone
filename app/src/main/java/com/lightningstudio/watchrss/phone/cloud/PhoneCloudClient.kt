@@ -40,8 +40,32 @@ class PhoneCloudClient(
     private val http: OkHttpClient = defaultHttpClient(),
     private val refreshDeviceSession: suspend (String, String) -> Boolean = { _, _ -> false },
     private val downloadBackoff: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
-    private val deviceSessionRequest: (() -> CloudDeviceSessionRequest)? = null
+    private val deviceSessionRequest: (() -> CloudDeviceSessionRequest)? = null,
+    directHttp: OkHttpClient = defaultDirectHttpClient()
 ) {
+    /** Bare OkHttp client for direct OSS blob transfers: no redirects, no WatchRSS auth headers. */
+    internal val bareDirectHttp: OkHttpClient = directHttp.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .authenticator(okhttp3.Authenticator.NONE)
+        .proxyAuthenticator(okhttp3.Authenticator.NONE)
+        .build()
+    private val syncV3DownloadCaches = java.util.concurrent.ConcurrentHashMap<String, com.lightningstudio.watchrss.phone.syncv3.SyncV3DownloadUrlCache>()
+    @Volatile private var activeSyncV3Scope: String? = null
+
+    private fun syncV3DownloadCache(session: PhoneAccountSession): com.lightningstudio.watchrss.phone.syncv3.SyncV3DownloadUrlCache {
+        val scope = scopeId(session)
+        if (activeSyncV3Scope != scope) {
+            activeSyncV3Scope = scope
+            syncV3DownloadCaches.keys.toList().forEach { key ->
+                if (key != scope) syncV3DownloadCaches.remove(key)?.clear()
+            }
+        }
+        return syncV3DownloadCaches.computeIfAbsent(scope) {
+            com.lightningstudio.watchrss.phone.syncv3.SyncV3DownloadUrlCache()
+        }
+    }
+
     internal var allowR48Writes:()->Boolean = { CloudFormatR48.writeV1 }
     val backendBaseUrl: String get() = environment.backendBaseUrl.trimEnd('/')
     internal fun syncV2Account(session:PhoneAccountSession,epoch:String,generation:String):com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct.Account {
@@ -53,7 +77,13 @@ class PhoneCloudClient(
     internal fun syncV3(session: PhoneAccountSession): com.lightningstudio.watchrss.phone.syncv3.SyncV3Http {
         checkSession(session)
         val device = requireNotNull(currentDeviceId)
-        return com.lightningstudio.watchrss.phone.syncv3.SyncV3Http(backendBaseUrl, device) { builder ->
+        val cache = syncV3DownloadCache(session)
+        return com.lightningstudio.watchrss.phone.syncv3.SyncV3Http(
+            baseUrl = backendBaseUrl,
+            device = device,
+            directExecute = { directRequest -> bareDirectHttp.newCall(directRequest).execute() },
+            downloadCache = cache
+        ) { builder ->
             check(device == currentDeviceId)
             request(session, builder.header("X-WatchRSS-App-Version-Code",
                 com.lightningstudio.watchrss.phone.BuildConfig.VERSION_CODE.toString()), returnSyncV3Errors = true)
@@ -130,6 +160,7 @@ class PhoneCloudClient(
         val scope = scopeId(session)
         epochs.remove(scope)
         contentGenerations.remove(scope)
+        syncV3DownloadCaches.remove(scope)?.clear()
     }
     fun epoch(session: PhoneAccountSession): String = epochs[scopeId(session)] ?: error("请先读取云资料库纪元")
     internal suspend fun v2Post(session: PhoneAccountSession, path: String, body: JSONObject, expectedEpoch: String? = knownEpoch(session)): JSONObject =
@@ -866,6 +897,16 @@ class PhoneCloudClient(
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
             .writeTimeout(45, TimeUnit.SECONDS)
+            .build()
+
+        private fun defaultDirectHttpClient() = OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .authenticator(okhttp3.Authenticator.NONE)
+            .proxyAuthenticator(okhttp3.Authenticator.NONE)
             .build()
     }
 }

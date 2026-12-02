@@ -32,16 +32,13 @@ internal class SyncV3Repack(
                     payload.getInt("chapterCount"), blobs, version) { cid, bytes -> File(spool, cid).writeBytes(bytes) }
                 val cids = SyncV3BlobPacker.references(packed.body, packed.catalog,
                     cover = payload.opt("coverCid") as? String)
-                for (batch in cids.chunked(32)) {
-                    if (!foreground && !onWifi()) return@withContext false
-                    for (cid in http.checkBlobs(library, batch)) {
-                        if (!foreground && !onWifi()) return@withContext false
-                        val file = File(spool, cid)
-                        if (!file.isFile) throw SyncV3Error("client_blob_unavailable")
-                        http.putBlob(library, cid, file.readBytes())
-                    }
-                }
-                if (!foreground && !onWifi()) return@withContext false
+                val uploaded = http.uploadBlobs(
+                    library = library,
+                    cids = cids,
+                    readBlob = { cid -> File(spool, cid).takeIf(File::isFile)?.readBytes() },
+                    canContinue = { foreground || onWifi() }
+                )
+                if (!uploaded || (!foreground && !onWifi())) return@withContext false
                 val updated = payload.copyJson().put("bodyManifestCid", packed.body.cid)
                     .put("catalogCid", packed.catalog.cid).put("legacyBody", org.json.JSONObject.NULL)
                     .put("bodyFormat", "watchrss-book-jsonl.v1")

@@ -25,6 +25,7 @@ data class BookCaptureMetaEntity(@PrimaryKey val id:Int=1,val registrationRevisi
     @Insert(onConflict=OnConflictStrategy.REPLACE) suspend fun putMeta(row:BookReadingMetaEntity)
     @Query("SELECT * FROM book_reading_versions WHERE bookId=:id AND chapterIndex=:index") suspend fun version(id:String,index:Int):BookReadingVersionEntity?
     @Insert(onConflict=OnConflictStrategy.REPLACE) suspend fun putVersion(row:BookReadingVersionEntity)
+    @Query("DELETE FROM book_reading_versions WHERE bookId=:id AND chapterIndex=:index") suspend fun deleteVersion(id:String,index:Int)
     @Insert suspend fun append(row:BookReadingJournalEntity)
     @Query("SELECT seq,bookId,chapterIndex," + SMALL_BOOK_JSON + " FROM book_reading_journal WHERE seq IN " +
         "(SELECT MAX(seq) FROM book_reading_journal WHERE seq>:from AND seq<=:to GROUP BY bookId,chapterIndex) ORDER BY seq")
@@ -37,6 +38,7 @@ data class BookCaptureMetaEntity(@PrimaryKey val id:Int=1,val registrationRevisi
         }
     @Query("SELECT * FROM book_reading_versions WHERE bookId=:id ORDER BY chapterIndex") suspend fun leaves(id:String):List<BookReadingVersionEntity>
     @Insert(onConflict=OnConflictStrategy.REPLACE) suspend fun putRoot(row:BookReadingRootEntity)
+    @Query("DELETE FROM book_reading_roots WHERE bookId=:id") suspend fun deleteRoot(id:String)
     @Query("SELECT * FROM book_reading_roots ORDER BY bookId") suspend fun roots():List<BookReadingRootEntity>
     @Insert(onConflict=OnConflictStrategy.IGNORE) suspend fun dirtyHash(row:BookReadingHashDirtyEntity)
     @Query("SELECT bookId FROM book_reading_hash_dirty ORDER BY bookId") suspend fun dirtyHashes():List<String>
@@ -81,7 +83,30 @@ object BookReadingSchema {
             it.getLong(0)
         }
 
+    private fun hasObject(db: SupportSQLiteDatabase, type: String, name: String): Boolean =
+        db.query("SELECT 1 FROM sqlite_master WHERE type=? AND name=? LIMIT 1", arrayOf(type, name)).use { it.moveToFirst() }
+
+    private fun hasInitializedMeta(db: SupportSQLiteDatabase): Boolean =
+        hasObject(db, "table", "book_reading_meta") &&
+            db.query("SELECT initialized FROM book_reading_meta WHERE id=1").use { it.moveToFirst() && it.getInt(0) != 0 }
+
     fun install(db:SupportSQLiteDatabase) {
+        val hadRowTriggers = hasObject(db, "trigger", "book_reading_state_insert") &&
+            hasObject(db, "trigger", "book_reading_state_update") &&
+            hasObject(db, "trigger", "book_reading_state_delete")
+        db.execSQL("CREATE TABLE IF NOT EXISTS book_reading_row_dirty(bookId TEXT NOT NULL,chapterIndex INTEGER NOT NULL,PRIMARY KEY(bookId,chapterIndex))")
+        db.execSQL("CREATE TRIGGER IF NOT EXISTS book_reading_state_insert AFTER INSERT ON imported_book_reading BEGIN INSERT OR IGNORE INTO book_reading_row_dirty(bookId,chapterIndex) VALUES(NEW.bookId,NEW.chapterIndex); END")
+        db.execSQL("CREATE TRIGGER IF NOT EXISTS book_reading_state_update AFTER UPDATE ON imported_book_reading WHEN OLD.stateJson IS NOT NEW.stateJson BEGIN INSERT OR IGNORE INTO book_reading_row_dirty(bookId,chapterIndex) VALUES(NEW.bookId,NEW.chapterIndex); END")
+        db.execSQL("CREATE TRIGGER IF NOT EXISTS book_reading_state_delete AFTER DELETE ON imported_book_reading BEGIN INSERT OR IGNORE INTO book_reading_row_dirty(bookId,chapterIndex) VALUES(OLD.bookId,OLD.chapterIndex); END")
+        if (!hadRowTriggers && hasInitializedMeta(db)) {
+            db.execSQL("""INSERT OR IGNORE INTO book_reading_row_dirty(bookId,chapterIndex)
+                SELECT bookId,chapterIndex FROM imported_book_reading
+                UNION
+                SELECT bookId,chapterIndex FROM book_reading_versions""")
+            db.execSQL("""INSERT OR IGNORE INTO book_reading_hash_dirty(bookId)
+                SELECT bookId FROM book_reading_roots
+                WHERE bookId NOT IN (SELECT DISTINCT bookId FROM imported_book_reading)""")
+        }
         val fields=listOf("sourceDeviceId","isRead","readingProgress","readingPositionBytes","readingPositionContentHash","readingPositionChangedAt",
             "favoriteSaved","favoriteChangedAt","favoriteSortOrder","watchLaterSaved","watchLaterChangedAt","watchLaterSortOrder","deleted","deletedAt")
         val mark="INSERT INTO book_reading_dirty(articleId,revision) VALUES(NEW.articleId,1) ON CONFLICT(articleId) DO UPDATE SET revision=revision+1;"

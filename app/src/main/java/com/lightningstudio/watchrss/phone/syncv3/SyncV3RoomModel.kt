@@ -2,6 +2,7 @@ package com.lightningstudio.watchrss.phone.syncv3
 
 import com.lightningstudio.watchrss.phone.cloud.CloudRssSourceIdentity
 import com.lightningstudio.watchrss.phone.data.book.BookPackageFiles
+import com.lightningstudio.watchrss.phone.data.book.BookReadingSchema
 import com.lightningstudio.watchrss.phone.data.book.BookSync
 import com.lightningstudio.watchrss.phone.data.book.SMALL_BOOK_JSON
 import com.lightningstudio.watchrss.phone.data.book.readStoredBookJson
@@ -312,6 +313,7 @@ internal class SyncV3RoomModel(
                 upsert("imported_books", "bookId", JSONObject().put("bookId", id).put("sourceUrl", source)
                     .put("stateJson", state.toString()))
                 if (entity.deleted) {
+                    BookReadingSchema.install(db)
                     db.execSQL("DELETE FROM imported_book_reading WHERE bookId=?", arrayOf(id))
                     db.execSQL("""UPDATE phone_articles SET deleted=1,deletedAt=? WHERE articleId IN
                         (SELECT articleId FROM imported_book_chapters WHERE bookId=?)""", arrayOf<Any?>(mark, id))
@@ -415,7 +417,11 @@ internal class SyncV3RoomModel(
         }
     }
 
+    private fun hlcDevice(hlc: String): String =
+        if (hlc.length > 19 && hlc[13] == '-' && hlc[18] == '-') hlc.substring(19) else ""
+
     private fun applyBookProgress(entity: SyncV3Entity) {
+        BookReadingSchema.install(db)
         val id = entity.key.id
         if (entity.deleted) {
             db.execSQL("DELETE FROM imported_book_reading WHERE bookId=?", arrayOf(id))
@@ -445,6 +451,7 @@ internal class SyncV3RoomModel(
         val unread = p.getJSONArray("unreadExceptions").ints().toSet()
         val extra = p.getJSONArray("extraRead").ints().toSet()
         val stars = p.getJSONArray("starredOrdinals").ints().toSet()
+        val defaultDevice = hlcDevice(entity.hlc).ifBlank { device }
         for (ordinal in explicit + reading.keys) {
             require(ordinal in 1..count)
             val fields = stamps.optJSONObject(ordinal.toString())
@@ -454,30 +461,59 @@ internal class SyncV3RoomModel(
             val readAt = stampTime(readStamp?.optString("hlc").orEmpty()).takeIf { readStamp != null }
                 ?: if (ordinal <= floor) floorAt else 0
             val cursorAt = if (ordinal == cursor) stampTime(p.optString("cursorHlc")) else 0
-            val state = reading[ordinal]?.let { JSONObject(it.toString()) }
+            val positionAt = maxOf(readAt, cursorAt)
+            val existing = reading[ordinal]
+            val state = existing?.let { JSONObject(it.toString()) }
                 ?: JSONObject().put("bookId", id).put("chapterIndex", ordinal)
-                .put("sourceDeviceId", entity.hlc.drop(19)).put("readingPositionContentHash", "")
-            if (maxOf(readAt, cursorAt) >= state.optLong("readingPositionChangedAt")) {
-                state.put("isRead", read).put("readingPositionChangedAt", maxOf(readAt, cursorAt))
-                    .put("readingPositionBytes", if (cursor == ordinal) p.getLong("currentOffsetBytes") else 0)
-                    .put("readingProgress", if (cursor == ordinal) p.getInt("currentProgressMicros") / 1_000_000.0 else if (read) 1.0 else 0.0)
+                    .put("isRead", false).put("readingProgress", 0.0)
+                    .put("readingPositionBytes", 0L).put("readingPositionContentHash", "")
+                    .put("readingPositionChangedAt", 0L).put("sourceDeviceId", defaultDevice)
+            val existingAt = state.optLong("readingPositionChangedAt")
+            if (existing == null || positionAt > existingAt ||
+                (positionAt == existingAt && (cursor == ordinal || state.optBoolean("isRead") != read))) {
+                val readDevice = when {
+                    cursor == ordinal && cursorAt >= readAt -> hlcDevice(p.optString("cursorHlc"))
+                    readStamp != null -> hlcDevice(readStamp.optString("hlc"))
+                    ordinal <= floor -> hlcDevice(p.optString("readMaxHlc"))
+                    else -> ""
+                }.ifBlank { state.optString("sourceDeviceId").ifBlank { defaultDevice } }
+                val bytes = if (cursor == ordinal) p.getLong("currentOffsetBytes").coerceAtLeast(0L)
+                    else if (existing != null && state.optBoolean("isRead") == read) state.optLong("readingPositionBytes").coerceAtLeast(0L)
+                    else 0L
+                val progress = if (cursor == ordinal) (p.getInt("currentProgressMicros") / 1_000_000.0).coerceIn(0.0, 1.0)
+                    else if (read) 1.0 else 0.0
+                state.put("isRead", read)
+                    .put("readingPositionChangedAt", positionAt)
+                    .put("readingPositionBytes", bytes)
+                    .put("readingProgress", progress)
+                    .put("sourceDeviceId", readDevice)
             }
-            val starAt = stampTime(starStamp?.optString("hlc").orEmpty())
-            if (starAt >= state.optLong("favoriteChangedAt")) {
-                state.put("favoriteSaved", ordinal in stars).put("favoriteChangedAt", starAt)
-                    .put("favoriteSortOrder", starAt)
+            if (starStamp != null || ordinal in stars) {
+                val starHlc = starStamp?.optString("hlc").orEmpty()
+                val starAt = stampTime(starHlc)
+                if (!state.has("favoriteSaved") || starAt >= state.optLong("favoriteChangedAt")) {
+                    val starDevice = hlcDevice(starHlc).ifBlank { defaultDevice }
+                    state.put("favoriteSaved", ordinal in stars)
+                        .put("favoriteChangedAt", starAt)
+                        .put("favoriteSortOrder", starAt)
+                        .put("favoriteSourceDeviceId", starDevice)
+                }
             }
+            val normalized = BookSync.mergeReading(null, state)
+            val canonical = BookSync.canonical(normalized)
             val article = db.v3Rows("SELECT articleId FROM imported_book_chapters WHERE bookId=? AND chapterIndex=?",
                 id, ordinal).singleOrNull()?.getString("articleId")
             SyncV2PhoneApply(db).upsert("imported_book_reading", listOf("bookId", "chapterIndex"),
-                JSONObject().put("bookId", id).put("chapterIndex", ordinal).put("stateJson", state.toString()))
+                JSONObject().put("bookId", id).put("chapterIndex", ordinal).put("stateJson", canonical))
             if (article != null) {
                 db.execSQL("""UPDATE phone_articles SET isRead=?,readingProgress=?,readingPositionBytes=?,readingPositionChangedAt=?
-                    WHERE articleId=? AND readingPositionChangedAt<=?""", arrayOf<Any?>(state.flag("isRead"),
-                    state.optDouble("readingProgress", 0.0), state.optLong("readingPositionBytes"), state.optLong("readingPositionChangedAt"),
-                    article, maxOf(floorAt, state.optLong("readingPositionChangedAt"))))
-                db.execSQL("UPDATE phone_articles SET favoriteSaved=?,favoriteChangedAt=? WHERE articleId=? AND favoriteChangedAt<=?",
-                    arrayOf<Any?>(state.flag("favoriteSaved"), state.optLong("favoriteChangedAt"), article, state.optLong("favoriteChangedAt")))
+                    WHERE articleId=? AND readingPositionChangedAt<=?""", arrayOf<Any?>(normalized.flag("isRead"),
+                    normalized.optDouble("readingProgress", 0.0), normalized.optLong("readingPositionBytes"), normalized.optLong("readingPositionChangedAt"),
+                    article, maxOf(floorAt, normalized.optLong("readingPositionChangedAt"))))
+                if (normalized.has("favoriteSaved")) {
+                    db.execSQL("UPDATE phone_articles SET favoriteSaved=?,favoriteChangedAt=?,favoriteSortOrder=? WHERE articleId=? AND favoriteChangedAt<=?",
+                        arrayOf<Any?>(normalized.flag("favoriteSaved"), normalized.optLong("favoriteChangedAt"), normalized.optLong("favoriteSortOrder"), article, normalized.optLong("favoriteChangedAt")))
+                }
             }
         }
         for (ordinal in deletions) db.execSQL("""UPDATE phone_articles SET deleted=1,deletedAt=? WHERE articleId IN

@@ -177,6 +177,42 @@ class BookReadingDeltaSyncTest {
         assertEquals("e".repeat(32),peer.requests.first().getJSONObject("knownRemote").getString("epoch"))
         assertEquals("f".repeat(32),s.readingPeer("watch")!!.remoteEpoch);assertEquals(1L,s.readingPeer("watch")!!.remoteSeq)
     }
+    @Test fun syncV3AppliedBookProgressConvergesWithB2ReadingCommitInOneRound()=runBlocking<Unit> {
+        val db=Room.inMemoryDatabaseBuilder(context,PhoneCompanionDatabase::class.java).allowMainThreadQueries().build().also{dbs+=it}
+        val s=ImportedBookStore(db,File(context.cacheDir,"delta-v3-${System.nanoTime()}"),null,"phone")
+        val book=JSONObject().put("bookId",id).put("fingerprint","a".repeat(64)).put("title","book").put("chapterCount",5)
+            .put("deletedChapters",JSONArray()).put("deletionClock",0).put("deleted",false).put("deletedAt",0).put("updatedAt",0).put("sourceDeviceId","phone")
+        db.bookDao().put(BookEntity(id,BookSync.canonical(book)))
+        s.readingSummary()
+
+        val keys=com.lightningstudio.watchrss.phone.syncv3.SyncV3Keys("11111111-2222-4333-8444-555555555555"){ByteArray(32)}
+        val model=com.lightningstudio.watchrss.phone.syncv3.SyncV3RoomModel(db,keys,"phone")
+        val hlc="0001735689600-0000-watch"
+        val starHlc="0001735689700-0000-watch"
+        val progress=JSONObject()
+            .put("bookId",id).put("currentOrdinal",2).put("currentOffsetBytes",128).put("currentProgressMicros",500_000)
+            .put("cursorHlc",hlc).put("readMaxOrdinal",1).put("readMaxHlc",hlc)
+            .put("extraRead",JSONArray()).put("unreadExceptions",JSONArray())
+            .put("starredOrdinals",JSONArray(listOf(3))).put("deletedOrdinals",JSONArray())
+            .put("ordinalStamps",JSONObject().put("3",JSONObject().put("starred",JSONObject().put("hlc",starHlc).put("v",1))))
+        model.apply(
+            com.lightningstudio.watchrss.phone.syncv3.SyncV3Entity(
+                com.lightningstudio.watchrss.phone.syncv3.SyncV3EntityKey("book_progress",id),"1",starHlc,progress
+            ),emptyMap(),emptyMap()
+        )
+
+        val watchOnly=state(index=4,clock=1_735_689_800L,source="watch")
+        val watchStarred=state(index=3,clock=0L,source="watch").put("isRead",false).put("readingProgress",0.0)
+            .put("readingPositionBytes",0L).put("readingPositionContentHash","")
+            .put("favoriteSaved",true).put("favoriteChangedAt",1_735_689_700L).put("favoriteSortOrder",1_735_689_700L).put("favoriteSourceDeviceId","watch")
+        val peer=Peer(listOf(watchOnly,watchStarred))
+
+        peer.client(s).sync()
+        assertEquals(1,peer.serial)
+        val saved=s.readingPeer("watch")!!
+        assertEquals(s.readingSummary().root,saved.root)
+        assertEquals(3L,s.readingSummary().count)
+    }
     @Test fun outOfBoundsSummaryWatermarksOrLocalEpochChangeCannotCommitOldPrefix()=runBlocking<Unit> {
         for(localSide in listOf(false,true)) {
             val s=store();val peer=Peer()

@@ -101,6 +101,15 @@ private data class LibraryResponseRead(
 internal fun isSessionOperationSafeForTransparentReplay(action: String): Boolean =
     action != BluetoothSyncProtocol.ACTION_CLEAR_LIBRARY && action != BluetoothSyncProtocol.ACTION_SYNC_LIBRARY && action != BluetoothSyncProtocol.ACTION_OPEN_PAIRING && action != "syncBooks" && action != "syncDomains"
 
+internal fun sessionReadInitialTimeoutMs(request: JSONObject): Long? {
+    if (request.optString("action") != "syncBooks") return null
+    val phase = request.optString("phase")
+    val finishingBody = phase == "body" &&
+        request.optInt("chunkCount", 0) > 0 &&
+        request.optInt("chunkIndex", -1) + 1 == request.optInt("chunkCount", 0)
+    return if (phase == "manifest" || finishingBody) PhoneBluetoothSyncClient.BOOK_MANIFEST_READ_TIMEOUT_MS else null
+}
+
 private class PreviewStreamStats {
     private var windowStartedAt = SystemClock.elapsedRealtime()
     private var sentFrames = 0
@@ -332,6 +341,11 @@ internal class PhoneSyncSession internal constructor(
         internal fun admitLegacyCommit(check: () -> Unit) {
             if (closed) throw B2Exception("STALE_EPOCH")
             check()
+        }
+
+        internal fun <T> withReadDeadlineBudget(initialMs: Long?, progressMs: Long = 30_000L, block: () -> T): T {
+            val deadline = (rawInput as? IpReadDeadline) ?: (ipSession?.inputStream as? IpReadDeadline)
+            return if (initialMs != null && deadline != null) deadline.withBudget(initialMs, progressMs, block) else block()
         }
 
         val isClosed: Boolean
@@ -917,7 +931,9 @@ class PhoneBluetoothSyncClient(
                 val transport = session.transport ?: error("持久同步连接已关闭")
                 val wireRequest = session.requestForExchange(request)
                 writeFrameLogged(transport.outputStream, sessionId, "sessionRequest", wireRequest)
-                val response = readFrameLogged(transport.inputStream, sessionId, "sessionResponse")
+                val response = transport.withReadDeadlineBudget(sessionReadInitialTimeoutMs(request)) {
+                    readFrameLogged(transport.inputStream, sessionId, "sessionResponse")
+                }
                 val guardedBook = transport.guardedLibrarySelected &&
                     action == "syncBooks" && transport.legacyResponseAdmission != null
                 if (guardedBook) transport.legacyResponseAdmission?.invoke()
@@ -1393,7 +1409,15 @@ class PhoneBluetoothSyncClient(
         )
         try {
             writeFrameLogged(ipSession.outputStream, sessionId, "request", request)
-            val response = readFrameLogged(ipSession.inputStream, sessionId, "response")
+            val initialTimeoutMs = sessionReadInitialTimeoutMs(request)
+            val deadline = ipSession.inputStream as? IpReadDeadline
+            val response = if (initialTimeoutMs != null && deadline != null) {
+                deadline.withBudget(initialTimeoutMs, progressMs = 30_000L) {
+                    readFrameLogged(ipSession.inputStream, sessionId, "response")
+                }
+            } else {
+                readFrameLogged(ipSession.inputStream, sessionId, "response")
+            }
             if (request.optString("action") == BluetoothSyncProtocol.ACTION_CLEAR_LIBRARY) requireWatchLibraryCleared(response)
             writeResponseAck(ipSession.outputStream, sessionId, success = true, applied = true)
             debugLog.appendEvent(
@@ -3635,6 +3659,8 @@ class PhoneBluetoothSyncClient(
         // A delta request can force the watch to rebuild a cold, full inventory.
         // The first byte has a generation deadline; subsequent bytes use the usual idle timeout.
         private const val MANIFEST_PREPARATION_TIMEOUT_MS = 180_000L
+        // Large book libraries (~40 books) can take >30s for the watch to process manifest/final body frames.
+        internal const val BOOK_MANIFEST_READ_TIMEOUT_MS = 60_000L
         private const val PREVIEW_MIN_FRAME_INTERVAL_MS = 32L
         private const val TAG = "WatchRSS_BtSyncClient"
         private const val PHASE_COMPLETE = "complete"

@@ -23,23 +23,63 @@ internal class BookReadingJournal(private val db:PhoneCompanionDatabase) {
             dao.putMeta(meta)
         }
         if(!meta.initialized) {
-            for(row in db.bookDao().reading())record(JSONObject(row.stateJson))
+            for(row in db.bookDao().reading())record(JSONObject(row.stateJson), verifyHash = true)
+            db.openHelper.writableDatabase.execSQL("DELETE FROM book_reading_row_dirty")
             db.openHelper.writableDatabase.execSQL("INSERT OR IGNORE INTO book_reading_dirty SELECT articleId,1 FROM imported_book_chapters")
             dao.putMeta(requireNotNull(dao.meta()).copy(initialized=true))
+        } else {
+            syncDirectWrites()
         }
         if(dao.registration()==null)dao.putRegistration(BookCaptureMetaEntity())
     }
-    suspend fun record(value:JSONObject):Boolean {
+    private fun cleanRowDirty(id: String, index: Int) {
+        db.openHelper.writableDatabase.execSQL(
+            "DELETE FROM book_reading_row_dirty WHERE bookId=? AND chapterIndex=?",
+            arrayOf<Any>(id, index)
+        )
+    }
+    private suspend fun syncDirectWrites() {
+        val sql = db.openHelper.writableDatabase
+        while (true) {
+            val dirty = sql.query("SELECT bookId,chapterIndex FROM book_reading_row_dirty ORDER BY bookId,chapterIndex LIMIT 100").use { c ->
+                buildList { while (c.moveToNext()) add(c.getString(0) to c.getInt(1)) }
+            }
+            if (dirty.isEmpty()) break
+            for ((id, index) in dirty) {
+                val row = db.bookDao().reading(id, index)
+                if (row != null) {
+                    record(JSONObject(row.stateJson), verifyHash = true)
+                } else {
+                    if (dao.version(id, index) != null) {
+                        dao.deleteVersion(id, index)
+                        dao.dirtyHash(BookReadingHashDirtyEntity(id))
+                        val meta = requireNotNull(dao.meta())
+                        if (meta.root.isNotEmpty()) dao.putMeta(meta.copy(root = ""))
+                    }
+                    cleanRowDirty(id, index)
+                }
+            }
+        }
+        if (dao.dirtyHashes().isNotEmpty()) {
+            val meta = requireNotNull(dao.meta())
+            if (meta.root.isNotEmpty()) dao.putMeta(meta.copy(root = ""))
+        }
+    }
+    suspend fun record(value:JSONObject, verifyHash:Boolean=false):Boolean {
         val normalized=BookSync.mergeReading(null,value)
         val id=normalized.getString("bookId");val index=normalized.getInt("chapterIndex")
         val canonical=BookSync.canonical(normalized)
         val previous=db.bookDao().reading(id,index)
         // Identical semantic JSON needs no hash at all.
-        if(previous?.stateJson==canonical && dao.version(id,index)!=null)return false
+        if(!verifyHash && previous?.stateJson==canonical && dao.version(id,index)!=null) {
+            cleanRowDirty(id, index)
+            return false
+        }
         val leaf=BookReadingHash.leaf(normalized);leafHashes++
         val old=dao.version(id,index)
         if(old?.hash==leaf) {
             if(previous?.stateJson!=canonical)db.bookDao().putReading(BookReadingEntity(id,index,canonical))
+            cleanRowDirty(id, index)
             return false
         }
         val meta=requireNotNull(dao.meta());check(meta.seq<BookReadingHash.MAX){"阅读增量日志已满"}
@@ -49,14 +89,20 @@ internal class BookReadingJournal(private val db:PhoneCompanionDatabase) {
         dao.append(BookReadingJournalEntity(seq,id,index,canonical))
         dao.dirtyHash(BookReadingHashDirtyEntity(id))
         dao.putMeta(meta.copy(seq=seq,root=""))
+        cleanRowDirty(id, index)
         return true
     }
     suspend fun summary():BookReadingSummary {
+        syncDirectWrites()
         var meta=requireNotNull(dao.meta())
         if(meta.root.isEmpty()) {
             for(id in dao.dirtyHashes()) {
                 val leaves=dao.leaves(id)
-                dao.putRoot(BookReadingRootEntity(id,BookReadingHash.book(id,leaves.map{it.chapterIndex to it.hash}),leaves.size.toLong()));bookHashes++
+                if(leaves.isEmpty()) {
+                    dao.deleteRoot(id)
+                } else {
+                    dao.putRoot(BookReadingRootEntity(id,BookReadingHash.book(id,leaves.map{it.chapterIndex to it.hash}),leaves.size.toLong()));bookHashes++
+                }
                 dao.cleanHash(id)
             }
             val roots=dao.roots();val root=BookReadingHash.root(roots);rootHashes++
@@ -77,7 +123,8 @@ internal class BookReadingJournal(private val db:PhoneCompanionDatabase) {
             remote.epoch,if(old?.remoteEpoch==remote.epoch)maxOf(old.remoteSeq,remote.seq)else remote.seq,root))
     }
     suspend fun clear() {
-        for(table in listOf("book_reading_meta","book_reading_versions","book_reading_journal","book_reading_roots","book_reading_hash_dirty","book_reading_dirty","book_reading_peers","book_capture_meta"))
+        install()
+        for(table in listOf("book_reading_meta","book_reading_versions","book_reading_journal","book_reading_roots","book_reading_hash_dirty","book_reading_row_dirty","book_reading_dirty","book_reading_peers","book_capture_meta"))
             db.openHelper.writableDatabase.execSQL("DELETE FROM $table")
     }
 }

@@ -48,7 +48,7 @@ internal class BookReadingDeltaSync(
             val start=System.nanoTime();val hashes=store.readingHashCounts
             val local=store.readingSummary()
             trace("reading-summary:round=$round:ms=${(System.nanoTime()-start)/1_000_000}:hashes=${store.readingHashCounts.zip(hashes).sumOf{it.first-it.second}}")
-            val p=store.readingPeer(peer)?.takeIf{it.localEpoch==local.epoch}
+            val p=if(round==0) store.readingPeer(peer)?.takeIf{it.localEpoch==local.epoch} else null
             val summary=exchange(request("readingSummary").put("summary",local.json())
                 .put("knownRemote",p?.let{JSONObject().put("epoch",it.remoteEpoch).put("seq",it.remoteSeq)}?:JSONObject.NULL)
                 .put("ackedLocalSeq",p?.localSeq?.takeIf{it<=local.seq}?:0L))

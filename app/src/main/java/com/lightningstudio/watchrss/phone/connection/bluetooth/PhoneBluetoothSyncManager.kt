@@ -2950,6 +2950,7 @@ internal fun watchDebugLogForegroundRestricted(response: JSONObject): Boolean {
 
 internal fun watchBluetoothFailureMessage(response: JSONObject): String {
     val code = response.optString("error").ifBlank { response.optString("errorCode") }
+    android.util.Log.e("WatchRSSBluetooth", "watchBluetoothFailureMessage code=$code fatal=${response.optBoolean("fatalSession", false)} msg=${response.optString("message")}")
     if (response.optBoolean("fatalSession", false) || code == "library_exchange_failed") {
         return "手表资料库同步失败，可直接点“同步”重试。"
     }

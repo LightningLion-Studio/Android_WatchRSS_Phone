@@ -131,6 +131,15 @@ internal object ConditionalBodyFile {
                     if(actual==null && useHardLink) {
                         try{Files.createLink(target.toPath(),local.toPath())}
                         catch(_:FileAlreadyExistsException){val raced=digest(target);if(raced!=expected)conflict(target,expected,raced,incoming)}
+                        catch(_:java.nio.file.AccessDeniedException){
+                            // Android SELinux denies link(2) in app data; both process and OS file locks are held.
+                            val raced=digest(target);if(raced!=null&&raced!=expected)conflict(target,expected,raced,incoming)
+                            Files.move(local.toPath(),target.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
+                        }
+                        catch(_:UnsupportedOperationException){
+                            val raced=digest(target);if(raced!=null&&raced!=expected)conflict(target,expected,raced,incoming)
+                            Files.move(local.toPath(),target.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
+                        }
                     } else Files.move(local.toPath(),target.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
                     if (installed != null) onPublish?.invoke(installed)
                     syncDirectory(target.parentFile!!)
@@ -145,6 +154,20 @@ internal object ConditionalBodyFile {
             true
         } catch (_: FileAlreadyExistsException) {
             false
+        } catch (_: java.nio.file.AccessDeniedException) {
+            try {
+                Files.copy(staged.toPath(), target.toPath())
+                true
+            } catch (_: FileAlreadyExistsException) {
+                false
+            }
+        } catch (_: UnsupportedOperationException) {
+            try {
+                Files.copy(staged.toPath(), target.toPath())
+                true
+            } catch (_: FileAlreadyExistsException) {
+                false
+            }
         }
     }
 

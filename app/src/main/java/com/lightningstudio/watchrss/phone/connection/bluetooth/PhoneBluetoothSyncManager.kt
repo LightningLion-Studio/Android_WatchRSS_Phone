@@ -1368,7 +1368,8 @@ class PhoneBluetoothSyncManager(
                         conflictMergeResolutions).also(onLocalApplied)
                 }
             } catch (failure: java.io.IOException) {
-                throw IllegalArgumentException("保存同步正文检查点失败", failure)
+                android.util.Log.e("WatchRSSBluetooth", "checkpoint.apply IOException articleId=${payload.article.articleId} bodyHash=${payload.bodyHash} bytes=${payload.bodyByteCount}", failure)
+                throw IllegalArgumentException("保存同步正文检查点失败(${failure.javaClass.simpleName}: ${failure.message})", failure)
             }
         }
         val checkpointExchange = checkpoint?.let { cache ->
@@ -1379,7 +1380,8 @@ class PhoneBluetoothSyncManager(
                             if (apply) applyCheckpoint(payload) else cache.stage(payload)
                         }
                     } catch (failure: java.io.IOException) {
-                        throw IllegalArgumentException("保存同步正文检查点失败", failure)
+                        android.util.Log.e("WatchRSSBluetooth", "checkpoint.stage IOException apply=$apply", failure)
+                        throw IllegalArgumentException("保存同步正文检查点失败(${failure.javaClass.simpleName}: ${failure.message})", failure)
                     }
                 }
             }, isApplied = cache::isApplied)

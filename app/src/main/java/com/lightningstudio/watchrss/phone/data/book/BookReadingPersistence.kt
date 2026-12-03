@@ -26,9 +26,10 @@ data class BookCaptureMetaEntity(@PrimaryKey val id:Int=1,val registrationRevisi
     @Query("SELECT * FROM book_reading_versions WHERE bookId=:id AND chapterIndex=:index") suspend fun version(id:String,index:Int):BookReadingVersionEntity?
     @Insert(onConflict=OnConflictStrategy.REPLACE) suspend fun putVersion(row:BookReadingVersionEntity)
     @Query("DELETE FROM book_reading_versions WHERE bookId=:id AND chapterIndex=:index") suspend fun deleteVersion(id:String,index:Int)
+    @Query("DELETE FROM book_reading_journal WHERE bookId=:id AND chapterIndex=:index") suspend fun deleteJournal(id:String,index:Int)
     @Insert suspend fun append(row:BookReadingJournalEntity)
     @Query("SELECT seq,bookId,chapterIndex," + SMALL_BOOK_JSON + " FROM book_reading_journal WHERE seq IN " +
-        "(SELECT MAX(seq) FROM book_reading_journal WHERE seq>:from AND seq<=:to GROUP BY bookId,chapterIndex) ORDER BY seq")
+        "(SELECT MAX(j.seq) FROM book_reading_journal j INNER JOIN book_reading_versions v ON v.bookId=j.bookId AND v.chapterIndex=j.chapterIndex WHERE j.seq>:from AND j.seq<=:to GROUP BY j.bookId,j.chapterIndex) ORDER BY seq")
     suspend fun entryHeaders(from: Long, to: Long): List<BookReadingJournalEntity>
     @Query("SELECT substr(stateJson,:offset,65536) FROM book_reading_journal WHERE seq=:seq")
     suspend fun entryJsonSlice(seq: Long, offset: Int): String
@@ -83,7 +84,7 @@ object BookReadingSchema {
             it.getLong(0)
         }
 
-    private const val INTERACTED_REPAIR_VERSION = 1
+    private const val INTERACTED_REPAIR_VERSION = 2
 
     private fun hasObject(db: SupportSQLiteDatabase, type: String, name: String): Boolean =
         db.query("SELECT 1 FROM sqlite_master WHERE type=? AND name=? LIMIT 1", arrayOf(type, name)).use { it.moveToFirst() }
@@ -116,6 +117,8 @@ object BookReadingSchema {
             db.execSQL("""INSERT OR IGNORE INTO book_reading_hash_dirty(bookId)
                 SELECT bookId FROM book_reading_roots
                 WHERE bookId NOT IN (SELECT DISTINCT bookId FROM imported_book_reading)""")
+            db.execSQL("""DELETE FROM book_reading_journal
+                WHERE NOT EXISTS (SELECT 1 FROM book_reading_versions v WHERE v.bookId=book_reading_journal.bookId AND v.chapterIndex=book_reading_journal.chapterIndex)""")
         }
         if (currentRepairVersion < INTERACTED_REPAIR_VERSION) {
             db.execSQL(

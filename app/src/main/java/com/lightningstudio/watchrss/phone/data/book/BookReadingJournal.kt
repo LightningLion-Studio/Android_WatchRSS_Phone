@@ -53,6 +53,7 @@ internal class BookReadingJournal(private val db:PhoneCompanionDatabase) {
             val meta = requireNotNull(dao.meta())
             if (meta.root.isNotEmpty()) dao.putMeta(meta.copy(root = ""))
         }
+        dao.deleteJournal(id, index)
         cleanRowDirty(id, index)
         return existedInTable || existedInVersions
     }

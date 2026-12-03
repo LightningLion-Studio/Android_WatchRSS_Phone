@@ -95,8 +95,8 @@ internal class BookReadingDeltaSync(
                     after=next;sentCount+=entries.size
                 } while(at<outgoing.size || more)
             }
-            trace("reading-window:round=$round:equal=$equal:sent=$sentCount:received=$receivedCount")
             val merged=store.readingSummary()
+            trace("reading-window:round=$round:equal=$equal:sent=$sentCount:received=$receivedCount:localCount=${local.count}:remoteCount=${remote.count}:mergedCount=${merged.count}:localRoot=${local.root.take(8)}:remoteRoot=${remote.root.take(8)}:mergedRoot=${merged.root.take(8)}")
             check(merged.epoch==local.epoch){"本机阅读日志已重建，请重试同步"}
             val commit=request("readingCommit").put("windowId",window).put("receivedSeq",remote.seq).put("sentSeq",local.seq).put("mergedRoot",merged.root)
             val result=appliedExchange(commit) { response ->

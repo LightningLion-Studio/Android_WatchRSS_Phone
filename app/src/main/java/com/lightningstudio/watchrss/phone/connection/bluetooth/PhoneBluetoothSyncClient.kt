@@ -3690,12 +3690,12 @@ class PhoneBluetoothSyncClient(
     companion object {
         // A delta request can force the watch to rebuild a cold, full inventory.
         // The first byte has a generation deadline; subsequent bytes use the usual idle timeout.
-        private const val MANIFEST_PREPARATION_TIMEOUT_MS = 180_000L
+        private const val MANIFEST_PREPARATION_TIMEOUT_MS = 300_000L
         // Large book libraries (~40 books) can take >30s for the watch to process manifest/final body frames.
         internal const val BOOK_MANIFEST_READ_TIMEOUT_MS = 60_000L
         // Watch may need >30s to parse/commit a library article batch or prepare the library response.
         internal const val LIBRARY_BATCH_ACK_READ_TIMEOUT_MS = 120_000L
-        internal const val LIBRARY_RESPONSE_READ_TIMEOUT_MS = 120_000L
+        internal const val LIBRARY_RESPONSE_READ_TIMEOUT_MS = 300_000L
         internal const val DEFAULT_READ_PROGRESS_TIMEOUT_MS = 30_000L
         private const val PREVIEW_MIN_FRAME_INTERVAL_MS = 32L
         private const val TAG = "WatchRSS_BtSyncClient"

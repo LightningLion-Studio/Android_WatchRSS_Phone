@@ -33,6 +33,30 @@ class WatchSBookTest {
         assertEquals(body.size, offer.getInt("totalBytes"))
         assertEquals(offer.getString("version"), WatchSBookWire.sha(body))
         assertArrayEquals(unhex(chunk.getString("wireHex")), WatchSBookWire.chunk(id, 0, body))
+        val toc = fixture.getJSONObject("tocChunk")
+        val tocBytes = unhex(toc.getString("bodyHex"))
+        assertEquals(tocBytes.size, offer.getInt("tocBytes"))
+        assertEquals(WatchSBookWire.sha(tocBytes), offer.getString("tocSha256"))
+        assertEquals("toc", fixture.getJSONObject("tocReq").getString("part"))
+        assertEquals(tocBytes.size, fixture.getJSONObject("tocAck").getInt("next"))
+        assertArrayEquals(unhex(toc.getString("wireHex")), WatchSBookWire.chunk(id, 0, tocBytes, "toc"))
+        val header = fixture.getJSONArray("chunkHeaderBoundaries")
+        repeat(header.length()) { index ->
+            val vector = header.getJSONObject(index)
+            val line = vector.getString("header")
+            assertEquals(vector.getBoolean("valid"),
+                line.toByteArray().size <= WatchSBookWire.MAX_CHUNK_HEADER_BYTES && line.none(Char::isWhitespace))
+        }
+        val lengths = fixture.getJSONArray("chunkLengthBoundaries")
+        repeat(lengths.length()) { index ->
+            val vector = lengths.getJSONObject(index)
+            assertEquals(vector.getBoolean("valid"),
+                WatchSBookWire.chunkLength(vector.getInt("total"), vector.getInt("offset")) == vector.getInt("bytes"))
+        }
+        val payload = byteArrayOf(120)
+        val padding = WatchSBookWire.MAX_CHUNK_HEADER_BYTES - WatchSBookWire.chunk(id, 0, payload).indexOf(10)
+        assertEquals(512, WatchSBookWire.chunk(id + "x".repeat(padding), 0, payload).indexOf(10))
+        assertTrue(runCatching { WatchSBookWire.chunk(id + "x".repeat(padding + 1), 0, payload) }.isFailure)
         val ack = WatchSBookWire.parse(WatchSBookWire.json(fixture.getJSONObject("chunkAck")))
         assertEquals(id, ack.getString("transferId"))
         assertEquals(body.size, ack.getInt("next"))
@@ -106,6 +130,31 @@ class WatchSBookTest {
         } finally { directory.deleteRecursively() }
     }
 
+    @Test fun commitReplayCompletesBeforeAnyChunkAcknowledgmentAndRadioFailuresAreExplicit() = runBlocking {
+        val directory = java.nio.file.Files.createTempDirectory("watch-book-commit").toFile()
+        try {
+            val snapshot = sample(directory, "test", 1, "书")
+            val transfer = WatchSBookTransfer(snapshot) { 0L }
+            val commit = JSONObject().put("type", "commit").put("transferId", snapshot.offer.getString("transferId"))
+                .put("version", snapshot.offer.getString("version")).put("status", "ok")
+            val accepted = checkNotNull(transfer.prepareTerminal(commit))
+            assertEquals(BookSendPhase.WAITING, transfer.status.value.phase)
+            accepted()
+            transfer.exchange(commit)
+            assertEquals(BookSendStatus(BookSendPhase.DONE, 100), transfer.status.value)
+            val radio = WatchSBookTransfer(snapshot) { 0L }
+            repeat(4) { radio.advertisingFailed() }
+            radio.advertisingStarted()
+            repeat(4) { radio.advertisingFailed() }
+            assertEquals(BookSendPhase.WAITING, radio.status.value.phase)
+            radio.advertisingFailed()
+            assertEquals("无法开始蓝牙广播", radio.status.value.reason)
+            val disabled = WatchSBookTransfer(snapshot) { 0L }
+            disabled.bluetoothDisabled()
+            assertEquals("手机蓝牙已关闭", disabled.status.value.reason)
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test(timeout = 180_000)
     fun joint() {
         runBlocking {
@@ -140,6 +189,7 @@ class WatchSBookTest {
         private var fault = ""
         private var faultUsed = false
         private var previous: ByteArray? = null
+        private var previousPart = ""
 
         suspend fun run() {
             while (true) {
@@ -157,6 +207,7 @@ class WatchSBookTest {
                             tell("ok", true)
                         }
                         "faultUsed" -> tell("ok", faultUsed)
+                        "phoneFailure" -> tell("ok", transfer?.status?.value?.reason.orEmpty())
                         "connect" -> {
                             check(endpoint == null)
                             mtu = 23
@@ -180,7 +231,7 @@ class WatchSBookTest {
             val message = receiver.accept(frame) ?: return
             val bytes = message.message
             val request = bytes?.let(WatchSBookWire::parse)
-            if (!faultUsed && request?.optString("type") == fault && fault in setOf("chunkAck", "commit")) cut()
+            if (!faultUsed && request?.optString("type") == fault && fault in setOf("chunkAck", "commit") && request.optString("part") != "toc") cut()
             packet(WatchSBleFrames.encode(message.ack))
             if (request == null) return
             val type = request.optString("type")
@@ -189,8 +240,10 @@ class WatchSBookTest {
             val reply = ep.exchange(frame.id, attMtu, bytes)
             if (!faultUsed && type == fault && type == "chunkReq" && offset > 0) cut()
             val transmit = if (type == "chunkReq") {
-                val duplicate = previous
+                val part = request.optString("part", "body")
+                val duplicate = previous.takeIf { previousPart == part }
                 previous = checkNotNull(reply.bytes)
+                previousPart = part
                 if (!faultUsed && fault == "duplicate" && duplicate != null) {
                     faultUsed = true
                     reply.copy(bytes = duplicate)
@@ -245,18 +298,20 @@ class WatchSBookTest {
             val chapters = JSONArray()
             body.outputStream().buffered().use { out ->
                 repeat(count) { index ->
-                    val text = if (count == 1) token.repeat(99_000) + "\n" + token.repeat(1000)
+                    val text = if (count > 20) token else if (count == 1) token.repeat(99_000) + "\n" + token.repeat(1000)
                         else token.repeat(5000) + "\n"
                     val segments = splitBookChapter(StringReader(text), out)
                     chapters.put(JSONObject().put("index", index).put("title", "第 $index 章")
                         .put("bytes", segments.sum()).put("segments", JSONArray(segments)))
                 }
             }
+            val toc = File.createTempFile("toc-", ".json", directory).apply { writeText(chapters.toString()) }
             val offer = JSONObject().put("type", "offer").put("transferId", UUID.randomUUID().toString())
                 .put("bookId", id).put("version", WatchSBookWire.sha(body.readBytes())).put("title", id)
-                .put("chapters", chapters).put("totalBytes", body.length())
+                .put("chapterCount", count).put("tocBytes", toc.length()).put("tocSha256", WatchSBookWire.sha(toc.readBytes()))
+                .put("totalBytes", body.length())
                 .put("chunkBytes", WatchSBookWire.CHUNK_BYTES).put("phoneName", "测试手机")
-            return WatchSBookSnapshot(id, offer, body)
+            return WatchSBookSnapshot(id, offer, body, toc)
         }
     }
 }

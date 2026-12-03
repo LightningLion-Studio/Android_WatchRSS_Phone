@@ -96,7 +96,7 @@ internal fun WatchSBookPicker(controller: WatchSBookController, close: () -> Uni
                                     } catch (_: Exception) {
                                         error = "无法准备这本书"
                                     } finally {
-                                        snapshot?.body?.delete()
+                                        snapshot?.close()
                                         preparing = false
                                     }
                                 }
@@ -130,6 +130,7 @@ internal fun WatchSBookSendSheet(transfer: WatchSBookTransfer, finish: () -> Uni
             Text("发送到 Watch S", style = MaterialTheme.typography.titleLarge)
             Text("《${transfer.title}》")
             Text(line)
+            if (status.phase == BookSendPhase.RECONNECTING) Text("请在手表打开「蓝牙收书」")
             status.reason?.let { Text(it) }
             if (status.phase == BookSendPhase.SENDING || status.phase == BookSendPhase.RECONNECTING) {
                 LinearProgressIndicator(progress = { status.percent / 100f }, modifier = Modifier.fillMaxWidth())

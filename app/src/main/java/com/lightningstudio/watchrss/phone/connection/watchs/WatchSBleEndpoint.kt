@@ -23,6 +23,12 @@ internal class WatchSBleEndpoint(
     fun canSend(): Boolean = alive() && (rejected || pending != null || bindings.ui.value.watch?.id == id)
     fun pendingRemaining(request: WatchSBleBindings.Request) = bindings.remaining(request)
 
+    fun prepareTerminal(bytes: ByteArray): (() -> Unit)? {
+        if (!helloComplete || rejected || pending != null || !canSend()) return null
+        val message = WatchSBookWire.parse(bytes)
+        return transfer()?.prepareTerminal(message)
+    }
+
     suspend fun exchange(requestId: Long, attMtu: Int, bytes: ByteArray): Reply {
         val message = WatchSBookWire.parse(bytes)
         if (id == null) {

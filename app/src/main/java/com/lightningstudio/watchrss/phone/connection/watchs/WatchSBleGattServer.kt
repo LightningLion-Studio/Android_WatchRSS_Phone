@@ -171,9 +171,9 @@ internal class WatchSBleGattServer(
         }
     }
 
-    fun radioAvailable(): Boolean = runCatching {
-        context.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
-    }.getOrDefault(false)
+    fun radioAvailable(): Boolean? = runCatching {
+        context.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled
+    }.getOrNull()
 
     suspend fun start(): Boolean {
         if (!enabled()) return false
@@ -206,8 +206,16 @@ internal class WatchSBleGattServer(
             while (currentCoroutineContext().isActive && enabled()) {
                 val frame = withTimeout(IDLE_MS) { receive(link, mtu) }
                 val accepted = receiver.accept(frame) ?: continue
-                notify(link, WatchSBleFrames.encode(accepted.ack))
-                val message = accepted.message ?: continue
+                val message = accepted.message
+                val terminal = message?.let(endpoint::prepareTerminal)
+                try {
+                    notify(link, WatchSBleFrames.encode(accepted.ack))
+                } finally {
+                    // A central can disconnect immediately after receiving its ACK, before the
+                    // native notification callback resumes this coroutine.
+                    terminal?.invoke()
+                }
+                if (message == null || terminal != null) continue
                 val reply = endpoint.exchange(frame.id, link.mtu, message)
                 if (reply.bytes != null) sendReply(link, endpoint, receiver, frame.id, responseId++, mtu, reply)
                 if (reply.disconnect) break

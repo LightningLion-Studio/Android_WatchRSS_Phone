@@ -76,8 +76,16 @@ internal class WatchSBookController(context: Context, val source: WatchSBookSour
                     WatchSBleGattServer(app, this, ::needed) { alive ->
                         WatchSBleEndpoint(bindings, { selected.value }, alive)
                     }.use { server ->
-                        if (server.start()) {
-                            while (isActive && needed() && server.radioAvailable()) delay(500)
+                        if (server.radioAvailable() == false) {
+                            selected.value?.bluetoothDisabled()
+                        } else if (server.start()) {
+                            selected.value?.advertisingStarted()
+                            while (isActive && needed() && server.radioAvailable() != false) delay(500)
+                            if (isActive && needed() && server.radioAvailable() == false) selected.value?.bluetoothDisabled()
+                        } else if (server.radioAvailable() == false) {
+                            selected.value?.bluetoothDisabled()
+                        } else {
+                            selected.value?.advertisingFailed()
                         }
                     }
                     delay(500)

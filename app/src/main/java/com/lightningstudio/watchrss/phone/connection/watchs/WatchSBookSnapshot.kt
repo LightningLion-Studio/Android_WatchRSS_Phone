@@ -17,7 +17,12 @@ import java.security.MessageDigest
 import java.util.UUID
 
 internal data class WatchSBookChoice(val id: String, val title: String, val chapters: Int, val bytes: Long)
-internal data class WatchSBookSnapshot(val title: String, val offer: JSONObject, val body: File)
+internal data class WatchSBookSnapshot(val title: String, val offer: JSONObject, val body: File, val toc: File) {
+    fun close() {
+        body.delete()
+        toc.delete()
+    }
+}
 
 internal class WatchSBookSource(private val books: ImportedBookStore, private val cache: File) {
     suspend fun choices(): List<WatchSBookChoice> = withContext(Dispatchers.IO) {
@@ -44,36 +49,47 @@ internal class WatchSBookSource(private val books: ImportedBookStore, private va
         val (state, original) = books.availableBookForWatchS(id) ?: error("本机书籍暂不可用")
         val deleted = BookSync.deletions(state)
         val digest = MessageDigest.getInstance("SHA-256")
-        val chapters = JSONArray()
+        val tocDigest = MessageDigest.getInstance("SHA-256")
+        var chapterCount = 0
         val body = File.createTempFile("body-", ".txt", cache.also { it.mkdirs() })
+        var tocFile: File? = null
         try {
-            body.outputStream().use { file ->
-                DigestOutputStream(file, digest).buffered().use { out ->
+            val toc = File.createTempFile("toc-", ".json", cache)
+            tocFile = toc
+            DigestOutputStream(toc.outputStream(), tocDigest).bufferedWriter(Charsets.UTF_8).use { indexOut ->
+                indexOut.write("[")
+                DigestOutputStream(body.outputStream(), digest).buffered().use { out ->
                     scratch { directory ->
                         BinaryBookPackage.read(original, directory, { work.ensureActive() }, {}) { _, index, chapter ->
                             if (index !in deleted) {
                                 val segments = chapter.text.reader(Charsets.UTF_8).buffered().use { splitBookChapter(it, out) }
-                                chapters.put(JSONObject().put("index", chapters.length()).put("title", chapter.title)
-                                    .put("bytes", segments.sum()).put("segments", JSONArray(segments)))
+                                if (chapterCount > 0) indexOut.write(",")
+                                indexOut.write(JSONObject().put("index", chapterCount++).put("title", chapter.title.bookTitle())
+                                    .put("bytes", segments.sum()).put("segments", JSONArray(segments)).toString())
                             }
                         }
                     }
                 }
+                indexOut.write("]")
             }
-            require(body.length() <= Int.MAX_VALUE && chapters.length() > 0)
+            require(body.length() <= Int.MAX_VALUE && toc.length() <= Int.MAX_VALUE && chapterCount > 0)
             val title = state.getString("title")
             val offer = JSONObject().put("type", "offer").put("transferId", UUID.randomUUID().toString())
                 .put("bookId", books.watchSBookId(id)).put("version", WatchSBookWire.hex(digest.digest())).put("title", title)
-                .put("chapters", chapters).put("totalBytes", body.length().toInt())
+                .put("chapterCount", chapterCount).put("tocBytes", toc.length().toInt())
+                .put("tocSha256", WatchSBookWire.hex(tocDigest.digest())).put("totalBytes", body.length().toInt())
                 .put("chunkBytes", WatchSBookWire.CHUNK_BYTES).put("phoneName", phoneName)
             state.optString("author").takeIf(String::isNotBlank)?.let { offer.put("author", it) }
             WatchSBookWire.json(offer)
-            WatchSBookSnapshot(title, offer, body)
+            WatchSBookSnapshot(title, offer, body, toc)
         } catch (error: Throwable) {
             body.delete()
+            tocFile?.delete()
             throw error
         }
     }
+
+    private fun String.bookTitle(): String = substring(0, offsetByCodePoints(0, minOf(1000, codePointCount(0, length))))
 
     private suspend fun <T> scratch(block: suspend (File) -> T): T {
         val directory = java.nio.file.Files.createTempDirectory(cache.also { it.mkdirs() }.toPath(), "read-").toFile()

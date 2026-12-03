@@ -53,7 +53,10 @@ class WatchSBookSourceTest {
             assertEquals(first.toByteArray().size.toLong(), list.getValue("甲").bytes)
             assertEquals(second, b.body.readText())
             assertEquals(WatchSBookWire.sha(a.body.readBytes()), a.offer.getString("version"))
-            assertEquals(2, epub.offer.getJSONArray("chapters").length())
+            assertEquals(2, epub.offer.getInt("chapterCount"))
+            assertEquals(2, org.json.JSONArray(epub.toc.readText()).length())
+            assertEquals(WatchSBookWire.sha(epub.toc.readBytes()), epub.offer.getString("tocSha256"))
+            assertTrue(!epub.offer.has("chapters"))
             val plain = epub.body.readText()
             assertTrue(plain.contains("第一章正文") && plain.contains("第二章正文") && !plain.contains("<p>"))
             val replacedArticle = db.bookDao().chapters(list.getValue("甲").id).single().articleId

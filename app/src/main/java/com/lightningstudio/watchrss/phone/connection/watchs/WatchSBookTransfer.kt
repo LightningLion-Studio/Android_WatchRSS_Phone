@@ -22,22 +22,28 @@ internal class WatchSBookTransfer(
     val title get() = snapshot.title
     private val id = snapshot.offer.getString("transferId")
     private val version = snapshot.offer.getString("version")
+    private val tocTotal = snapshot.offer.getInt("tocBytes")
     private val total = snapshot.offer.getInt("totalBytes")
     private val current = MutableStateFlow(BookSendStatus(BookSendPhase.WAITING))
     val status = current.asStateFlow()
     private var next = 0
     private var requested = -1
+    private var tocNext: Int? = null
+    private var tocRequested = -1
     private var accepted = false
     private var cancelled = false
     private var recorded: String? = null
     private var everAccepted = false
     private var searches = 0
+    private var advertisingFailures = 0
     private val disconnects = ArrayDeque<Long>()
 
     fun connected() {
         searches = 0
         accepted = false
         requested = -1
+        tocNext = null
+        tocRequested = -1
     }
 
     fun disconnected() {
@@ -53,6 +59,16 @@ internal class WatchSBookTransfer(
 
     fun attemptFailed() {
         if (!status.value.finished && ++searches >= 3) fail("蓝牙连接失败")
+    }
+
+    fun advertisingStarted() { advertisingFailures = 0 }
+
+    fun advertisingFailed() {
+        if (!status.value.finished && ++advertisingFailures >= 5) fail("无法开始蓝牙广播")
+    }
+
+    fun bluetoothDisabled() {
+        if (!status.value.finished) fail("手机蓝牙已关闭")
     }
 
     fun cancel() {
@@ -72,11 +88,11 @@ internal class WatchSBookTransfer(
             return WatchSBookWire.json(snapshot.offer)
         }
         if (message.optString("transferId") != id) return if (type == "chunkReq") response("cancel", "invalid_transfer") else null
-        if (type == "commit") { commit(message); return null }
+        if (type == "commit") { prepareCommit(message)?.invoke(); return null }
         if (cancelled || status.value.finished) return if (type == "chunkReq") response("cancel", "phone_cancelled") else null
         return when (type) {
             "offerReply" -> { offerReply(message); null }
-            "chunkReq" -> chunk(message.getInt("offset"))
+            "chunkReq" -> chunk(message.getInt("offset"), part(message))
             "chunkAck" -> { acknowledge(message); null }
             "cancel" -> { fail("手表已取消接收"); null }
             else -> null
@@ -89,6 +105,8 @@ internal class WatchSBookTransfer(
                 val resume = message.getInt("resumeFrom")
                 require(resume in 0..total)
                 next = resume
+                tocNext = null
+                tocRequested = -1
                 accepted = true
                 everAccepted = true
                 show(BookSendPhase.SENDING)
@@ -105,47 +123,75 @@ internal class WatchSBookTransfer(
         }
     }
 
-    private suspend fun chunk(offset: Int): ByteArray {
-        require(accepted && offset == next && offset < total)
-        val length = minOf(WatchSBookWire.CHUNK_BYTES, total - offset)
+    private fun part(message: JSONObject): String =
+        (if (message.has("part")) message.getString("part") else "body").also { require(it == "toc" || it == "body") }
+
+    private suspend fun chunk(offset: Int, part: String): ByteArray {
+        val toc = part == "toc"
+        val size = if (toc) tocTotal else total
+        require(accepted && offset in 0 until size && (if (toc) tocNext?.let { it == offset } ?: true else offset == next))
+        val length = WatchSBookWire.chunkLength(size, offset)
         val body = withContext(Dispatchers.IO) {
-            RandomAccessFile(snapshot.body, "r").use { file ->
+            RandomAccessFile(if (toc) snapshot.toc else snapshot.body, "r").use { file ->
                 file.seek(offset.toLong())
                 ByteArray(length).also(file::readFully)
             }
         }
         if (cancelled || status.value.finished) return response("cancel", "phone_cancelled")
-        requested = offset
-        return WatchSBookWire.chunk(id, offset, body)
+        if (toc) {
+            tocNext = offset
+            tocRequested = offset
+        } else requested = offset
+        show(BookSendPhase.SENDING)
+        return WatchSBookWire.chunk(id, offset, body, part)
     }
 
     private fun acknowledge(message: JSONObject) {
+        val toc = part(message) == "toc"
+        val size = if (toc) tocTotal else total
+        val cursor = if (toc) requireNotNull(tocNext) else next
+        val lastRequest = if (toc) tocRequested else requested
         val offset = message.getInt("offset")
         val end = message.getInt("next")
-        require(accepted && offset >= 0 && offset < total &&
-            end == minOf(offset.toLong() + WatchSBookWire.CHUNK_BYTES, total.toLong()).toInt() &&
-            (offset == requested || end <= next))
-        next = maxOf(next, end)
+        require(accepted && offset in 0 until size &&
+            end == offset + WatchSBookWire.chunkLength(size, offset) &&
+            (offset == lastRequest || end <= cursor))
+        if (toc) tocNext = maxOf(cursor, end) else next = maxOf(cursor, end)
         show(BookSendPhase.SENDING)
     }
 
-    private fun commit(message: JSONObject) {
+    fun prepareTerminal(message: JSONObject): (() -> Unit)? {
+        if (message.optString("transferId") != id || cancelled) return null
+        return when (message.optString("type")) {
+            "commit" -> prepareCommit(message)
+            "offerReply" -> if (message.optString("decision") == "accept" || status.value.finished) null
+                else ({ offerReply(message) })
+            "cancel" -> if (status.value.finished) null else ({ fail("手表已取消接收") })
+            else -> null
+        }
+    }
+
+    private fun prepareCommit(message: JSONObject): (() -> Unit)? {
+        if (message.optString("transferId") != id || cancelled) return null
         val result = message.getString("status")
         require(message.getString("version") == version && result in setOf("ok", "hashMismatch", "ioError"))
         recorded?.let {
             require(it == result)
-            return
+            return null
         }
-        check(everAccepted)
-        when (result) {
-            "ok" -> {
-                require(next == total)
-                show(BookSendPhase.DONE)
+        return {
+            if (!cancelled) {
+                recorded = result
+                when (result) {
+                    "ok" -> {
+                        next = total
+                        show(BookSendPhase.DONE)
+                    }
+                    "hashMismatch" -> fail("手表校验失败")
+                    "ioError" -> fail("手表写入失败")
+                }
             }
-            "hashMismatch" -> fail("手表校验失败")
-            "ioError" -> fail("手表写入失败")
         }
-        recorded = result
     }
 
     private fun show(phase: BookSendPhase, reason: String? = null) {
@@ -161,6 +207,6 @@ internal class WatchSBookTransfer(
         return WatchSBookWire.json(json)
     }
 
-    fun close() { snapshot.body.delete() }
+    fun close() { snapshot.close() }
 
 }

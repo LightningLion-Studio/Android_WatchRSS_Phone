@@ -38,6 +38,24 @@ internal class BookReadingJournal(private val db:PhoneCompanionDatabase) {
             arrayOf<Any>(id, index)
         )
     }
+    private suspend fun removeReading(id: String, index: Int): Boolean {
+        val existedInTable = db.bookDao().reading(id, index) != null
+        val existedInVersions = dao.version(id, index) != null
+        if (existedInTable) {
+            db.openHelper.writableDatabase.execSQL(
+                "DELETE FROM imported_book_reading WHERE bookId=? AND chapterIndex=?",
+                arrayOf<Any>(id, index)
+            )
+        }
+        if (existedInVersions) {
+            dao.deleteVersion(id, index)
+            dao.dirtyHash(BookReadingHashDirtyEntity(id))
+            val meta = requireNotNull(dao.meta())
+            if (meta.root.isNotEmpty()) dao.putMeta(meta.copy(root = ""))
+        }
+        cleanRowDirty(id, index)
+        return existedInTable || existedInVersions
+    }
     private suspend fun syncDirectWrites() {
         val sql = db.openHelper.writableDatabase
         while (true) {
@@ -50,13 +68,7 @@ internal class BookReadingJournal(private val db:PhoneCompanionDatabase) {
                 if (row != null) {
                     record(JSONObject(row.stateJson), verifyHash = true)
                 } else {
-                    if (dao.version(id, index) != null) {
-                        dao.deleteVersion(id, index)
-                        dao.dirtyHash(BookReadingHashDirtyEntity(id))
-                        val meta = requireNotNull(dao.meta())
-                        if (meta.root.isNotEmpty()) dao.putMeta(meta.copy(root = ""))
-                    }
-                    cleanRowDirty(id, index)
+                    removeReading(id, index)
                 }
             }
         }
@@ -68,6 +80,9 @@ internal class BookReadingJournal(private val db:PhoneCompanionDatabase) {
     suspend fun record(value:JSONObject, verifyHash:Boolean=false):Boolean {
         val normalized=BookSync.mergeReading(null,value)
         val id=normalized.getString("bookId");val index=normalized.getInt("chapterIndex")
+        if (!BookSync.bookInteracted(normalized)) {
+            return removeReading(id, index)
+        }
         val canonical=BookSync.canonical(normalized)
         val previous=db.bookDao().reading(id,index)
         // Identical semantic JSON needs no hash at all.

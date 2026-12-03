@@ -83,6 +83,8 @@ object BookReadingSchema {
             it.getLong(0)
         }
 
+    private const val INTERACTED_REPAIR_VERSION = 1
+
     private fun hasObject(db: SupportSQLiteDatabase, type: String, name: String): Boolean =
         db.query("SELECT 1 FROM sqlite_master WHERE type=? AND name=? LIMIT 1", arrayOf(type, name)).use { it.moveToFirst() }
 
@@ -90,15 +92,23 @@ object BookReadingSchema {
         hasObject(db, "table", "book_reading_meta") &&
             db.query("SELECT initialized FROM book_reading_meta WHERE id=1").use { it.moveToFirst() && it.getInt(0) != 0 }
 
+    private fun repairVersion(db: SupportSQLiteDatabase): Int =
+        if (!hasObject(db, "table", "book_reading_schema_meta")) 0
+        else db.query("SELECT repairVersion FROM book_reading_schema_meta WHERE id=1").use {
+            if (it.moveToFirst()) it.getInt(0) else 0
+        }
+
     fun install(db:SupportSQLiteDatabase) {
         val hadRowTriggers = hasObject(db, "trigger", "book_reading_state_insert") &&
             hasObject(db, "trigger", "book_reading_state_update") &&
             hasObject(db, "trigger", "book_reading_state_delete")
+        val currentRepairVersion = repairVersion(db)
         db.execSQL("CREATE TABLE IF NOT EXISTS book_reading_row_dirty(bookId TEXT NOT NULL,chapterIndex INTEGER NOT NULL,PRIMARY KEY(bookId,chapterIndex))")
+        db.execSQL("CREATE TABLE IF NOT EXISTS book_reading_schema_meta(id INTEGER NOT NULL PRIMARY KEY,repairVersion INTEGER NOT NULL)")
         db.execSQL("CREATE TRIGGER IF NOT EXISTS book_reading_state_insert AFTER INSERT ON imported_book_reading BEGIN INSERT OR IGNORE INTO book_reading_row_dirty(bookId,chapterIndex) VALUES(NEW.bookId,NEW.chapterIndex); END")
         db.execSQL("CREATE TRIGGER IF NOT EXISTS book_reading_state_update AFTER UPDATE ON imported_book_reading WHEN OLD.stateJson IS NOT NEW.stateJson BEGIN INSERT OR IGNORE INTO book_reading_row_dirty(bookId,chapterIndex) VALUES(NEW.bookId,NEW.chapterIndex); END")
         db.execSQL("CREATE TRIGGER IF NOT EXISTS book_reading_state_delete AFTER DELETE ON imported_book_reading BEGIN INSERT OR IGNORE INTO book_reading_row_dirty(bookId,chapterIndex) VALUES(OLD.bookId,OLD.chapterIndex); END")
-        if (!hadRowTriggers && hasInitializedMeta(db)) {
+        if ((!hadRowTriggers || currentRepairVersion < INTERACTED_REPAIR_VERSION) && hasInitializedMeta(db)) {
             db.execSQL("""INSERT OR IGNORE INTO book_reading_row_dirty(bookId,chapterIndex)
                 SELECT bookId,chapterIndex FROM imported_book_reading
                 UNION
@@ -106,6 +116,12 @@ object BookReadingSchema {
             db.execSQL("""INSERT OR IGNORE INTO book_reading_hash_dirty(bookId)
                 SELECT bookId FROM book_reading_roots
                 WHERE bookId NOT IN (SELECT DISTINCT bookId FROM imported_book_reading)""")
+        }
+        if (currentRepairVersion < INTERACTED_REPAIR_VERSION) {
+            db.execSQL(
+                "INSERT OR REPLACE INTO book_reading_schema_meta(id,repairVersion) VALUES(1,?)",
+                arrayOf<Any>(INTERACTED_REPAIR_VERSION)
+            )
         }
         val fields=listOf("sourceDeviceId","isRead","readingProgress","readingPositionBytes","readingPositionContentHash","readingPositionChangedAt",
             "favoriteSaved","favoriteChangedAt","favoriteSortOrder","watchLaterSaved","watchLaterChangedAt","watchLaterSortOrder","deleted","deletedAt")

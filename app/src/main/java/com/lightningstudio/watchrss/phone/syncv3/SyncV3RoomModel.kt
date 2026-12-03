@@ -500,11 +500,15 @@ internal class SyncV3RoomModel(
                 }
             }
             val normalized = BookSync.mergeReading(null, state)
-            val canonical = BookSync.canonical(normalized)
             val article = db.v3Rows("SELECT articleId FROM imported_book_chapters WHERE bookId=? AND chapterIndex=?",
                 id, ordinal).singleOrNull()?.getString("articleId")
-            SyncV2PhoneApply(db).upsert("imported_book_reading", listOf("bookId", "chapterIndex"),
-                JSONObject().put("bookId", id).put("chapterIndex", ordinal).put("stateJson", canonical))
+            if (BookSync.bookInteracted(normalized)) {
+                val canonical = BookSync.canonical(normalized)
+                SyncV2PhoneApply(db).upsert("imported_book_reading", listOf("bookId", "chapterIndex"),
+                    JSONObject().put("bookId", id).put("chapterIndex", ordinal).put("stateJson", canonical))
+            } else if (existing != null) {
+                db.execSQL("DELETE FROM imported_book_reading WHERE bookId=? AND chapterIndex=?", arrayOf<Any>(id, ordinal))
+            }
             if (article != null) {
                 db.execSQL("""UPDATE phone_articles SET isRead=?,readingProgress=?,readingPositionBytes=?,readingPositionChangedAt=?
                     WHERE articleId=? AND readingPositionChangedAt<=?""", arrayOf<Any?>(normalized.flag("isRead"),

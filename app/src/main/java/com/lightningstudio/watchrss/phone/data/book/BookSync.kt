@@ -280,6 +280,15 @@ object BookSync {
         }
     }
 
+    fun bookInteracted(value: JSONObject): Boolean =
+        value.optBoolean("isRead") ||
+            value.optDouble("readingProgress", 0.0) > 0.0 ||
+            value.optLong("readingPositionChangedAt") > 0L ||
+            value.optBoolean("favoriteSaved") ||
+            value.optLong("favoriteChangedAt") > 0L ||
+            value.optBoolean("watchLaterSaved") ||
+            value.optLong("watchLaterChangedAt") > 0L
+
     fun validateReading(value:JSONObject) {
         require(value.getString("bookId").matches(hex));require(integer(value,"chapterIndex") in 1..100_000)
         require(value.get("isRead") is Boolean && value.get("sourceDeviceId") is String)

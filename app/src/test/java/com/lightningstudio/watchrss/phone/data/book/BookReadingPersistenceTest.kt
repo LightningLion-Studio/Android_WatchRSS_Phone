@@ -332,4 +332,111 @@ class BookReadingPersistenceTest {
         assertTrue(querySnapshot().none{it.startsWith("SELECT") && (it.contains("FROM imported_book_reading")||it.contains("FROM book_reading_versions"))})
         coldDb.close();context.deleteDatabase(name)
     }
+
+    @Test fun syncV3ApplyBookProgressSkipsNonInteractedAndRemovesPreviouslyStoredNonInteracted()=runBlocking<Unit> {
+        val db=db();mapped(db,5);val s=store(db);s.readingSummary()
+        val legacyNonInteracted=JSONObject().put("bookId",id).put("chapterIndex",4)
+            .put("isRead",false).put("readingProgress",0.0).put("readingPositionBytes",0L)
+            .put("readingPositionContentHash","").put("readingPositionChangedAt",0L).put("sourceDeviceId","phone-dev")
+            .put("favoriteSaved",false).put("favoriteChangedAt",0L).put("favoriteSortOrder",0L).put("favoriteSourceDeviceId","phone-dev")
+        db.openHelper.writableDatabase.execSQL(
+            "INSERT INTO imported_book_reading(bookId,chapterIndex,stateJson) VALUES(?,?,?)",
+            arrayOf<Any>(id,4,BookSync.canonical(legacyNonInteracted))
+        )
+        val keys=com.lightningstudio.watchrss.phone.syncv3.SyncV3Keys("11111111-2222-4333-8444-555555555555"){ByteArray(32)}
+        val model=com.lightningstudio.watchrss.phone.syncv3.SyncV3RoomModel(db,keys,"phone-dev")
+        val hlc="0001735689600-0000-watch-dev"
+        val progress=JSONObject()
+            .put("bookId",id)
+            .put("currentOrdinal",2)
+            .put("currentOffsetBytes",256)
+            .put("currentProgressMicros",250_000)
+            .put("cursorHlc",hlc)
+            .put("readMaxOrdinal",0)
+            .put("readMaxHlc","")
+            .put("extraRead",JSONArray())
+            .put("unreadExceptions",JSONArray(listOf(3)))
+            .put("starredOrdinals",JSONArray())
+            .put("deletedOrdinals",JSONArray(listOf(5)))
+            .put("ordinalStamps",JSONObject()
+                .put("5",JSONObject().put("deleted",JSONObject().put("hlc",hlc).put("v",1))))
+        model.apply(
+            com.lightningstudio.watchrss.phone.syncv3.SyncV3Entity(
+                com.lightningstudio.watchrss.phone.syncv3.SyncV3EntityKey("book_progress",id),"1",hlc,progress
+            ),emptyMap(),emptyMap()
+        )
+
+        val rows=db.bookDao().readingForBook(id).associateBy{it.chapterIndex}
+        assertEquals("only interacted chapter 2 should remain; ch4 legacy non-interacted deleted, ch5 delete-only skipped",setOf(2),rows.keys)
+        val summary=s.readingSummary()
+        assertEquals(1L,summary.count)
+        assertEquals(setOf(2),db.bookDao().readingForBook(id).map{it.chapterIndex}.toSet())
+    }
+
+    @Test fun legacyNonInteractedRowsWithTriggersAndInitializedMetaSelfHealOnceAndStayZeroScan()=runBlocking<Unit> {
+        val name="r46-non-interacted-heal-${System.nanoTime()}";val db=db(name)
+        val otherBookId=BookSync.id("b".repeat(64))
+        val s=store(db)
+        s.mergeReading(state(1,clock=100,source="phone"))
+        s.mergeReading(state(2,clock=200,source="watch"))
+        val before=s.readingSummary()
+        assertEquals(2L,before.count)
+
+        // Simulate a 128 DB: triggers already installed and book_reading_meta.initialized=1,
+        // but book_reading_schema_meta does not exist yet and !bookInteracted rows exist in
+        // imported_book_reading + book_reading_versions + book_reading_roots.
+        val sql=db.openHelper.writableDatabase
+        sql.execSQL("DROP TABLE IF EXISTS book_reading_schema_meta")
+        val plainEmpty=JSONObject().put("bookId",id).put("chapterIndex",3)
+            .put("isRead",false).put("readingProgress",0.0).put("readingPositionBytes",0L)
+            .put("readingPositionContentHash","").put("readingPositionChangedAt",0L).put("sourceDeviceId","phone")
+        val legacy127Empty=JSONObject().put("bookId",id).put("chapterIndex",4)
+            .put("isRead",false).put("readingProgress",0.0).put("readingPositionBytes",0L)
+            .put("readingPositionContentHash","").put("readingPositionChangedAt",0L).put("sourceDeviceId","phone")
+            .put("favoriteSaved",false).put("favoriteChangedAt",0L).put("favoriteSortOrder",0L).put("favoriteSourceDeviceId","phone")
+        val otherBookEmpty=JSONObject().put("bookId",otherBookId).put("chapterIndex",1)
+            .put("isRead",false).put("readingProgress",0.0).put("readingPositionBytes",0L)
+            .put("readingPositionContentHash","").put("readingPositionChangedAt",0L).put("sourceDeviceId","phone")
+        var seq=before.seq
+        for(ghost in listOf(plainEmpty,legacy127Empty,otherBookEmpty)) {
+            val bid=ghost.getString("bookId");val idx=ghost.getInt("chapterIndex")
+            val canon=BookSync.canonical(BookSync.mergeReading(null,ghost))
+            val leaf=BookReadingHash.leaf(JSONObject(canon))
+            seq++
+            sql.execSQL("INSERT INTO imported_book_reading(bookId,chapterIndex,stateJson) VALUES(?,?,?)",arrayOf<Any>(bid,idx,canon))
+            sql.execSQL("INSERT INTO book_reading_versions(bookId,chapterIndex,seq,hash) VALUES(?,?,?,?)",arrayOf<Any>(bid,idx,seq,leaf))
+            sql.execSQL("INSERT INTO book_reading_journal(seq,bookId,chapterIndex,stateJson) VALUES(?,?,?,?)",arrayOf<Any>(seq,bid,idx,canon))
+        }
+        // Recompute polluted roots & meta and clear row_dirty to match a steady-state 128 DB.
+        val dao=db.bookReadingDao()
+        for(bid in listOf(id,otherBookId)) {
+            val leaves=dao.leaves(bid)
+            dao.putRoot(BookReadingRootEntity(bid,BookReadingHash.book(bid,leaves.map{it.chapterIndex to it.hash}),leaves.size.toLong()))
+        }
+        val pollutedRoots=dao.roots()
+        dao.putMeta(requireNotNull(dao.meta()).copy(seq=seq,root=BookReadingHash.root(pollutedRoots),count=5L,initialized=true))
+        sql.execSQL("DELETE FROM book_reading_row_dirty")
+        sql.execSQL("DELETE FROM book_reading_hash_dirty")
+        db.close()
+
+        // Reopen on upgraded code: one-time self-heal prunes all 3 !bookInteracted rows and recomputes roots.
+        val upgradedDb=db(name);val upgraded=store(upgradedDb)
+        val healed=upgraded.readingSummary()
+        assertEquals("self-heal must preserve epoch",before.epoch,healed.epoch)
+        assertEquals(2L,healed.count)
+        assertEquals("recomputed Merkle root must match clean interacted-only root",before.root,healed.root)
+        assertEquals(setOf(1,2),upgradedDb.bookDao().readingForBook(id).map{it.chapterIndex}.toSet())
+        assertTrue(upgradedDb.bookDao().readingForBook(otherBookId).isEmpty())
+        assertEquals(listOf(id),upgradedDb.bookReadingDao().roots().map{it.bookId})
+        assertEquals(2,upgradedDb.bookReadingDao().leaves(id).size)
+        assertTrue(upgradedDb.bookReadingDao().leaves(otherBookId).isEmpty())
+
+        // Cold restart after self-heal must do zero full-table scans and zero hashes.
+        upgradedDb.close()
+        val coldDb=db(name);val cold=store(coldDb);queries.clear()
+        assertEquals(healed,cold.readingSummary())
+        assertEquals(listOf(0L,0L,0L),cold.readingHashCounts)
+        assertTrue(querySnapshot().none{it.startsWith("SELECT") && (it.contains("FROM imported_book_reading")||it.contains("FROM book_reading_versions"))})
+        coldDb.close();context.deleteDatabase(name)
+    }
 }

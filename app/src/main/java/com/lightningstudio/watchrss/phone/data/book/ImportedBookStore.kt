@@ -640,12 +640,18 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
             checkOwner();val id=remote.getString("bookId");val index=remote.getInt("chapterIndex")
             val state = states[id]
             if (state != null) require(index <= state.count)
-            val merged=BookSync.mergeReading(previous[id to index],remote)
+            val old = previous[id to index]
+            if (old == null && !BookSync.bookInteracted(remote)) continue
+            val merged=BookSync.mergeReading(old,remote)
             if (state != null) {
                 if(state.deleted || index in state.chapters)
                     for(prefix in listOf("favorite","watchLater"))if(merged.has("${prefix}Saved"))merged.put("${prefix}Saved",false)
             }
-            previous[id to index]=merged
+            if (BookSync.bookInteracted(merged)) {
+                previous[id to index]=merged
+            } else {
+                previous.remove(id to index)
+            }
             if(readingJournal.record(merged))changed++
             val m=mappings[id to index]
             val row=m?.let{metadata[it.articleId]}

@@ -33,12 +33,15 @@ class BookReadingDeltaSyncTest {
         var seq=0L;var serial=0;val epoch="f".repeat(32)
         var failCommits=0;var loseAck=false;var omitAckEvidence=false;var ackWrites=0;var strictFailures=0
         var fromOverride:Long?=null;var remoteFromOverride:Long?=null
+        var enforceWatchBookInteractedFilter=false
         var onSummary:suspend()->Unit={};var afterAck:suspend()->Unit={};var mutate:(JSONObject)->JSONObject={it}
         private var frozen:BookReadingSummary?=null;private var outgoing=emptyList<BookReadingEntry>()
         init {initial.forEach(::merge)}
         private fun key(v:JSONObject)=v.getString("bookId") to v.getInt("chapterIndex")
         private fun merge(v:JSONObject) {
-            val k=key(v);val old=values[k];val next=BookSync.mergeReading(old?.state,v)
+            val k=key(v);val old=values[k]
+            if(enforceWatchBookInteractedFilter && old==null && !BookSync.bookInteracted(v))return
+            val next=BookSync.mergeReading(old?.state,v)
             if(old==null||BookReadingHash.leaf(old.state)!=BookReadingHash.leaf(next))values[k]=BookReadingEntry(++seq,next)
         }
         private fun summary():BookReadingSummary {
@@ -212,6 +215,62 @@ class BookReadingDeltaSyncTest {
         val saved=s.readingPeer("watch")!!
         assertEquals(s.readingSummary().root,saved.root)
         assertEquals(3L,s.readingSummary().count)
+    }
+    @Test fun legacyNonInteractedRowsSelfHealAndConvergeInOneRoundWithWatchBookInteractedFilter()=runBlocking<Unit> {
+        val name="delta-non-interacted-heal-${System.nanoTime()}"
+        val db=Room.databaseBuilder(context,PhoneCompanionDatabase::class.java,name).allowMainThreadQueries().build().also{dbs+=it}
+        val s=ImportedBookStore(db,File(context.cacheDir,"delta-heal-${System.nanoTime()}"),null,"phone")
+        val ch1=state(index=1,clock=100,source="phone")
+        val ch2=state(index=2,clock=200,source="watch")
+        s.mergeReading(ch1);s.mergeReading(ch2)
+        val clean=s.readingSummary()
+
+        // Pollute DB like version 128: triggers installed, initialized=1, no book_reading_schema_meta,
+        // and !bookInteracted rows present in imported_book_reading + book_reading_versions + book_reading_roots.
+        val sql=db.openHelper.writableDatabase
+        sql.execSQL("DROP TABLE IF EXISTS book_reading_schema_meta")
+        val ghost1=JSONObject().put("bookId",id).put("chapterIndex",3)
+            .put("isRead",false).put("readingProgress",0.0).put("readingPositionBytes",0L)
+            .put("readingPositionContentHash","").put("readingPositionChangedAt",0L).put("sourceDeviceId","phone")
+        val ghost2=JSONObject().put("bookId",id).put("chapterIndex",4)
+            .put("isRead",false).put("readingProgress",0.0).put("readingPositionBytes",0L)
+            .put("readingPositionContentHash","").put("readingPositionChangedAt",0L).put("sourceDeviceId","phone")
+            .put("favoriteSaved",false).put("favoriteChangedAt",0L).put("favoriteSortOrder",0L).put("favoriteSourceDeviceId","phone")
+        var seq=clean.seq
+        for(ghost in listOf(ghost1,ghost2)) {
+            val canon=BookSync.canonical(BookSync.mergeReading(null,ghost))
+            val leaf=BookReadingHash.leaf(JSONObject(canon))
+            seq++
+            sql.execSQL("INSERT INTO imported_book_reading(bookId,chapterIndex,stateJson) VALUES(?,?,?)",arrayOf<Any>(id,ghost.getInt("chapterIndex"),canon))
+            sql.execSQL("INSERT INTO book_reading_versions(bookId,chapterIndex,seq,hash) VALUES(?,?,?,?)",arrayOf<Any>(id,ghost.getInt("chapterIndex"),seq,leaf))
+            sql.execSQL("INSERT INTO book_reading_journal(seq,bookId,chapterIndex,stateJson) VALUES(?,?,?,?)",arrayOf<Any>(seq,id,ghost.getInt("chapterIndex"),canon))
+        }
+        val dao=db.bookReadingDao()
+        val leaves=dao.leaves(id)
+        dao.putRoot(BookReadingRootEntity(id,BookReadingHash.book(id,leaves.map{it.chapterIndex to it.hash}),leaves.size.toLong()))
+        dao.putMeta(requireNotNull(dao.meta()).copy(seq=seq,root=BookReadingHash.root(dao.roots()),count=4L,initialized=true))
+        sql.execSQL("DELETE FROM book_reading_row_dirty")
+        sql.execSQL("DELETE FROM book_reading_hash_dirty")
+        db.close()
+
+        // Case 1: Watch already has the 2 interacted rows (matches retest scenario where watch had 90 and phone had 108).
+        val upgradedDb=Room.databaseBuilder(context,PhoneCompanionDatabase::class.java,name).allowMainThreadQueries().build().also{dbs+=it}
+        val upgraded=ImportedBookStore(upgradedDb,File(context.cacheDir,"delta-heal-up-${System.nanoTime()}"),null,"phone")
+        val equalPeer=Peer(listOf(ch1,ch2)).apply { enforceWatchBookInteractedFilter=true }
+        assertEquals(0,equalPeer.client(upgraded).sync())
+        assertEquals("must converge in 1 round with equal=true (no readingDelta)",listOf("readingSummary","readingCommit"),equalPeer.requests.map{it.getString("phase")})
+        assertEquals(1,equalPeer.serial)
+        assertEquals(2L,upgraded.readingSummary().count)
+        assertEquals(clean.root,upgraded.readingSummary().root)
+        assertEquals(clean.root,upgraded.readingPeer("watch")!!.root)
+
+        // Case 2: Watch only has ch1 and filters !bookInteracted on merge; even with historical journal entries, B2 converges in 1 round.
+        val deltaPeer=Peer(listOf(ch1)).apply { enforceWatchBookInteractedFilter=true }
+        deltaPeer.client(upgraded).sync()
+        assertEquals(1,deltaPeer.serial)
+        assertEquals(clean.root,upgraded.readingPeer("watch")!!.root)
+        assertEquals(setOf(id to 1,id to 2),deltaPeer.values.keys)
+        upgradedDb.close();context.deleteDatabase(name)
     }
     @Test fun outOfBoundsSummaryWatermarksOrLocalEpochChangeCannotCommitOldPrefix()=runBlocking<Unit> {
         for(localSide in listOf(false,true)) {

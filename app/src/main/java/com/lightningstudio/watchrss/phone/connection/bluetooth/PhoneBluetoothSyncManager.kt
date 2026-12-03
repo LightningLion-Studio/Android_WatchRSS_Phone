@@ -1872,7 +1872,10 @@ class PhoneBluetoothSyncManager(
         }
         val sessionId="$parentSessionId-notes"
         val legacyCommit = captureLegacyCommit(enclosing)
-        val localNotes=noteRepository.allNotes()
+        val pendingSyncV3Notes = b2Database()?.let {
+            com.lightningstudio.watchrss.phone.syncv3.pendingSyncV3NoteIds(it.openHelper.readableDatabase)
+        }.orEmpty()
+        val localNotes = NoteSyncPayload.excludePendingNotes(noteRepository.allNotes(), pendingSyncV3Notes)
         val localAssets = if (syncAssets) noteAssetInventory(localNotes) else emptyList()
         var remoteAssets=emptyMap<String,NoteAssetInventoryEntry>()
         val changed=if(capabilities.noteManifest) {

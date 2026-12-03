@@ -9,12 +9,24 @@ import org.json.JSONObject
 object NoteSyncPayload {
     const val PROTOCOL_VERSION = 1
     const val ACTION_SYNC_NOTES = "syncNotes"
+    private const val EMPTY_MARKDOWN_SHA256 =
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    fun isUnhydratedPlaceholder(note: NoteEntity): Boolean =
+        !note.deleted && note.markdown.isEmpty() &&
+            note.contentHash.isNotEmpty() && note.contentHash != EMPTY_MARKDOWN_SHA256
+
+    fun excludePendingNotes(
+        notes: List<NoteEntity>,
+        pendingNoteIds: Set<String> = emptySet()
+    ): List<NoteEntity> = notes.filterNot { it.noteId in pendingNoteIds || isUnhydratedPlaceholder(it) }
 
     fun manifest(deviceId: String, notes: List<NoteEntity>): JSONObject = JSONObject().apply {
+        val ready = excludePendingNotes(notes)
         put("version", PROTOCOL_VERSION)
         put("action", ACTION_SYNC_NOTES)
         put("deviceId", deviceId)
-        put("notes", JSONArray().apply { notes.forEach { put(it.toJson(includeBody = true)) } })
+        put("notes", JSONArray().apply { ready.forEach { put(it.toJson(includeBody = true)) } })
     }
 
     fun stateHash(note:NoteEntity):String = com.lightningstudio.watchrss.phone.cloud.CloudSnapshotCodec.sha256(
@@ -30,7 +42,7 @@ object NoteSyncPayload {
 
     internal fun inventory(deviceId:String,notes:List<NoteEntity>,assets:List<NoteAssetInventoryEntry>?):JSONObject=
         JSONObject().put("version",PROTOCOL_VERSION).put("action",ACTION_SYNC_NOTES).put("phase","manifest")
-            .put("deviceId",deviceId).put("noteManifest",summaries(notes)).apply {
+            .put("deviceId",deviceId).put("noteManifest",summaries(excludePendingNotes(notes))).apply {
                 assets?.let { put("assetManifest",JSONArray().apply { it.forEach { entry -> put(entry.json()) } }) }
             }
 
@@ -55,7 +67,7 @@ object NoteSyncPayload {
     }
 
     fun delta(deviceId:String,allNotes:List<NoteEntity>,changed:List<NoteEntity>):JSONObject=
-        manifest(deviceId,changed).put("phase","delta").put("noteManifest",summaries(allNotes))
+        manifest(deviceId,changed).put("phase","delta").put("noteManifest",summaries(excludePendingNotes(allNotes)))
 
     /**
      * BLE base-station RPC is a different transport from RFCOMM, but it uses the

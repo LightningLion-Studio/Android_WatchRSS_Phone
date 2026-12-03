@@ -54,6 +54,15 @@ internal interface SyncV3Store {
     fun invalidateLibrary()
     /** Replace the remote projection, prune synced rows in head mode, and preserve dirty rows. */
     fun adopt(library: String, after: String, entities: List<SyncV3Entity>, union: Boolean, writable: Boolean = true): Boolean
+    fun adopt(
+        library: String,
+        after: String,
+        entities: List<SyncV3Entity>,
+        union: Boolean,
+        writable: Boolean,
+        presentKeys: Set<SyncV3EntityKey>,
+        rollback: Boolean
+    ): Boolean = adopt(library, after, entities, union, writable)
     /** Apply the page and its cursor atomically, including owner tombstone cascades. */
     fun apply(library: String, after: String, entities: List<SyncV3Entity>)
     /** Capture immutable intents with their local edit revisions. */
@@ -69,10 +78,13 @@ internal interface SyncV3Store {
     fun clearPullQuarantine(key: SyncV3EntityKey) {}
     fun pullQuarantined(): List<QuarantineRecord> = emptyList()
     fun releasePullQuarantineOnKeyRingChange(activeKeyVersion: Long, hasKey: (Long) -> Boolean): Boolean = false
+    fun needsBootstrap(): Boolean = false
     fun shelvePublish(intent: SyncV3Intent, reason: String, keyVersion: Long = 0L) {}
     fun observeRemoteHlc(remoteHlc: String) {}
     fun observeServerTime(serverTimeMs: Long) {}
     fun nextHlc(): String? = null
+    fun isNotePendingHydration(noteId: String): Boolean = false
+    fun pendingHydrationNote(noteId: String): SyncV3Entity? = null
     fun pendingHydrationNotes(): List<SyncV3Entity> = emptyList()
     fun applyHydratedNote(entity: SyncV3Entity) {}
 }
@@ -85,11 +97,29 @@ internal class SyncV3Engine(
     private val hydrateNote: (suspend (String, SyncV3Entity) -> Boolean)? = null,
     private val diagnostic: (String) -> Unit = {}
 ) {
+    private data class DecodedBatch(
+        val entities: List<SyncV3Entity>,
+        val allKeys: Set<SyncV3EntityKey>
+    )
+
+    private data class SnapshotResult(
+        val after: String,
+        val entities: List<SyncV3Entity>,
+        val presentKeys: Set<SyncV3EntityKey>
+    )
+
     fun decode(envelope: JSONObject): SyncV3Entity {
         val key = SyncV3EntityKey(envelope.getString("entityType"), envelope.getString("entityId"))
         val envelopeDeleted = envelope.getBoolean("deleted")
         val payload = codec.open(envelope)
-        if (envelopeDeleted != payload.optBoolean("deleted", false)) {
+        val payloadDeleted = if (!payload.has("deleted")) {
+            false
+        } else {
+            val raw = payload.opt("deleted")
+            if (raw !is Boolean) throw SyncV3Error("client_envelope_deleted_mismatch")
+            raw
+        }
+        if (envelopeDeleted != payloadDeleted) {
             throw SyncV3Error("client_envelope_deleted_mismatch")
         }
         val hlc = envelope.getString("hlc")
@@ -97,17 +127,24 @@ internal class SyncV3Engine(
         return SyncV3Entity(key, envelope.getString("revision"), hlc, payload, envelopeDeleted)
     }
 
-    private fun decodeOrQuarantine(envelopes: List<JSONObject>): List<SyncV3Entity> = buildList {
+    private fun decodeOrQuarantine(envelopes: List<JSONObject>, clearOnSuccess: Boolean = true): DecodedBatch {
+        val decoded = mutableListOf<SyncV3Entity>()
+        val allKeys = linkedSetOf<SyncV3EntityKey>()
         for (envelope in envelopes) {
+            val rawType = envelope.optString("entityType")
+            val rawId = envelope.optString("entityId")
+            if (rawType.isNotEmpty() && rawId.isNotEmpty()) {
+                allKeys.add(SyncV3EntityKey(rawType, rawId))
+            }
             try {
                 val entity = decode(envelope)
-                store.clearPullQuarantine(entity.key)
-                add(entity)
+                if (clearOnSuccess) store.clearPullQuarantine(entity.key)
+                decoded.add(entity)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                val type = envelope.optString("entityType").ifEmpty { "unknown" }
-                val id = envelope.optString("entityId").ifEmpty { "unknown" }
+                val type = rawType.ifEmpty { "unknown" }
+                val id = rawId.ifEmpty { "unknown" }
                 val revision = envelope.optString("revision", "0")
                 val keyVersion = envelope.optLong("keyVersion", 0L)
                 val reason = errorReason(error)
@@ -115,25 +152,34 @@ internal class SyncV3Engine(
                 diagnostic("sync_v3_pull_quarantined:$type:$reason")
             }
         }
+        return DecodedBatch(decoded, allKeys)
     }
 
     suspend fun snapshot(library: String): Pair<String, List<SyncV3Entity>> {
+        val result = snapshotWithKeys(library)
+        return result.after to result.entities
+    }
+
+    private suspend fun snapshotWithKeys(library: String): SnapshotResult {
         var token: String? = null
         var after: String? = null
         val entities = mutableListOf<SyncV3Entity>()
+        val presentKeys = linkedSetOf<SyncV3EntityKey>()
         do {
             val page = http.bootstrap(library, token, after)
             checkLibrary(page, library)
             val snapshot = page.getString("snapshotSeq")
             if (after != null && after != snapshot) throw SyncV3Error("client_response_invalid")
-            entities.addAll(decodeOrQuarantine(page.getJSONArray("entities").objects()))
+            val batch = decodeOrQuarantine(page.getJSONArray("entities").objects(), clearOnSuccess = false)
+            entities.addAll(batch.entities)
+            presentKeys.addAll(batch.allKeys)
             val more = page.getBoolean("hasMore")
             val next = if (more) page.getString("nextCursor") else null
             if (more && (next.isNullOrEmpty() || next == token)) throw SyncV3Error("client_response_invalid")
             token = next
             after = snapshot
         } while (token != null)
-        return requireNotNull(after) to entities
+        return SnapshotResult(requireNotNull(after), entities, presentKeys)
     }
 
     suspend fun round(status: JSONObject): Boolean {
@@ -148,23 +194,24 @@ internal class SyncV3Engine(
                 store.invalidateLibrary()
             }
             val keyRingReleased = store.releasePullQuarantineOnKeyRingChange(keyVersion, codec::hasKey)
+            val needsBootstrap = store.needsBootstrap() || keyRingReleased
             val currentCursor = store.cursor()
             val statusHeadSeq = status.stringOrNull("headSeq")?.takeIf(String::isNotBlank)?.let(SyncV2Codec::d64)
             val statusRollback = currentCursor != null && statusHeadSeq != null &&
                 statusHeadSeq < SyncV2Codec.d64(currentCursor.after)
-            if (currentCursor == null || keyRingReleased || statusRollback) {
+            if (currentCursor == null || needsBootstrap || statusRollback) {
                 if (statusRollback) diagnostic("sync_v3_sequence_rollback_rebootstrap")
-                if (!adopt(library, status)) return false
+                if (!adopt(library, status, rollback = statusRollback)) return false
             }
             try {
                 pull(library)
             } catch (error: SyncV3HttpError) {
                 if (error.status != 410) throw error
-                if (!adopt(library, status)) return false
+                if (!adopt(library, status, rollback = false)) return false
                 pull(library)
             } catch (_: SyncV3SequenceRollbackException) {
                 diagnostic("sync_v3_sequence_rollback_rebootstrap")
-                if (!adopt(library, status)) return false
+                if (!adopt(library, status, rollback = true)) return false
                 pull(library)
             }
             hydratePending(library)
@@ -181,16 +228,22 @@ internal class SyncV3Engine(
         return true
     }
 
-    private suspend fun adopt(library: String, status: JSONObject): Boolean {
-        val (after, entities) = snapshot(library)
-        val union = status.optJSONObject("migration")?.optString("adoptMode") == "union"
+    private suspend fun adopt(library: String, status: JSONObject, rollback: Boolean = false): Boolean {
+        val snap = snapshotWithKeys(library)
+        val union = rollback || status.optJSONObject("migration")?.optString("adoptMode") == "union"
         val writable = status.getBoolean("writable")
         if (hydrateNote == null) {
-            prepareIncoming(library, entities)
-            return store.adopt(library, after, entities, union = union, writable = writable)
+            prepareIncoming(library, snap.entities)
+            return store.adopt(
+                library, snap.after, snap.entities,
+                union = union, writable = writable, presentKeys = snap.presentKeys, rollback = rollback
+            )
         }
         // P1-12: Commit metadata and cursor atomically first; hydrate note bodies/attachments afterwards.
-        val adopted = store.adopt(library, after, entities, union = union, writable = writable)
+        val adopted = store.adopt(
+            library, snap.after, snap.entities,
+            union = union, writable = writable, presentKeys = snap.presentKeys, rollback = rollback
+        )
         if (adopted) hydratePending(library)
         return adopted
     }
@@ -209,7 +262,7 @@ internal class SyncV3Engine(
                 throw SyncV3SequenceRollbackException()
             }
             if (more && next == after) throw SyncV3Error("client_response_invalid")
-            val entities = decodeOrQuarantine(page.getJSONArray("ops").objects())
+            val entities = decodeOrQuarantine(page.getJSONArray("ops").objects(), clearOnSuccess = true).entities
             if (hydrateNote == null) {
                 prepareIncoming(library, entities)
                 store.apply(library, next, entities.sortedBy { it.key.order })
@@ -249,7 +302,7 @@ internal class SyncV3Engine(
                 .thenBy { if (SyncV3OpCodec.plane(it.entity.key.type) == "meta") 0 else 1 }
         )
         val skippedBooks = mutableSetOf<String>()
-        var skipMetaPlane = false
+        var skipQuotaMeta = false
         val batch = mutableListOf<Pair<SyncV3Intent, JSONObject>>()
         var batchBytes = 10 // {"ops":[]}
         var batchPlane: String? = null
@@ -262,18 +315,18 @@ internal class SyncV3Engine(
             batchBytes = 10
             batchPlane = null
             val metaQuotaHit = submitBatch(library, keyVersion, current, plane, skippedBooks)
-            if (metaQuotaHit) skipMetaPlane = true
+            if (metaQuotaHit) skipQuotaMeta = true
         }
 
         for (intent in intents) {
             val plane = SyncV3OpCodec.plane(intent.entity.key.type)
-            if (skipMetaPlane && plane == "meta") continue
+            if (skipQuotaMeta && !isQuotaExempt(intent)) continue
             if (intent.entity.key.type == "book_progress" && intent.entity.key.id in skippedBooks) {
                 continue
             }
             if (batchPlane != null && batchPlane != plane) {
                 flushBatch()
-                if (skipMetaPlane && plane == "meta") continue
+                if (skipQuotaMeta && !isQuotaExempt(intent)) continue
             }
             val prepared = try {
                 prepareOutgoing(library, keyVersion, intent)
@@ -282,8 +335,9 @@ internal class SyncV3Engine(
                 store.dropMissingLocalBody(intent)
                 continue
             } catch (error: Exception) {
+                observeClockSkew(error)
                 if (isQuotaExceeded(error)) {
-                    if (plane == "meta") skipMetaPlane = true
+                    if (!isQuotaExempt(intent)) skipQuotaMeta = true
                     diagnostic("sync_v3_publish_quota_skipped:${intent.entity.key.type}")
                     continue
                 }
@@ -313,7 +367,7 @@ internal class SyncV3Engine(
             }
             if (batch.size == V3_OP_BATCH_COUNT || (batch.isNotEmpty() && batchBytes + opBytes + 1 > V3_OP_BATCH_BYTES)) {
                 flushBatch()
-                if (skipMetaPlane && plane == "meta") continue
+                if (skipQuotaMeta && !isQuotaExempt(intent)) continue
             }
             batchPlane = plane
             batchBytes += opBytes + if (batch.isEmpty()) 0 else 1
@@ -334,12 +388,17 @@ internal class SyncV3Engine(
             try {
                 refreshBlobs(library, refs)
             } catch (error: Exception) {
+                observeClockSkew(error)
                 if (isQuotaExceeded(error)) {
-                    if (plane == "meta") {
+                    val exempt = batch.map { it.first }.filter(::isQuotaExempt)
+                    if (exempt.isNotEmpty()) {
+                        submitFallbackIndividually(library, keyVersion, exempt, plane, skippedBooks)
+                    }
+                    if (batch.any { !isQuotaExempt(it.first) }) {
                         diagnostic("sync_v3_publish_quota_skipped:meta_blobs")
                         return true
                     }
-                    return submitFallbackIndividually(library, keyVersion, batch.map { it.first }, plane, skippedBooks)
+                    return false
                 }
                 if (isBatchRetryable(error)) throw error
                 if (batch.size > 1) {
@@ -358,20 +417,22 @@ internal class SyncV3Engine(
         val response = try {
             http.ops(library, ops)
         } catch (error: SyncV3HttpError) {
+            observeClockSkew(error)
             if (error.code == "blob_missing" && error.reason != "legacy_carrier") {
                 val missing = error.details?.optJSONArray("missingCids")?.strings().orEmpty()
                 if (missing.any { it !in refs }) throw SyncV3Error("client_response_invalid")
                 refreshBlobs(library, refs, missing.toSet())
                 http.ops(library, ops)
             } else if (isQuotaExceeded(error)) {
-                if (plane == "meta") {
+                val exempt = batch.map { it.first }.filter(::isQuotaExempt)
+                if (exempt.isNotEmpty() && batch.size > 1) {
+                    submitFallbackIndividually(library, keyVersion, exempt, plane, skippedBooks)
+                }
+                if (batch.any { !isQuotaExempt(it.first) }) {
                     diagnostic("sync_v3_publish_quota_skipped:meta_ops")
                     return true
                 }
-                if (batch.size > 1) {
-                    return submitFallbackIndividually(library, keyVersion, batch.map { it.first }, plane, skippedBooks)
-                }
-                diagnostic("sync_v3_publish_quota_skipped:${batch.single().first.entity.key.type}")
+                diagnostic("sync_v3_publish_quota_skipped:${batch.first().first.entity.key.type}")
                 return false
             } else if (isBatchRetryable(error)) {
                 throw error
@@ -389,6 +450,7 @@ internal class SyncV3Engine(
         }
         val results = response.getJSONArray("results").objects()
         if (results.size != batch.size) throw SyncV3Error("client_response_invalid")
+        var metaQuotaHit = false
         for ((pair, result) in batch.zip(results)) {
             val (original, op) = pair
             if (result.getString("opId") != op.getString("opId")) throw SyncV3Error("client_response_invalid")
@@ -401,10 +463,11 @@ internal class SyncV3Engine(
                         val next = resolveConflict(library, original, result) ?: continue
                         submit(library, keyVersion, next, original)
                     } catch (error: Exception) {
+                        observeClockSkew(error)
                         if (isQuotaExceeded(error)) {
-                            if (plane == "meta") {
+                            if (!isQuotaExempt(original)) {
                                 diagnostic("sync_v3_publish_quota_skipped:${original.entity.key.type}")
-                                return true
+                                metaQuotaHit = true
                             }
                             continue
                         }
@@ -421,10 +484,11 @@ internal class SyncV3Engine(
                     val code = result.optString("code").ifEmpty { "invalid_request" }
                     val statusCode = result.optInt("statusCode", 400)
                     val err = SyncV3HttpError(statusCode, code, result.optJSONObject("details"), null)
+                    observeClockSkew(err)
                     if (isQuotaExceeded(err)) {
-                        if (plane == "meta") {
+                        if (!isQuotaExempt(original)) {
                             diagnostic("sync_v3_publish_quota_skipped:${original.entity.key.type}")
-                            return true
+                            metaQuotaHit = true
                         }
                         continue
                     }
@@ -439,7 +503,7 @@ internal class SyncV3Engine(
                 else -> throw SyncV3Error("client_response_invalid")
             }
         }
-        return false
+        return metaQuotaHit
     }
 
     private suspend fun submitFallbackIndividually(
@@ -449,14 +513,17 @@ internal class SyncV3Engine(
         plane: String,
         skippedBooks: MutableSet<String>
     ): Boolean {
+        var metaQuotaHit = false
         for (intent in intents) {
+            if (metaQuotaHit && !isQuotaExempt(intent)) continue
             try {
                 submit(library, keyVersion, intent)
             } catch (error: Exception) {
+                observeClockSkew(error)
                 if (isQuotaExceeded(error)) {
-                    if (plane == "meta") {
+                    if (!isQuotaExempt(intent)) {
                         diagnostic("sync_v3_publish_quota_skipped:${intent.entity.key.type}")
-                        return true
+                        metaQuotaHit = true
                     }
                     continue
                 }
@@ -469,7 +536,7 @@ internal class SyncV3Engine(
                 throw error
             }
         }
-        return false
+        return metaQuotaHit
     }
 
     suspend fun submit(library: String, keyVersion: Long, original: SyncV3Intent) {
@@ -489,6 +556,7 @@ internal class SyncV3Engine(
             val response = try {
                 http.ops(library, listOf(op))
             } catch (error: SyncV3HttpError) {
+                observeClockSkew(error)
                 if (error.code != "blob_missing" || error.reason == "legacy_carrier") throw error
                 val missing = error.details?.optJSONArray("missingCids")?.strings().orEmpty()
                 if (missing.any { it !in intent.references }) throw SyncV3Error("client_response_invalid")
@@ -505,6 +573,13 @@ internal class SyncV3Engine(
                 "conflict" -> {
                     val resolved = resolveConflict(library, original, result) ?: return
                     intent = resolved
+                }
+                "error" -> {
+                    val code = result.optString("code").ifEmpty { "invalid_request" }
+                    val statusCode = result.optInt("statusCode", 400)
+                    val err = SyncV3HttpError(statusCode, code, result.optJSONObject("details"), null)
+                    observeClockSkew(err)
+                    throw err
                 }
                 else -> throw SyncV3Error("client_response_invalid")
             }
@@ -535,7 +610,7 @@ internal class SyncV3Engine(
         val local = original.entity
         val resolution = SyncV3Merge.resolve(
             local.key.type, local.payload, remote.payload, local.hlc,
-            remote.hlc, syncV3ConflictId(original),
+            remote.hlc, syncV3ConflictId(original, witness = original.localToken),
             if (local.key.type == "channel_cursor") store.itemTimes(local.key.id) else emptyMap()
         )
         val mergedHlc = store.nextHlc()?.let { maxOf(it, local.hlc, remote.hlc) } ?: maxOf(local.hlc, remote.hlc)
@@ -570,29 +645,38 @@ internal class SyncV3Engine(
         diagnostic("sync_v3_publish_shelved:${intent.entity.key.type}:$reason")
     }
 
+    private fun observeClockSkew(error: Throwable) {
+        if (error is SyncV3HttpError && error.code == "clock_skew_exceeded") {
+            error.details?.optLong("serverTimeMs", 0L)?.takeIf { it > 0L }?.let(store::observeServerTime)
+        }
+    }
+
     private fun isQuotaExceeded(error: Throwable): Boolean =
-        error is SyncV3HttpError && error.code == "quota_exceeded"
+        error is SyncV3HttpError && (error.status == 507 || error.code == "quota_exceeded")
+
+    private fun isQuotaExempt(intent: SyncV3Intent): Boolean =
+        intent.entity.deleted || SyncV3OpCodec.plane(intent.entity.key.type) == "state"
 
     private fun isBatchRetryable(error: Throwable): Boolean = when (error) {
         is CancellationException -> true
         is IOException -> true
-        is SyncV3HttpError -> error.status >= 500 || error.status == 429 || error.status == 401 ||
-            error.status == 426 || error.code in setOf("library_changed", "device_revoked", "service_unavailable")
+        is SyncV3HttpError -> error.status >= 500 ||
+            error.status in setOf(401, 402, 403, 404, 426, 429) ||
+            error.code in setOf("library_changed", "device_revoked", "service_unavailable", "clock_skew_exceeded")
         else -> false
     }
 
     private fun isDeterministicPoisonPill(error: Throwable): Boolean = when (error) {
         is SyncV3HttpError -> error.code in setOf(
-            "payload_too_large", "invalid_request", "clock_skew_exceeded",
-            "client_state_limit", "client_key_unavailable"
-        ) || (error.status in 400..499 && error.status != 401 && error.status != 409 &&
-            error.status != 410 && error.status != 426 && error.status != 429 &&
-            error.code != "quota_exceeded" && error.code != "blob_missing")
+            "payload_too_large",
+            "client_state_limit",
+            "client_envelope_deleted_mismatch"
+        )
         is SyncV3Error -> error.code in setOf(
-            "payload_too_large", "client_state_limit", "client_key_unavailable",
-            "invalid_request", "clock_skew_exceeded", "client_canonical_invalid",
-            "client_aead_invalid", "client_chunk_corrupt", "client_blob_unavailable",
-            "client_envelope_deleted_mismatch", "client_batch_limit"
+            "payload_too_large",
+            "client_state_limit",
+            "client_envelope_deleted_mismatch",
+            "client_canonical_invalid"
         )
         is JSONException, is IllegalArgumentException -> true
         else -> false
@@ -638,7 +722,12 @@ internal class SyncV3Engine(
     }
 }
 
-internal fun syncV3ConflictId(intent: SyncV3Intent, witness: String? = null): String =
-    java.util.UUID.nameUUIDFromBytes(jsonBytes(JSONArray(listOf(
-        intent.entity.key.id, intent.entity.hlc, witness ?: intent.entity.payload
-    )))).toString()
+internal fun syncV3ConflictId(intent: SyncV3Intent, witness: String? = null): String {
+    val stableWitness = witness ?: intent.localToken
+    val parts = if (stableWitness != null) {
+        listOf(intent.entity.key.id, stableWitness)
+    } else {
+        listOf(intent.entity.key.id, intent.entity.hlc, intent.entity.payload)
+    }
+    return java.util.UUID.nameUUIDFromBytes(jsonBytes(JSONArray(parts))).toString()
+}

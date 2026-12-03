@@ -4,7 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal fun compactTombstone(entityType: String, payload: JSONObject, hlc: String): JSONObject {
-    val deletedAt = stampTime(hlc).takeIf { it > 0L } ?: payload.optLong("deletedAtMs")
+    val deletedAt = SyncV3HlcClock.parse(hlc)?.first ?: stampTime(hlc)
     val tombstone = JSONObject()
         .put("deleted", true)
         .put("deletedAtMs", deletedAt)
@@ -27,6 +27,10 @@ internal fun compactTombstone(entityType: String, payload: JSONObject, hlc: Stri
         if (!tombstone.has("updatedHlc")) tombstone.put("updatedHlc", hlc)
         tombstone.put("highlights", JSONArray())
         tombstone.put("deletedHighlightIds", JSONArray())
+        for (trimField in listOf("channelId", "itemId", "articleId")) {
+            if (jsonBytes(tombstone).size <= 496) break
+            tombstone.remove(trimField)
+        }
     }
     return tombstone
 }
@@ -193,7 +197,7 @@ internal object SyncV3Merge {
             if (read != null) {
                 if (read.value == 1) {
                     forceRead.add(ordinal)
-                    if (hasExplicitStamp && read.hlc != maxHlc) {
+                    if (hasExplicitStamp) {
                         fields.put("read", read.json())
                     }
                 } else {
@@ -457,20 +461,23 @@ internal object SyncV3Merge {
                 val localUpdatedHlc = local.optString("updatedHlc").ifEmpty { localHlc }
                 val remoteUpdatedHlc = remote.optString("updatedHlc").ifEmpty { remoteHlc }
                 val newest = latest(local, remote, localUpdatedHlc, remoteUpdatedHlc)
-                val removed = listOf(local, remote).flatMap {
-                    if (it.isNull("deletedHighlightIds")) emptyList()
-                    else it.optJSONArray("deletedHighlightIds")?.strings().orEmpty()
-                }.toSet()
-                val highlights = listOf(newest, if (newest === local) remote else local)
-                    .flatMap {
-                        if (it.isNull("highlights")) emptyList()
-                        else it.optJSONArray("highlights")?.objects().orEmpty()
-                    }
-                    .distinctBy { it.getString("id") }.filter { it.getString("id") !in removed }
-                    .sortedBy { it.getString("id") }
-                val result = newest.copyJson().put("highlights", JSONArray(highlights))
-                    .put("deletedHighlightIds", JSONArray(removed.sorted().takeLast(256)))
-                if (result.optBoolean("deleted")) compactTombstone("bookmark", result, mergeHlc) else result
+                if (newest.optBoolean("deleted")) {
+                    compactTombstone("bookmark", newest, mergeHlc)
+                } else {
+                    val removed = listOf(local, remote).flatMap {
+                        if (it.isNull("deletedHighlightIds")) emptyList()
+                        else it.optJSONArray("deletedHighlightIds")?.strings().orEmpty()
+                    }.toSet()
+                    val highlights = listOf(newest, if (newest === local) remote else local)
+                        .flatMap {
+                            if (it.isNull("highlights")) emptyList()
+                            else it.optJSONArray("highlights")?.objects().orEmpty()
+                        }
+                        .distinctBy { it.getString("id") }.filter { it.getString("id") !in removed }
+                        .sortedBy { it.getString("id") }
+                    newest.copyJson().put("highlights", JSONArray(highlights))
+                        .put("deletedHighlightIds", JSONArray(removed.sorted().takeLast(256)))
+                }
             }
             else -> throw SyncV3Error("invalid_request")
         }

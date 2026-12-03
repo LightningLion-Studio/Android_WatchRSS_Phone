@@ -283,7 +283,7 @@ class SyncV3RobustnessTest {
         shelved.clear()
         val pendingB = listOf(
             intent("folder", "good-1"),
-            intent("folder", "bad-clock"),
+            intent("folder", "bad-payload"),
             intent("folder", "good-2")
         )
         val storeB = MemoryStore(pendingB, shelved)
@@ -292,8 +292,8 @@ class SyncV3RobustnessTest {
                 "updates" -> 200 to JSONObject().put("libraryId", library).put("nextAfter", "1").put("hasMore", false).put("ops", JSONArray())
                 "ops" -> {
                     val ops = req.json().getJSONArray("ops").objects()
-                    if (ops.any { it.getString("entityId") == "bad-clock" }) {
-                        400 to JSONObject().put("error", JSONObject().put("code", "clock_skew_exceeded"))
+                    if (ops.any { it.getString("entityId") == "bad-payload" }) {
+                        413 to JSONObject().put("error", JSONObject().put("code", "payload_too_large"))
                     } else {
                         uploadedIds.addAll(ops.map { it.getString("entityId") })
                         200 to JSONObject().put("results", JSONArray(ops.map {
@@ -306,7 +306,7 @@ class SyncV3RobustnessTest {
         }
         assertTrue(SyncV3Engine(clientB, codec, storeB).round(status))
         assertEquals(listOf("good-1", "good-2"), uploadedIds)
-        assertEquals(mapOf(SyncV3EntityKey("folder", "bad-clock") to "clock_skew_exceeded"), shelved)
+        assertEquals(mapOf(SyncV3EntityKey("folder", "bad-payload") to "payload_too_large"), shelved)
 
         // Case C: retryable 503 throws and aborts batch
         val storeC = MemoryStore(listOf(intent("folder", "retry-1")), mutableMapOf())
@@ -619,6 +619,561 @@ class SyncV3RobustnessTest {
         val rowAfter = db.v3Rows("SELECT title,markdown FROM notes WHERE noteId='n-deferred'").single()
         assertEquals(noteText, rowAfter.getString("markdown"))
         assertTrue(storeCheck.pendingHydrationNotes().isEmpty())
+    }
+
+    // --- R2 N-P0-1 / Astra P0-1 / P2-17: Unhydrated note metadata edit never wipes cloud body ---
+
+    @Test fun r2_p01_unhydratedNoteTitleEditNeverOverwritesCloudBodyAndHydratesSafely() = runBlocking {
+        val k = keys(1L to rootKey1)
+        val codec = SyncV3OpCodec(k)
+        val blobCodec = SyncV3BlobCodec(k)
+        val cloudBody = "# Cloud Body\nImportant content that must never be wiped"
+        val cloudBytes = cloudBody.toByteArray(Charsets.UTF_8)
+        val cloudHash = v3Cid(cloudBytes)
+        val blobStore = linkedMapOf<String, ByteArray>()
+        val packed = SyncV3BlobPacker.pack(
+            blobCodec, SyncV3BlobKind.NOTE_BODY, 1L, SyncV2Codec.sha(cloudBytes),
+            cloudBytes.size.toLong(), 4,
+            { index, len -> cloudBytes.copyOfRange(index * V3_BLOCK, index * V3_BLOCK + len) },
+            blobStore::put
+        )
+        blobStore[packed.cid] = packed.record
+        val notePayload = JSONObject()
+            .put("noteId", "n-pending")
+            .put("title", "Original Title")
+            .put("excerpt", "Cloud Body")
+            .put("pinned", false)
+            .put("createdAtMs", 100L)
+            .put("updatedAtMs", 200L)
+            .put("deleted", false)
+            .put("deletedAtMs", 0L)
+            .put("contentSha256", cloudHash)
+            .put("contentCid", packed.cid)
+            .put("contentBytes", cloudBytes.size)
+            .put("attachments", JSONArray())
+        val noteEnv = sealEnvelope(codec, "note", "n-pending", "1", "1735689600000-0000-watch", notePayload)
+
+        var failBlobs = true
+        val uploadedPayloads = mutableListOf<JSONObject>()
+        val client = SyncV3Http("https://example.invalid", "phone") { builder ->
+            val req = builder.build()
+            val path = req.url.encodedPath.substringAfter("/sync/v3/")
+            if (path.startsWith("blobs/")) {
+                if (path == "blobs/check") {
+                    val cids = req.json().getJSONArray("cids").strings()
+                    val present = JSONArray(cids.filter { it in blobStore }.map { JSONObject().put("cid", it) })
+                    val missing = JSONArray(cids.filterNot { it in blobStore })
+                    return@SyncV3Http Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("ok")
+                        .body(JSONObject().put("present", present).put("missing", missing).toString().toResponseBody()).build()
+                }
+                if (failBlobs) throw IOException("blob download unavailable")
+                val cid = path.substringAfter('/')
+                val bytes = checkNotNull(blobStore[cid])
+                val range = req.header("Range")?.removePrefix("bytes=")?.split('-')?.map(String::toInt)
+                val slice = if (range == null) bytes else bytes.copyOfRange(range[0], range[1] + 1)
+                return@SyncV3Http Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                    .code(if (range == null) 200 else 206).message("ok")
+                    .header("ETag", "\"$cid\"")
+                    .header("Content-Length", slice.size.toString())
+                    .apply { if (range != null) header("Content-Range", "bytes ${range[0]}-${range[1]}/${bytes.size}") }
+                    .body((if (req.method == "HEAD") ByteArray(0) else slice).toResponseBody()).build()
+            }
+            val reply = when (path) {
+                "bootstrap" -> JSONObject().put("libraryId", library).put("snapshotSeq", "1")
+                    .put("hasMore", false).put("entities", JSONArray(listOf(noteEnv)))
+                "updates" -> JSONObject().put("libraryId", library).put("nextAfter", req.url.queryParameter("after"))
+                    .put("hasMore", false).put("ops", JSONArray())
+                "ops" -> {
+                    val ops = req.json().getJSONArray("ops").objects()
+                    ops.forEach { uploadedPayloads.add(codec.open(it)) }
+                    JSONObject().put("results", JSONArray(ops.map {
+                        JSONObject().put("opId", it.getString("opId")).put("status", "applied").put("newVersion", "2")
+                    }))
+                }
+                else -> error(path)
+            }
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("ok")
+                .body(reply.toString().toResponseBody()).build()
+        }
+
+        val status = JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", true)
+        // Round 1: bootstrap adopts metadata, blob download fails -> note is in syncv3_pending_body.
+        SyncV3PhoneRuntime(
+            client, room, "acct", account, "phone", mapOf(1 to rootKey1.copyOf()),
+            scratch.root, scratch.root, null, {}
+        ).use { runtime ->
+            assertTrue(runtime.round(status))
+        }
+        val storeCheck = SyncV3RoomStore(room, "acct", k, "phone", {})
+        assertTrue(storeCheck.isNotePendingHydration("n-pending"))
+        assertEquals("n-pending", storeCheck.pendingHydrationNote("n-pending")?.key?.id)
+
+        // Bluetooth export skips unhydrated placeholder note.
+        val placeholderEntity = room.noteDao().note("n-pending")!!
+        val btManifest = com.lightningstudio.watchrss.phone.connection.bluetooth.NoteSyncPayload.manifest(
+            "phone", listOf(placeholderEntity)
+        )
+        assertEquals(0, btManifest.getJSONArray("notes").length())
+
+        // User renames title & pins while body is still unhydrated.
+        db.execSQL("UPDATE notes SET title='Renamed Title', pinned=1, updatedAt=500 WHERE noteId='n-pending'")
+
+        // Round 2: blobs still fail -> MUST NOT publish empty markdown to cloud!
+        assertThrows(IOException::class.java) {
+            runBlocking {
+                SyncV3PhoneRuntime(
+                    client, room, "acct", account, "phone", mapOf(1 to rootKey1.copyOf()),
+                    scratch.root, scratch.root, null, {}
+                ).use { runtime -> runtime.round(status) }
+            }
+        }
+        assertTrue("Must not upload empty body while blobs unavailable", uploadedPayloads.isEmpty())
+        assertTrue(storeCheck.isNotePendingHydration("n-pending"))
+
+        // Round 3: blobs recover -> hydrates body while preserving Renamed Title & pinned=1, then publishes intact body!
+        failBlobs = false
+        SyncV3PhoneRuntime(
+            client, room, "acct", account, "phone", mapOf(1 to rootKey1.copyOf()),
+            scratch.root, scratch.root, null, {}
+        ).use { runtime ->
+            assertTrue(runtime.round(status))
+        }
+        assertFalse(storeCheck.isNotePendingHydration("n-pending"))
+        val localAfter = room.noteDao().note("n-pending")!!
+        assertEquals("Renamed Title", localAfter.title)
+        assertTrue(localAfter.pinned)
+        assertEquals(cloudBody, localAfter.markdown)
+        assertEquals(1, uploadedPayloads.size)
+        val uploaded = uploadedPayloads.single()
+        assertEquals("Renamed Title", uploaded.getString("title"))
+        assertEquals(cloudHash, uploaded.getString("contentSha256"))
+        assertEquals(packed.cid, uploaded.getString("contentCid"))
+        assertEquals(cloudBytes.size, uploaded.getInt("contentBytes"))
+    }
+
+    // --- R2 Astra P0-5 / Fable N-P1-6: Snapshot rebuild never deletes quarantined entity ---
+
+    @Test fun r2_p05_snapshotRebuildPreservesQuarantinedEntityLocalProjection() = runBlocking {
+        val codec1 = SyncV3OpCodec(keys(1L to rootKey1))
+        val codec2 = SyncV3OpCodec(keys(2L to rootKey2))
+        val store = SyncV3RoomStore(room, "acct", keys(1L to rootKey1), "phone", {})
+
+        val folderV1 = sealEnvelope(
+            codec1, "folder", "f-protected", "1", "1735689600000-0000-watch",
+            JSONObject().put("folderId", "f-protected").put("name", "Readable V1").put("sortOrder", 1).put("deleted", false)
+        )
+        val folderV2MissingKey = sealEnvelope(
+            codec2, "folder", "f-protected", "2", "1735689605000-0000-watch",
+            JSONObject().put("folderId", "f-protected").put("name", "Key2 V2").put("sortOrder", 1).put("deleted", false),
+            keyVersion = 2L
+        )
+        var phase = 1
+        val client = http { req ->
+            when (req.path) {
+                "bootstrap" -> {
+                    val list = if (phase == 1) listOf(folderV1) else listOf(folderV2MissingKey)
+                    200 to JSONObject().put("libraryId", library).put("snapshotSeq", if (phase == 1) "5" else "10")
+                        .put("hasMore", false).put("entities", JSONArray(list))
+                }
+                "updates" -> {
+                    if (phase == 2 && req.url.queryParameter("after") == "5") {
+                        410 to JSONObject().put("error", JSONObject().put("code", "cursor_expired"))
+                    } else {
+                        200 to JSONObject().put("libraryId", library).put("nextAfter", req.url.queryParameter("after")!!)
+                            .put("hasMore", false).put("ops", JSONArray())
+                    }
+                }
+                else -> error(req.path)
+            }
+        }
+        val engine = SyncV3Engine(client, codec1, store)
+        val status = JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", false)
+
+        // Round 1: initial bootstrap projects Readable V1.
+        assertTrue(engine.round(status))
+        assertEquals("Readable V1", db.v3Rows("SELECT name,deleted FROM note_folders WHERE folderId='f-protected'").single().getString("name"))
+
+        // Round 2: cursor expires -> re-bootstrap gets V2 encrypted with unavailable key2.
+        // V2 is quarantined, and local Readable V1 MUST NOT be pruned/deleted!
+        phase = 2
+        assertTrue(engine.round(status))
+        val row = db.v3Rows("SELECT name,deleted FROM note_folders WHERE folderId='f-protected'").single()
+        assertEquals("Readable V1", row.getString("name"))
+        assertEquals(0L, row.getLong("deleted"))
+        assertEquals(listOf("f-protected"), store.pullQuarantined().map { it.key.id })
+    }
+
+    // --- R2 Fable N-P1-5: Sequence rollback preserves post-backup local data for re-upload ---
+
+    @Test fun r2_p15_sequenceRollbackPreservesPostBackupLocalDataAndMarksForReupload() = runBlocking {
+        val codec = SyncV3OpCodec(keys(1L to rootKey1))
+        val store = SyncV3RoomStore(room, "acct", keys(1L to rootKey1), "phone", {})
+
+        val oldFolder = sealEnvelope(
+            codec, "folder", "f-old", "1", "1735689600000-0000-watch",
+            JSONObject().put("folderId", "f-old").put("name", "Before Backup").put("sortOrder", 1).put("deleted", false)
+        )
+        val newFolder = sealEnvelope(
+            codec, "folder", "f-post-backup", "2", "1735689610000-0000-phone",
+            JSONObject().put("folderId", "f-post-backup").put("name", "Created Today").put("sortOrder", 2).put("deleted", false)
+        )
+
+        var rolledBack = false
+        val reuploaded = mutableListOf<Pair<String, String>>()
+        val client = http { req ->
+            when (req.path) {
+                "bootstrap" -> {
+                    val entities = if (!rolledBack) listOf(oldFolder, newFolder) else listOf(oldFolder)
+                    val seq = if (!rolledBack) "50" else "10"
+                    200 to JSONObject().put("libraryId", library).put("snapshotSeq", seq)
+                        .put("hasMore", false).put("entities", JSONArray(entities))
+                }
+                "updates" -> {
+                    val after = req.url.queryParameter("after")!!
+                    if (rolledBack && after == "50") {
+                        200 to JSONObject().put("libraryId", library).put("nextAfter", "50")
+                            .put("headSeq", "10").put("hasMore", false).put("ops", JSONArray())
+                    } else {
+                        200 to JSONObject().put("libraryId", library).put("nextAfter", after)
+                            .put("headSeq", after).put("hasMore", false).put("ops", JSONArray())
+                    }
+                }
+                "ops" -> {
+                    val ops = req.json().getJSONArray("ops").objects()
+                    ops.forEach { reuploaded.add(it.getString("entityId") to it.getString("expectedVersion")) }
+                    200 to JSONObject().put("results", JSONArray(ops.map {
+                        JSONObject().put("opId", it.getString("opId")).put("status", "applied").put("newVersion", "11")
+                    }))
+                }
+                else -> error(req.path)
+            }
+        }
+        val engine = SyncV3Engine(client, codec, store)
+        val status = JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", true)
+
+        assertTrue(engine.round(status))
+        assertEquals("50", store.cursor()?.after)
+        assertEquals(setOf("f-old", "f-post-backup"), db.v3Rows("SELECT folderId FROM note_folders WHERE deleted=0").map { it.getString("folderId") }.toSet())
+
+        // Server restores backup to seq 10 (missing f-post-backup).
+        rolledBack = true
+        assertTrue(engine.round(status))
+        assertEquals("10", store.cursor()?.after)
+        // f-post-backup MUST remain alive locally and be re-uploaded with expectedVersion="0"!
+        assertEquals(setOf("f-old", "f-post-backup"), db.v3Rows("SELECT folderId FROM note_folders WHERE deleted=0").map { it.getString("folderId") }.toSet())
+        assertEquals(listOf("f-post-backup" to "0"), reuploaded)
+    }
+
+    // --- R2 Astra P1-9: Quarantine recovery atomicity via persistent needsBootstrap ---
+
+    @Test fun r2_p19_quarantineRecoveryPersistsNeedsBootstrapUntilCommit() = runBlocking {
+        var availableKeys = mapOf(1L to rootKey1)
+        val dynamicKeys = SyncV3Keys(account) { availableKeys[it] }
+        val codec2 = SyncV3OpCodec(keys(2L to rootKey2))
+        val k2Folder = sealEnvelope(
+            codec2, "folder", "f-k2", "1", "1735689600000-0000-watch",
+            JSONObject().put("folderId", "f-k2").put("name", "Recovered").put("sortOrder", 1).put("deleted", false),
+            keyVersion = 2L
+        )
+
+        var failBootstrap = false
+        val client = http { req ->
+            when (req.path) {
+                "bootstrap" -> {
+                    if (failBootstrap) throw IOException("network drop mid-recovery")
+                    200 to JSONObject().put("libraryId", library).put("snapshotSeq", "5")
+                        .put("hasMore", false).put("entities", JSONArray(listOf(k2Folder)))
+                }
+                "updates" -> 200 to JSONObject().put("libraryId", library).put("nextAfter", req.url.queryParameter("after")!!)
+                    .put("hasMore", false).put("ops", JSONArray())
+                else -> error(req.path)
+            }
+        }
+        val store1 = SyncV3RoomStore(room, "acct", dynamicKeys, "phone", {})
+        val status1 = JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", false)
+        assertTrue(SyncV3Engine(client, SyncV3OpCodec(dynamicKeys), store1).round(status1))
+        assertEquals(listOf("f-k2"), store1.pullQuarantined().map { it.key.id })
+
+        // Key 2 arrives, but bootstrap fails mid-flight!
+        availableKeys = mapOf(1L to rootKey1, 2L to rootKey2)
+        failBootstrap = true
+        val status2 = JSONObject().put("libraryId", library).put("activeKeyVersion", 2).put("writable", false)
+        assertThrows(IOException::class.java) {
+            runBlocking { SyncV3Engine(client, SyncV3OpCodec(dynamicKeys), store1).round(status2) }
+        }
+        // After crash/restart: quarantine row is STILL intact AND needsBootstrap is persisted!
+        val store2 = SyncV3RoomStore(room, "acct", dynamicKeys, "phone", {})
+        assertTrue(store2.needsBootstrap())
+        assertEquals(listOf("f-k2"), store2.pullQuarantined().map { it.key.id })
+
+        // Next round succeeds: re-bootstraps, applies f-k2, clears needsBootstrap and quarantine!
+        failBootstrap = false
+        assertTrue(SyncV3Engine(client, SyncV3OpCodec(dynamicKeys), store2).round(status2))
+        assertFalse(store2.needsBootstrap())
+        assertTrue(store2.pullQuarantined().isEmpty())
+        assertEquals(listOf("f-k2"), db.v3Rows("SELECT folderId FROM note_folders WHERE deleted=0").map { it.getString("folderId") })
+    }
+
+    // --- R2 Astra P0-7 / Fable N-P1-1, N-P1-2, N-P1-3: 4-digit hex HLC, future fallback, fixed pending HLC & 422 retry ---
+
+    @Test fun r2_p07_hlcHexCounterOverflowFutureFallbackAndFixedPendingHlc() {
+        var now = 1_764_796_800_000L
+        val clock = SyncV3HlcClock("phone", nowMillis = { now })
+
+        // 0009 -> 000a
+        assertTrue(clock.observeRemote("1764796800000-0009-z"))
+        assertEquals("1764796800000-000a-phone", clock.next())
+
+        // 000f -> 0010 (Astra P0-7 exact counterexample)
+        assertTrue(clock.observeRemote("1764796800000-000f-z"))
+        assertEquals("1764796800000-0010-phone", clock.next())
+
+        // ffff -> (ms + 1)-0000
+        assertTrue(clock.observeRemote("1764796800000-ffff-z"))
+        assertEquals("1764796800001-0000-phone", clock.next())
+
+        // Persisted future HLC (> correctedNow + 24h) falls back to correctedNow with counter 0000
+        val threeDaysFuture = SyncV3HlcClock.format(now + 3L * 24L * 3600L * 1000L, 0x0042, "phone")
+        val stuckClock = SyncV3HlcClock("phone", initialLastHlc = threeDaysFuture, nowMillis = { now })
+        assertEquals("1764796800000-0000-phone", stuckClock.next())
+
+        // pending() must keep fixed HLC across rounds while localToken is unchanged
+        val store = SyncV3RoomStore(room, "acct", keys(1L to rootKey1), "phone", {}, nowMillis = { now })
+        store.adopt(library, "1", emptyList(), union = false)
+        writer.upsert("note_folders", listOf("folderId"), JSONObject().put("folderId", "f-hlc").put("name", "Fixed").put("updatedAt", now))
+        val firstPending = store.pending().single()
+        now += 60_000L
+        val secondPending = store.pending().single()
+        assertEquals(firstPending.entity.hlc, secondPending.entity.hlc)
+        assertEquals(syncV3ConflictId(firstPending), syncV3ConflictId(secondPending))
+    }
+
+    @Test fun r2_p13_clockSkew422CalibratesAndRetriesNeverShelved() = runBlocking {
+        var now = 1_764_796_800_000L + 3L * 24L * 3600L * 1000L // device clock +3 days fast
+        val serverNow = 1_764_796_800_000L
+        val k = keys(1L to rootKey1)
+        val codec = SyncV3OpCodec(k)
+        val store = SyncV3RoomStore(room, "acct", k, "phone", {}, nowMillis = { now })
+        store.adopt(library, "1", emptyList(), union = false)
+        writer.upsert("note_folders", listOf("folderId"), JSONObject().put("folderId", "f-skew").put("name", "Skewed").put("updatedAt", now))
+
+        var attempts = 0
+        val client = http { req ->
+            when (req.path) {
+                "updates" -> 200 to JSONObject().put("libraryId", library).put("nextAfter", "1").put("hasMore", false).put("ops", JSONArray())
+                "ops" -> {
+                    attempts++
+                    val ops = req.json().getJSONArray("ops").objects()
+                    if (attempts == 1) {
+                        422 to JSONObject().put("error", JSONObject().put("code", "clock_skew_exceeded")
+                            .put("details", JSONObject().put("serverTimeMs", serverNow)))
+                    } else {
+                        200 to JSONObject().put("results", JSONArray(ops.map {
+                            JSONObject().put("opId", it.getString("opId")).put("status", "applied").put("newVersion", "2")
+                        }))
+                    }
+                }
+                else -> error(req.path)
+            }
+        }
+        val status = JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", true)
+        val err = assertThrows(SyncV3HttpError::class.java) {
+            runBlocking { SyncV3Engine(client, codec, store).round(status) }
+        }
+        assertEquals("clock_skew_exceeded", err.code)
+        assertTrue("clock_skew_exceeded must NEVER be shelved", store.shelvedPublishKeys().isEmpty())
+        assertEquals(serverNow - now, store.hlcClock.serverClockOffsetMs)
+
+        // Second round succeeds with calibrated HLC!
+        assertTrue(SyncV3Engine(client, codec, store).round(status))
+        assertTrue(store.pending().isEmpty())
+    }
+
+    // --- R2 Fable N-P1-4 / Astra P1-10, P1-11: 402 not poison pill, backoff + appVersion clear, 507 allows meta tombstones ---
+
+    @Test fun r2_p14_p110_402NeverShelvedAndShelveBacksOffAndClearsOnAppVersionChange() = runBlocking {
+        var now = 1_764_796_800_000L
+        val k = keys(1L to rootKey1)
+        val codec = SyncV3OpCodec(k)
+        val storeV1 = SyncV3RoomStore(room, "acct", k, "phone", {}, nowMillis = { now }, appVersion = "1.0.0")
+        storeV1.adopt(library, "1", emptyList(), union = false)
+        writer.upsert("note_folders", listOf("folderId"), JSONObject().put("folderId", "f-402").put("name", "Paid").put("updatedAt", now))
+
+        val client402 = http { req ->
+            when (req.path) {
+                "updates" -> 200 to JSONObject().put("libraryId", library).put("nextAfter", "1").put("hasMore", false).put("ops", JSONArray())
+                "ops" -> 402 to JSONObject().put("error", JSONObject().put("code", "membership_required"))
+                else -> error(req.path)
+            }
+        }
+        val status = JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", true)
+        val err402 = assertThrows(SyncV3HttpError::class.java) {
+            runBlocking { SyncV3Engine(client402, codec, storeV1).round(status) }
+        }
+        assertEquals(402, err402.status)
+        assertTrue("402 membership_required must NOT be shelved", storeV1.shelvedPublishKeys().isEmpty())
+        assertEquals(1, storeV1.pending().size)
+
+        // Shelve a deterministic poison pill -> skipped during backoff, retried after backoff, cleared on appVersion change
+        val intent = storeV1.pending().single()
+        storeV1.shelvePublish(intent, "payload_too_large", 1L)
+        assertTrue(storeV1.pending().isEmpty())
+        now += SyncV3RoomStore.BASE_SHELVE_BACKOFF_MS + 1L
+        assertEquals(1, storeV1.pending().size)
+
+        // Shelve again (attempt 2 -> 2x backoff)
+        storeV1.shelvePublish(intent, "payload_too_large", 1L)
+        assertTrue(storeV1.pending().isEmpty())
+
+        // App upgrade to 1.0.1 clears shelved publish quarantine immediately
+        val storeV2 = SyncV3RoomStore(room, "acct", k, "phone", {}, nowMillis = { now }, appVersion = "1.0.1")
+        assertTrue(storeV2.shelvedPublishKeys().isEmpty())
+        assertEquals(1, storeV2.pending().size)
+    }
+
+    @Test fun r2_p111_quota507AllowsMetaTombstonesAndStatePlane() = runBlocking {
+        val codec = SyncV3OpCodec(keys(1L to rootKey1))
+        val hlc = "1735689600000-0000-phone"
+        val uploadedIds = mutableListOf<String>()
+        val pending = listOf(
+            SyncV3Intent(SyncV3Entity(SyncV3EntityKey("folder", "f-create"), "0", hlc, JSONObject().put("folderId", "f-create").put("deleted", false), deleted = false), "0", localToken = "t1"),
+            SyncV3Intent(SyncV3Entity(SyncV3EntityKey("folder", "f-delete"), "1", hlc, JSONObject().put("folderId", "f-delete").put("deleted", true), deleted = true), "1", localToken = "t2"),
+            SyncV3Intent(SyncV3Entity(SyncV3EntityKey("bookmark", "bm-state"), "0", hlc, JSONObject().put("bookmarkId", "bm-state").put("deleted", false), deleted = false), "0", localToken = "t3")
+        )
+        val store = MemoryStore(pending, mutableMapOf())
+        val client = http { req ->
+            when (req.path) {
+                "updates" -> 200 to JSONObject().put("libraryId", library).put("nextAfter", "1").put("hasMore", false).put("ops", JSONArray())
+                "ops" -> {
+                    val ops = req.json().getJSONArray("ops").objects()
+                    if (ops.any { it.getString("entityType") == "folder" && !it.getBoolean("deleted") }) {
+                        507 to JSONObject().put("error", JSONObject().put("code", "quota_exceeded"))
+                    } else {
+                        uploadedIds.addAll(ops.map { it.getString("entityId") })
+                        200 to JSONObject().put("results", JSONArray(ops.map {
+                            JSONObject().put("opId", it.getString("opId")).put("status", "applied").put("newVersion", "2")
+                        }))
+                    }
+                }
+                else -> error(req.path)
+            }
+        }
+        val status = JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", true)
+        assertTrue(SyncV3Engine(client, codec, store).round(status))
+        assertEquals(listOf("f-delete", "bm-state"), uploadedIds)
+    }
+
+    // --- R2 Astra P1-15 / P0-6 / P0-3 / P2-a: Strict boolean deleted, bookmark tombstone trimming, readRanges associativity ---
+
+    @Test fun r2_p115_decodeEnforcesStrictBooleanDeletedField() {
+        val codec = SyncV3OpCodec(keys(1L to rootKey1))
+        val store = MemoryStore(emptyList(), mutableMapOf())
+        val engine = SyncV3Engine(http { error("unused") }, codec, store)
+
+        for (badValue in listOf("true", 1, JSONObject.NULL)) {
+            val env = sealEnvelope(
+                codec, "folder", "f-bad", "1", "1735689600000-0000-watch",
+                JSONObject().put("folderId", "f-bad").put("deleted", badValue),
+                deleted = (badValue == "true" || badValue == 1)
+            )
+            val err = assertThrows(SyncV3Error::class.java) { engine.decode(env) }
+            assertEquals("client_envelope_deleted_mismatch", err.code)
+        }
+    }
+
+    @Test fun r2_p2a_p03_compactTombstoneTrimsLongBookmarkAndReadRangesPreservesExplicitStamps() {
+        val hlc = "1764796800000-000a-" + "d".repeat(64)
+        val hugeBookmark = JSONObject()
+            .put("bookmarkId", "b".repeat(64))
+            .put("channelId", "c".repeat(64))
+            .put("itemId", "i".repeat(64))
+            .put("articleId", "a".repeat(64))
+            .put("deleted", true)
+            .put("deletedAtMs", 123L)
+        val compacted = compactTombstone("bookmark", hugeBookmark, hlc)
+        assertEquals(1764796800000L, compacted.getLong("deletedAtMs"))
+        assertTrue("size=${jsonBytes(compacted).size}", jsonBytes(compacted).size <= 496)
+        assertFalse("channelId should be trimmed first", compacted.has("channelId"))
+
+        // Astra P0-3 exact associativity vector: (A+B)+C == A+(B+C)
+        fun bp(ranges: List<IntRange>, maxHlc: String, stamps: JSONObject = JSONObject()) = JSONObject()
+            .put("bookId", "book-p03")
+            .put("readMaxOrdinal", 0)
+            .put("readMaxHlc", maxHlc)
+            .put("currentOrdinal", 0)
+            .put("cursorHlc", maxHlc)
+            .put("currentOffsetBytes", 0)
+            .put("currentProgressMicros", 0)
+            .put("extraRead", JSONArray())
+            .put("unreadExceptions", JSONArray())
+            .put("starredOrdinals", JSONArray())
+            .put("deletedOrdinals", JSONArray())
+            .put("readRanges", SyncV3Merge.rangesToJson(ranges))
+            .put("ordinalStamps", stamps)
+
+        val a = bp(
+            listOf(7..7), "1764796800001-0000-a",
+            JSONObject().put("7", JSONObject().put("read", JSONObject().put("hlc", "1764796800003-0000-a").put("v", 1)))
+        )
+        val b = bp(emptyList(), "1764796800003-0000-b")
+        val c = bp(
+            emptyList(), "1764796800001-0000-c",
+            JSONObject().put("7", JSONObject().put("read", JSONObject().put("hlc", "1764796800002-0000-c").put("v", 0)))
+        )
+        val ab_c = SyncV3Merge.bookProgress(SyncV3Merge.bookProgress(a, b), c)
+        val a_bc = SyncV3Merge.bookProgress(a, SyncV3Merge.bookProgress(b, c))
+        assertEquals(SyncV2Codec.canonical(ab_c), SyncV2Codec.canonical(a_bc))
+        assertEquals(listOf(7..7), SyncV3Merge.parseReadRanges(ab_c.getJSONArray("readRanges")))
+        assertEquals(0, ab_c.getInt("readMaxOrdinal"))
+    }
+
+    // --- R2 Astra P1-14: report-corrupt triggered on full-blob SHA-256 mismatch and rate-limited ---
+
+    @Test fun r2_p114_reportCorruptBlobTriggeredOnRepeatedSha256MismatchAndRateLimited() = runBlocking {
+        var now = 1_764_796_800_000L
+        val good = ByteArray(100) { 7 }
+        val cid = v3Cid(good)
+        val bad = good.copyOf().also { it[0] = 8 }
+        var reportCount = 0
+        var getCount = 0
+        val client = SyncV3Http("https://example.invalid", "phone", nowMillis = { now }) { builder ->
+            val req = builder.build()
+            val path = req.url.encodedPath.removePrefix("/functions/v1/sync/v3/")
+            when {
+                path == "blobs/$cid" && req.method == "HEAD" ->
+                    Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("ok")
+                        .header("Content-Length", bad.size.toString())
+                        .body(ByteArray(0).toResponseBody()).build()
+                path == "blobs/$cid" && req.method == "GET" -> {
+                    getCount++
+                    Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("ok")
+                        .header("ETag", "\"$cid\"")
+                        .header("Content-Length", bad.size.toString())
+                        .body(bad.toResponseBody()).build()
+                }
+                path == "blobs/$cid/report-corrupt" && req.method == "POST" -> {
+                    reportCount++
+                    Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("ok")
+                        .body(JSONObject().put("cid", cid).put("status", "reverted").toString().toResponseBody()).build()
+                }
+                else -> error("${req.method} $path")
+            }
+        }
+
+        // First read retries once bypassing cache, then reports corrupt and throws client_chunk_corrupt.
+        val err1 = assertThrows(SyncV3Error::class.java) { runBlocking { client.readBlob(library, cid) } }
+        assertEquals("client_chunk_corrupt", err1.code)
+        assertEquals(2, getCount)
+        assertEquals(1, reportCount)
+
+        // Immediate second failure is rate-limited (still 1 report-corrupt call).
+        assertThrows(SyncV3Error::class.java) { runBlocking { client.readBlob(library, cid) } }
+        assertEquals(1, reportCount)
+
+        // After cooldown expires, report-corrupt can fire again.
+        now += V3_REPORT_CORRUPT_COOLDOWN_MS + 1L
+        assertThrows(SyncV3Error::class.java) { runBlocking { client.readBlob(library, cid) } }
+        assertEquals(2, reportCount)
     }
 
     private class MemoryStore(

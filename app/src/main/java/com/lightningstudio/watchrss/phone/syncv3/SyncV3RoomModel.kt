@@ -55,7 +55,7 @@ internal class SyncV3HlcClock(
     @Synchronized
     fun next(nowMs: Long = nowMillis()): String {
         val adjusted = (nowMs + serverClockOffsetMs).coerceIn(0L, MAX_HLC_MS)
-        if (!hasLast || adjusted > lastMs) {
+        if (!hasLast || adjusted > lastMs || lastMs > adjusted + MAX_FUTURE_DRIFT_MS) {
             lastMs = adjusted
             lastCounter = 0
             hasLast = true
@@ -70,6 +70,13 @@ internal class SyncV3HlcClock(
         val generated = format(lastMs, lastCounter, device)
         onPersist(generated, serverClockOffsetMs)
         return generated
+    }
+
+    @Synchronized
+    fun isExcessivelyFuture(hlc: String, nowMs: Long = nowMillis()): Boolean {
+        val (ms, _) = parse(hlc) ?: return true
+        val adjusted = (nowMs + serverClockOffsetMs).coerceIn(0L, MAX_HLC_MS)
+        return ms > adjusted + MAX_FUTURE_DRIFT_MS
     }
 
     @Synchronized
@@ -90,17 +97,20 @@ internal class SyncV3HlcClock(
 
     companion object {
         internal const val MAX_HLC_MS = 9_999_999_999_999L
-        internal const val MAX_COUNTER = 9_999
+        internal const val MAX_COUNTER = 0xFFFF
         internal const val MAX_FUTURE_DRIFT_MS = 24L * 60L * 60L * 1000L
 
         fun format(ms: Long, counter: Int, device: String): String =
-            String.format(Locale.ROOT, "%013d-%04d-%s", ms.coerceIn(0L, MAX_HLC_MS), counter.coerceIn(0, MAX_COUNTER), device)
+            String.format(Locale.ROOT, "%013d-%04x-%s", ms.coerceIn(0L, MAX_HLC_MS), counter.coerceIn(0, MAX_COUNTER), device)
 
         fun parse(hlc: String): Pair<Long, Int>? {
             if (hlc.length < 19 || hlc[13] != '-' || hlc[18] != '-') return null
-            val ms = hlc.substring(0, 13).toLongOrNull() ?: return null
+            val msText = hlc.substring(0, 13)
+            if (!msText.all { it in '0'..'9' }) return null
+            val ms = msText.toLongOrNull() ?: return null
             val counterText = hlc.substring(14, 18)
-            val counter = counterText.toIntOrNull(10) ?: counterText.toIntOrNull(16) ?: return null
+            if (!counterText.all { it in '0'..'9' || it in 'a'..'f' }) return null
+            val counter = counterText.toIntOrNull(16) ?: return null
             return ms to counter
         }
     }
@@ -478,25 +488,67 @@ internal class SyncV3RoomModel(
                     }
                 } else if (db.v3Rows("SELECT noteId FROM notes WHERE noteId=?", id).isEmpty()) return
                 upsert("notes", "noteId", fields)
-                if (!entity.deleted) for (attachment in p.optJSONArray("attachments")?.objects().orEmpty()) {
-                    val key = attachment.getString("assetId")
-                    val cid = attachment.stringOrNull("manifestCid") ?: continue
-                    val asset = assets[cid] ?: continue
-                    require(NoteAssetFiles.isSafe(key))
-                    val knownAsset = db.v3Rows("SELECT assetId,storageKey FROM note_assets WHERE sha256=?", asset.revision.sha256)
-                        .firstOrNull()
-                    // The existing unique hash register shares an original between notes.
-                    // Publish the authenticated content reference under each Markdown locator.
-                    if (knownAsset == null || knownAsset.getString("storageKey") == key) {
-                        val assetId = knownAsset?.getString("assetId") ?: java.util.UUID.nameUUIDFromBytes(key.toByteArray()).toString()
-                        upsert("note_assets", "assetId", JSONObject().put("assetId", assetId).put("noteId", id)
-                            .put("storageKey", key).put("sha256", asset.revision.sha256).put("byteCount", asset.revision.bytes)
-                            .put("displayName", attachment.optString("originalFilename")).put("mimeType", attachment.optString("mime"))
-                            .put("createdAt", mark).put("isOriginal", true).put("deleted", false))
-                    }
-                    NoteAssetFiles.publish(db, key, asset.revision)
+                if (!entity.deleted) {
+                    applyNoteAttachments(id, p, mark, assets)
                 }
             }
+        }
+    }
+
+    fun applyHydratedBody(
+        entity: SyncV3Entity,
+        markdown: Map<String, String>,
+        assets: Map<String, DownloadedAsset> = emptyMap()
+    ) {
+        if (entity.key.type != "note" || entity.deleted) return
+        val id = entity.key.id
+        val p = entity.payload
+        val mark = stampTime(entity.hlc)
+        val hash = p.stringOrNull("contentSha256")
+        val text = hash?.let { markdown[it] }
+        if (hash != null && text != null) {
+            val existing = db.v3Rows("SELECT markdown,contentHash FROM notes WHERE noteId=?", id).singleOrNull()
+            if (existing != null) {
+                if (existing.optString("markdown").isEmpty() && existing.stringOrNull("contentHash") == hash) {
+                    db.execSQL(
+                        "UPDATE notes SET markdown=?,plainText=?,baseMarkdown=?,baseContentHash=?,contentHash=? WHERE noteId=?",
+                        arrayOf<Any>(text, MarkdownNoteCodec.toPlainText(text), text, hash, hash, id)
+                    )
+                } else {
+                    db.execSQL(
+                        "UPDATE notes SET baseMarkdown=?,baseContentHash=? WHERE noteId=?",
+                        arrayOf<Any>(text, hash, id)
+                    )
+                }
+            }
+        }
+        applyNoteAttachments(id, p, mark, assets)
+    }
+
+    private fun applyNoteAttachments(
+        noteId: String,
+        payload: JSONObject,
+        mark: Long,
+        assets: Map<String, DownloadedAsset>
+    ) {
+        val writer = SyncV2PhoneApply(db)
+        for (attachment in payload.optJSONArray("attachments")?.objects().orEmpty()) {
+            val key = attachment.getString("assetId")
+            val cid = attachment.stringOrNull("manifestCid") ?: continue
+            val asset = assets[cid] ?: continue
+            require(NoteAssetFiles.isSafe(key))
+            val knownAsset = db.v3Rows("SELECT assetId,storageKey FROM note_assets WHERE sha256=?", asset.revision.sha256)
+                .firstOrNull()
+            // The existing unique hash register shares an original between notes.
+            // Publish the authenticated content reference under each Markdown locator.
+            if (knownAsset == null || knownAsset.getString("storageKey") == key) {
+                val assetId = knownAsset?.getString("assetId") ?: java.util.UUID.nameUUIDFromBytes(key.toByteArray()).toString()
+                writer.upsert("note_assets", listOf("assetId"), JSONObject().put("assetId", assetId).put("noteId", noteId)
+                    .put("storageKey", key).put("sha256", asset.revision.sha256).put("byteCount", asset.revision.bytes)
+                    .put("displayName", attachment.optString("originalFilename")).put("mimeType", attachment.optString("mime"))
+                    .put("createdAt", mark).put("isOriginal", true).put("deleted", false))
+            }
+            NoteAssetFiles.publish(db, key, asset.revision)
         }
     }
 

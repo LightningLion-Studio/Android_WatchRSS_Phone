@@ -68,6 +68,36 @@ class ClientConfigRepositoryTest {
     fun stopRefreshes() { scope.cancel() }
 
     @Test
+    fun optionalBleFeaturesDefaultOffAndParseIndependentServerRules() {
+        val entries = listOf(FeatureRegistry.bleNoteParts, FeatureRegistry.bleLegacyChunkResume, FeatureRegistry.bleSyncOperation)
+        val rules = JSONObject()
+        val payload = JSONObject().put("configVersion", 1).put("ttlSeconds", 600).put("features", rules)
+        entries.forEach { feature ->
+            assertEquals(0, parseClientConfig(payload).rollout(feature).percent)
+        }
+        entries.forEachIndexed { index, feature ->
+            rules.put(feature.key, JSONObject().put("percent", 25 * (index + 1))
+                .put("salt", feature.defaultSalt).put("minAppVersionCode", 0)
+                .put("maxAppVersionCode", JSONObject.NULL).put("forced", JSONObject.NULL))
+        }
+        val parsed = parseClientConfig(payload)
+        assertEquals(listOf(25, 50, 75), entries.map { parsed.rollout(it).percent })
+    }
+
+    @Test
+    fun optionalBleOverridesApplyOnlyToDebugBuilds() = runBlocking {
+        MockWebServer().use { server ->
+            val repository = repository(server)
+            val entries = listOf(FeatureRegistry.bleNoteParts, FeatureRegistry.bleLegacyChunkResume, FeatureRegistry.bleSyncOperation)
+            for (feature in entries) {
+                repository.setDebugOverride(feature, FeatureOverride.ON)
+                assertEquals(false, repository.decideOptionalBle(ClientConfig(), feature, debugBuild = false).enabled)
+                assertEquals(true, repository.decideOptionalBle(ClientConfig(), feature, debugBuild = true).enabled)
+            }
+        }
+    }
+
+    @Test
     fun anonymousRequestCachesOnlyRegisteredFeaturesAndReusesThemOfflineAfterRestart() = runBlocking {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setBody(config(3, 0, "off")))

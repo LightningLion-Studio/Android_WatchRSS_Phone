@@ -96,4 +96,53 @@ class BookManifestIsolationTest {
         assertTrue(reading)
     }
 
+    @Test fun legacyPackageAlwaysTransfersAndOnlyDomainFastPathRechecks() = runBlocking<Unit> {
+        val fixture = JSONObject(requireNotNull(javaClass.getResource("/book/cli-single-txt-book.json")).readText())
+        val id = fixture.getString("bookId")
+        val file = File(root, "incoming.jsonl").apply { writeText(fixture.getString("packageUtf8")) }
+        store.receivePackage(id, file)
+        assertTrue(store.manifests().single().getBoolean("contentAvailable"))
+
+        for ((domainFastPath, installed) in listOf(false to false, true to false, true to true)) {
+            var manifestCount = 0
+            var bodyCount = 0
+            var readProgress = false
+            val items = mutableListOf<String>()
+            val sync = BookBluetoothSync(store, "phone", File(root, "staging")) { request ->
+                val phase = request.getString("phase")
+                val response = JSONObject().put("action", "syncBooks").put("version", 1)
+                    .put("success", true).put("phase", phase)
+                when (phase) {
+                    "manifest" -> {
+                        manifestCount++
+                        response.put("books", JSONArray())
+                            .put("missingBookIds", if (manifestCount > 1 && installed) JSONArray() else JSONArray().put(id))
+                            .put("cachedBookIds", JSONArray().put(id))
+                    }
+                    "body" -> {
+                        bodyCount++
+                        assertEquals(id, request.getString("bookId"))
+                        assertEquals(fixture.getString("fingerprint"), request.getString("fingerprint"))
+                        response.put("received", true).put("complete", true)
+                    }
+                    "reading" -> {
+                        readProgress = true
+                        response.put("states", JSONArray()).put("hasMore", false).put("nextAfter", 0)
+                    }
+                    else -> error("Unexpected phase: $phase")
+                }
+            }
+            sync.domainFastPath = domainFastPath
+            sync.diagnosticItem = { bookId, result, _ -> if (bookId == id) items += result }
+            val result = runCatching { sync.sync() }
+            val failed = domainFastPath && !installed
+            assertEquals(!failed, result.isSuccess)
+            if (failed) assertEquals("手表未确认书籍落盘", result.exceptionOrNull()?.message)
+            assertEquals(!failed, readProgress)
+            assertEquals(if (failed) emptyList() else listOf("applied"), items)
+            assertEquals(if (domainFastPath) 2 else 1, manifestCount)
+            assertTrue(bodyCount > 0)
+        }
+    }
+
 }

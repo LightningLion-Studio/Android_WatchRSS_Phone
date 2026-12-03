@@ -506,7 +506,6 @@ class PhoneCompanionContainer(context: Context) {
             manager.b2AccountFence = { accountRepository.b2AccountFence }
             manager.onDeferredBluetoothBody = cloudSyncService::deferBluetoothBodyRetry
             if (BuildConfig.SYNC_V2) {
-                manager.syncV3Cloud = cloudSyncService
                 manager.bookRollbackWindow = cloudSyncService::syncV2BookRollbackWindow
                 manager.binaryWindowKey = cloudSyncService::syncV2BinaryWindowKey
                 manager.captureBinaryWindow = cloudSyncService::captureSyncV2BluetoothWindow

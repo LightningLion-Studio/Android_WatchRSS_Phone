@@ -40,9 +40,8 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
 
     private suspend fun write(block: suspend () -> Int): Int = commitOwner?.invoke(block) ?: block()
     var rollbackWindow: () -> String? = { null }
-    var domainFastPath=false
+    var domainFastPath = false
     var resumeChunks=false
-    var relayedBooks: Set<String> = emptySet()
     var onApplied:(Int)->Unit={}
     var trace:(String)->Unit={}
     fun enableReadingDelta(peer:String,exchange:suspend(JSONObject,(JSONObject)->Unit)->BluetoothSyncExchange):BookBluetoothSync {
@@ -101,7 +100,7 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
         val byId=local.associateBy{it.getString("bookId")}
         val missing=response.getJSONArray("missingBookIds")
         for(i in 0 until missing.length()) {
-            val id=missing.optString(i);if(id in rejected || id in relayedBooks)continue
+            val id=missing.optString(i);if(id in rejected)continue
             val state=byId[id]
             if(state==null || state.getBoolean("deleted") || !state.getBoolean("contentAvailable")){
                 reject(id,"book_manifest_invalid",when {state==null->"manifest_requested_unknown_book";state.getBoolean("deleted")->"manifest_requested_deleted_book";else->"manifest_requested_body_unavailable"});continue
@@ -134,7 +133,6 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
                     currentCoroutineContext()[LibrarySyncRecovery]?.confirmedProgress("sendBookChunk", "$id|$packageHash|$index")
                 }
             }
-
         }
         staging.mkdirs()
         for(state in remote.filter{it.getString("bookId") !in rejected && !it.getBoolean("deleted") && it.opt("contentAvailable")==true}) {
@@ -206,13 +204,14 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
             }
 
         }
+        if (domainFastPath && booksComplete && missing.length() > 0) {
+            val confirmed = send(request("manifest").put("books", JSONArray(store.manifests()))
+                .put("supportsBookSyncV1", true).put("supportsBookReadingDeltaV1", true))
+            require(confirmed.optString("phase") == "manifest" &&
+                confirmed.getJSONArray("missingBookIds").length() == 0) { "手表未确认书籍落盘" }
+        }
         for(id in (remote.asSequence()+local.asSequence()).map{it.getString("bookId")}.filter{it !in rejected}.distinct())diagnosticItem(id,"applied","none")
         trace("packages-ready:ms=${(System.nanoTime()-started)/1_000_000}")
-        if(domainFastPath && booksComplete && missing.length()>0) {
-            val confirmed=send(request("manifest").put("books",JSONArray(store.manifests())).put("supportsBookSyncV1",true).put("supportsBookReadingDeltaV1",true))
-            require(confirmed.optString("phase")=="manifest" &&
-                confirmed.getJSONArray("missingBookIds").let { ids -> (0 until ids.length()).all { ids.getString(it) in relayedBooks } }){"手表未确认书籍落盘"}
-        }
         }
         if(!syncReading)return applied
         if(deltaPeer!=null && peerReadingDelta) {

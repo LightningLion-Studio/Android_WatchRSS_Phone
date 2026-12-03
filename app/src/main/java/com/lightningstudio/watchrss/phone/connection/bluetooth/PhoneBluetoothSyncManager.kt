@@ -36,8 +36,11 @@ import com.lightningstudio.watchrss.phone.data.telemetry.BtSyncSession
 import com.lightningstudio.watchrss.phone.data.telemetry.BtSyncStage
 import com.lightningstudio.watchrss.phone.data.telemetry.BtSyncTelemetry
 import com.lightningstudio.watchrss.phone.data.telemetry.BtSyncTrigger
+import com.lightningstudio.watchrss.phone.features.FeatureRegistry
+import com.lightningstudio.watchrss.phone.features.RegisteredFeature
 import com.lightningstudio.watchrss.phone.rollout.B2Cohort
 import com.lightningstudio.watchrss.phone.rollout.B2RolloutDecision
+import com.lightningstudio.watchrss.phone.rollout.ClientConfig
 import com.lightningstudio.watchrss.phone.rollout.ClientConfigRepository
 import com.lightningstudio.watchrss.phone.rollout.SESSION_CONFIG_WAIT_MS
 import com.lightningstudio.watchrss.phone.rollout.b2Decision
@@ -212,82 +215,26 @@ class PhoneBluetoothSyncManager(
     internal var recordLegacyProjection:((peer:String,version:Int,cursor:String,payload:JSONObject)->Unit)?=null
     private val appContext = context.applicationContext
     private val assetHashes=NoteAssetHashCache(appContext.getSharedPreferences("watchrss_ble_asset_hashes",android.content.Context.MODE_PRIVATE))
-    internal var syncV3Cloud: com.lightningstudio.watchrss.phone.cloud.PhoneCloudSyncService? = null
-
-    /** WRB3 consumes the probe socket. Other domains continue on the ordinary library session. */
-    private suspend fun relayV3BookBodies(
-        target: PhoneBluetoothWatchDevice, owner: String, id: String,
-        releaseExisting: suspend () -> Unit, reuseLegacy: (PhoneSyncSession) -> Unit,
-        budget: BluetoothOperationBudget?, onSearch: (Int) -> Unit
-    ): Set<String> = syncV3Cloud?.withSyncV3BookRelay { runtime ->
-        val plan = runtime.relayBooks() ?: return@withSyncV3BookRelay emptySet()
-        val manifests = plan.books.map { it to runtime.relayManifest(plan.library, it) }
-        // Each WRB3 session authenticates one key version. Other books retain their legacy route.
-        val version = manifests.maxOf { it.second.header.version }
-        var offer = true
-        val transport = PhoneBluetoothSyncClient(appContext, debugLog, offerSyncV3 = { offer })
-        releaseExisting()
-        var reconnecting = false
-        var negotiated = false
-        while (true) {
-            val session = try {
-                val attempt = budget?.nextSearch() ?: 1
-                if (reconnecting || attempt > 1) onSearch(attempt)
-                withTimeout(LIBRARY_PROBE_TIMEOUT_MS) {
-                    transport.openPersistentSession(target, deviceId, id, allowIpUpgrade = false)
-                } ?: throw IOException("未找到可重新连接的原手表")
-            } catch (failure: Exception) {
-                if (budget == null) throw failure
-                currentCoroutineContext().ensureActive()
-                if (!isRetryableBluetoothDisconnect(failure) || failure is LibraryBluetoothUnavailable) throw failure
-                budget.searchFailed(failure)
-                reconnectDelay(8_000L)
-                continue
-            }
-            var reused = false
-            try {
-                val response = requireNotNull(session.bindingProbe)
-                if (target.remoteDeviceId.isNotBlank() && response.optString("deviceId") != target.remoteDeviceId)
-                    throw IllegalStateException("手表身份已变化，请重新选择")
-                requireWatchSyncBinding(response, owner)
-                budget?.ready()
-                if (!com.lightningstudio.watchrss.phone.syncv3.SyncV3Bluetooth.supported(response)) {
-                    check(!negotiated) { "手表 WRB3 能力已变化，请重新同步" }
-                    offer = false
-                    reuseLegacy(session)
-                    reused = true
-                    return@withSyncV3BookRelay emptySet()
-                }
-                negotiated = true
-                return@withSyncV3BookRelay transport.withSyncV3Transport(
-                    session, id, runtime.keys, version, deviceId, response.getString("deviceId")
-                ) { sender ->
-                    buildSet {
-                        for ((book, manifest) in manifests.filter { it.second.header.version == version }) {
-                            sender.send(manifest.id, manifest.count, 0 until manifest.count, 1, 1) { index ->
-                                check(currentPhoneUserId() == owner) { "手机账号已变化，请重新同步" }
-                                runtime.wireChunk(plan.library, manifest, index)
-                            }
-                            add(book.bookId)
-                        }
-                    }
-                }.orEmpty()
-            } catch (failure: Exception) {
-                if (budget == null) throw failure
-                currentCoroutineContext().ensureActive()
-                if (failure !is com.lightningstudio.watchrss.phone.syncv3.Wrb3TransportFailure) throw failure
-                budget.disconnected(failure)
-                reconnecting = true
-            } finally {
-                if (!reused) session.close()
-            }
+    internal suspend fun loadBleFeatureSnapshot(): BleFeatureSnapshot {
+        var config: ClientConfigRepository? = null
+        withTimeoutOrNull(SESSION_CONFIG_WAIT_MS) {
+            config = rolloutRepository.await()
+            config?.awaitSessionConfig(waitForRefresh = false)
         }
-        @Suppress("UNREACHABLE_CODE")
-        emptySet()
+        val loaded = config ?: return BleFeatureSnapshot()
+        val snapshot = loaded.currentSnapshot().takeUnless { it.stale } ?: ClientConfig()
+        fun enabled(feature: RegisteredFeature) = loaded.decideOptionalBle(snapshot, feature).enabled
+        return BleFeatureSnapshot(
+            noteParts = enabled(FeatureRegistry.bleNoteParts),
+            chunkResume = enabled(FeatureRegistry.bleLegacyChunkResume),
+            syncOperation = enabled(FeatureRegistry.bleSyncOperation)
+        )
+    }
 
-    }.orEmpty()
+    private val client = PhoneBluetoothSyncClient(appContext, debugLog).also {
+        it.loadBleFeatureSnapshot = ::loadBleFeatureSnapshot
+    }
 
-    private val client = PhoneBluetoothSyncClient(appContext, debugLog)
     // Radio boundary; production discovery and cancellation still run inside the manager IO deadline.
     internal var probeDevices: (suspend (String, Boolean, (Int, Int) -> Unit) -> PhoneBluetoothWatchProbeBatch)? = null
     private val watchBackgroundTranscoder =
@@ -385,8 +332,7 @@ class PhoneBluetoothSyncManager(
             deviceAddress = deviceAddress, syncSession = syncSession)
     } ?: deviceAddress
 
-    private fun captureNotePartsAccount(): NotePartsAccountFence? {
-        if (!BuildConfig.BLE_NOTE_PARTS_V1) return null
+    private fun captureNotePartsAccount(): NotePartsAccountFence {
         val generation = b2AccountFence()
         val owner = currentPhoneUserId()?.takeIf { it.isNotBlank() }
         return NotePartsAccountFence(owner, generation, currentPhoneUserId, b2AccountFence, canSyncAccount)
@@ -396,18 +342,18 @@ class PhoneBluetoothSyncManager(
         val owner=currentPhoneUserId()?.takeIf { it.isNotBlank() }
         if(cached!=null) {
             check(cached.owner==owner && cached.session===session && (address==null || cached.address==address)) { "蓝牙会话或手机账号已变化，请重新同步" }
-            if (BuildConfig.BLE_NOTE_PARTS_V1 && cached.capabilities.noteParts) session?.notePartsAccount?.check()
+            if (cached.capabilities.noteParts) session?.notePartsAccount?.check()
             return cached
         }
         if (session != null && session.notePartsAccount == null) session.notePartsAccount = captureNotePartsAccount()
         val probe=session?.takeIf{it.isPersistent}?.bindingProbe
         val result=if(probe!=null)BluetoothSyncExchange(session.device.name,session.device.address,LibrarySyncPayload.buildProbeRequest(deviceId),probe)
-            else exchange(withOperationProbe(b2Probe(LibrarySyncPayload.buildProbeRequest(deviceId)),
-                currentCoroutineContext()[BluetoothOperationBudget]),sessionId="$sessionId-binding",deviceAddress=address,syncSession=session)
+            else exchange(client.withSyncObjectsProbe(LibrarySyncPayload.buildProbeRequest(deviceId)),sessionId="$sessionId-binding",deviceAddress=address,syncSession=session)
+        if (probe == null) constrainOptionalBleCapabilities(result.request, result.response)
         currentCoroutineContext()[BtSyncSession]?.observePeer(result.response)
         requireSuccess(result.response)
         B2Routing.checkDiscovery(result.response)
-        if (BuildConfig.BLE_NOTE_PARTS_V1 && result.response.optBoolean(NotePartsSync.FEATURE)) session?.notePartsAccount?.check()
+        if (result.response.optBoolean(NotePartsSync.FEATURE)) session?.notePartsAccount?.check()
         check(currentPhoneUserId()?.takeIf { it.isNotBlank() }==owner) { "手机账号已变化，请重新同步" }
         if(owner!=null && !(allowUnboundClear && result.response.optJSONObject("account")?.opt("bound")==false))requireWatchSyncBinding(result.response,owner)
         return BleSyncBindingSnapshot(result.deviceAddress.ifBlank { address.orEmpty() },owner,session,result.response)
@@ -456,6 +402,16 @@ class PhoneBluetoothSyncManager(
         val offer = guardedOfferForSession(binding, sessionId) ?: return false
         return !B2KindRoute.select(offer, includeNoteAssets = true, libraryReady = repository.binaryArticleStorageReady(),
             booksReady = repository.books?.binaryReady() == true, guarded = true).isEmpty
+    }
+
+    internal suspend fun discoverLibrarySyncTargets(
+        mode: LibrarySyncMode,
+        budget: BluetoothOperationBudget,
+        onSearch: (Int) -> Unit,
+        onProbe: (Int, Int) -> Unit
+    ) = discoverLibraryWithRetry(budget, reconnectDelay) { attempt ->
+        onSearch(attempt)
+        probeLibrarySyncTargets(onProbe, libraryMode = mode)
     }
 
     internal suspend fun probeLibrarySyncTargets(
@@ -523,33 +479,6 @@ class PhoneBluetoothSyncManager(
                 )
             }
             throw throwable
-        }
-    }
-
-    internal suspend fun discoverLibrarySyncTargets(
-        mode: LibrarySyncMode,
-        onSearch: (Int) -> Unit,
-        onProbe: (Int, Int, Int) -> Unit
-    ): PhoneBluetoothProbeTargets {
-        val budget = checkNotNull(currentCoroutineContext()[BluetoothOperationBudget])
-        while (true) {
-            val attempt = budget.nextSearch()
-            onSearch(attempt)
-            try {
-                val targets = probeLibrarySyncTargets({ done, total -> onProbe(attempt, done, total) }, libraryMode = mode)
-                if (targets.devices.isNotEmpty()) {
-                    budget.verifiedAddresses = targets.operationCapableAddresses
-                    budget.ready()
-                    return targets
-                }
-                targets.sessionLease?.close()
-                throw IOException("未找到已打开 WatchRSS 的已配对手表")
-            } catch (failure: Exception) {
-                currentCoroutineContext().ensureActive()
-                if (failure is LibraryBluetoothUnavailable || !isRetryableBluetoothDisconnect(failure)) throw failure
-                budget.searchFailed(failure)
-                reconnectDelay(8_000L)
-            }
         }
     }
 
@@ -878,43 +807,9 @@ class PhoneBluetoothSyncManager(
         var locallyApplied = false
         val expectedPeerId = reusableSession?.device?.remoteDeviceId.orEmpty().ifBlank { device.remoteDeviceId }
         val targetDevice = (reusableSession?.device ?: device).copy(remoteDeviceId = expectedPeerId)
-        val relayedBooks = if (mode == LibrarySyncMode.MERGE && owner != null && !leasedIp && targetDevice.supportsPersistentSession) {
-            try {
-                withTimeout(LIBRARY_FULL_SYNC_TIMEOUT_MS) {
-                    withContext(LibraryB2ProbeOffer(binaryAllowed)) {
-                        relayV3BookBodies(targetDevice, owner, "$sessionId-wrb3", releaseExisting = {
-                            if (operationBudget != null) {
-                                syncSession?.let { session ->
-                                    withTimeout(QUICK_EXCHANGE_TIMEOUT_MS) { session.complete("$sessionId-before-wrb3", handoff = true) }
-                                }
-                            }
-                            syncSession?.close()
-                            syncSession = null
-                            opened = false
-                        }, reuseLegacy = { session ->
-                            session.notePartsAccount = noteAccount
-                            syncSession = session
-                            effectiveDevice = session.device
-                            diagnosticConnections++
-                            session.recoveryGate.tryAcquire()
-                            observeDiagnostics(session)
-                            opened = true
-                        }, budget = operationBudget, onSearch = onSearch)
-                    }
-                }
-            } catch (_: com.lightningstudio.watchrss.phone.syncv3.SyncV3HttpError) {
-                emptySet()
-            } catch (failure: IOException) {
-                if (operationBudget != null) throw failure
-                emptySet()
-            } catch (failure: TimeoutCancellationException) {
-                currentCoroutineContext().ensureActive()
-                if(operationBudget != null) throw failure
-                emptySet()
-            }
-        } else emptySet()
+        // WRB3 acknowledges an evictable cache, so install books through B2 or the legacy package.
         fun selectBinary(probe: JSONObject) = B2KindRoute.select(probe, includeNoteAssets = binaryAllowed && includeNoteAssets,
-            libraryReady = binaryLibraryReady, booksReady = binaryBooksReady && relayedBooks.isEmpty(), guarded = guardedBinary)
+            libraryReady = binaryLibraryReady, booksReady = binaryBooksReady, guarded = guardedBinary)
         suspend fun connect() {
             telemetry?.stage = BtSyncStage.CONNECT
             syncSession?.close()
@@ -1116,8 +1011,7 @@ class PhoneBluetoothSyncManager(
                 if (!binaryRoute.hasBinaryBooks && active.capabilities.books && repository.books != null && (!skipped("books") || !skipped("bookReading"))) {
                     reportProgress(onProgress,PhoneBluetoothSyncStage.SYNCING_BOOKS,0)
                     val legacyCommit = syncSession?.let(::captureLegacyCommit)
-                    val resumeBooks = BuildConfig.BLE_LEGACY_CHUNK_RESUME_V1 &&
-                        active.session?.isPersistent == true && active.capabilities.legacyChunkResume
+                    val resumeBooks = active.session?.isPersistent == true && active.capabilities.legacyChunkResume
                     val bookStaging = if (resumeBooks) {
                         val scope = com.lightningstudio.watchrss.phone.cloud.CloudSnapshotCodec.sha256(
                             com.lightningstudio.watchrss.phone.cloud.CloudProtocolV2.lp(owner.orEmpty(), active.response.getString("deviceId"))
@@ -1141,6 +1035,7 @@ class PhoneBluetoothSyncManager(
                         }
                     }
                     val bookConnection = syncSession?.transport
+                    bookSync.domainFastPath = fastPath != null
                     bookSync.resumeChunks = resumeBooks
                     if (legacyCommit != null) bookSync.commitOwner = { legacyCommit.commit(it) }
                     bookSync.checkOwner = {
@@ -1156,10 +1051,8 @@ class PhoneBluetoothSyncManager(
                         if (legacyCommit != null) legacyCommit.admit()
                         else bookConnection?.admitLegacyCommit(admit) ?: admit()
                     }
-                    bookSync.relayedBooks = relayedBooks
                     bookSync.rollbackWindow = bookRollbackWindow
                     bookSync.diagnosticItem={id,result,code->trace.item("book",id,result,code)}
-                    bookSync.domainFastPath=fastPath!=null
                     bookSync.onApplied = ::recordApplied
                     bookSync.onIssue = { issue ->
                         trace.item("book", issue.bookIdPrefix, "rejected", issue.code, issue.title, issue.reason)
@@ -1987,7 +1880,7 @@ class PhoneBluetoothSyncManager(
         }
         val sessionId="$parentSessionId-notes"
         val legacyCommit = captureLegacyCommit(enclosing)
-        val useParts = BuildConfig.BLE_NOTE_PARTS_V1 && capabilities.noteParts && enclosing.isPersistent
+        val useParts = capabilities.noteParts && enclosing.isPersistent
         val noteAccount = if (useParts) enclosing.notePartsAccount ?: throw B2Exception("AUTH_REVOKED") else null
         val noteTransport = enclosing.transport
         fun checkNoteParts() {
@@ -2426,7 +2319,7 @@ class PhoneBluetoothSyncManager(
             syncReaderPresets(active.device.address, parentSessionId, active, null, onLocalApplied, onResourceProgress)
         }
         val readerBinding = bindingSnapshot(parentSessionId,deviceAddress,syncSession,binding)
-        val resumeChunks = BuildConfig.BLE_LEGACY_CHUNK_RESUME_V1 && readerBinding.session?.isPersistent == true &&
+        val resumeChunks = readerBinding.session?.isPersistent == true &&
             readerBinding.capabilities.legacyChunkResume
         if (readerPresetRepository.exportSnapshot().backgrounds.any {
                 !it.deleted && readerPresetRepository.resourceStore.backgroundFile(it.masterFileName) != null

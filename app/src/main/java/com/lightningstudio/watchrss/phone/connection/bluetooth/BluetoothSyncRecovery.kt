@@ -1,6 +1,5 @@
 package com.lightningstudio.watchrss.phone.connection.bluetooth
 
-import com.lightningstudio.watchrss.phone.BuildConfig
 import org.json.JSONObject
 import java.io.IOException
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -46,6 +45,14 @@ internal class LibraryReconnectLimit(cause: Throwable) : IOException("连续 3 �
 internal class LibraryDisconnectLimit(cause: Throwable) : IOException("10 秒内同步连接断开 3 次", cause)
 
 /** Shared by discovery and every wire route owned by one user operation. */
+internal data class BleFeatureSnapshot(
+    val noteParts: Boolean = false,
+    val chunkResume: Boolean = false,
+    val syncOperation: Boolean = false
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<BleFeatureSnapshot>
+}
+
 internal class BluetoothOperationBudget(private val now: () -> Long) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<BluetoothOperationBudget>
     val id: String = java.util.UUID.randomUUID().toString()
@@ -72,10 +79,36 @@ internal class BluetoothOperationBudget(private val now: () -> Long) : AbstractC
     @Synchronized fun ready() { consecutiveSearchFailures = 0 }
 }
 
+internal suspend fun discoverLibraryWithRetry(
+    budget: BluetoothOperationBudget,
+    pause: suspend (Long) -> Unit,
+    probe: suspend (Int) -> PhoneBluetoothProbeTargets
+): PhoneBluetoothProbeTargets {
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        val target = try {
+            probe(budget.nextSearch())
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (failure is LibraryBluetoothUnavailable || !isRetryableBluetoothDisconnect(failure)) throw failure
+            budget.searchFailed(failure)
+            pause(8_000L)
+            continue
+        }
+        if (target.devices.isNotEmpty()) {
+            budget.ready()
+            return target
+        }
+        target.sessionLease?.close()
+        budget.searchFailed(IOException("未找到已打开 WatchRSS 的已配对手表"))
+        pause(8_000L)
+    }
+}
+
 internal fun withOperationProbe(
     request: JSONObject,
     budget: BluetoothOperationBudget?,
-    enabled: Boolean = BuildConfig.BLE_SYNC_OPERATION_V1
+    enabled: Boolean = true
 ): JSONObject = request.apply {
     if (enabled && budget != null) put("syncOperationId", budget.id)
 }

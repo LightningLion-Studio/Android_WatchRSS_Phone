@@ -519,11 +519,16 @@ class PhoneBluetoothSyncClient(
     private val capabilitiesByAddress = mutableMapOf<String, PhoneWatchCapabilities>()
     private val connectionMutex = Mutex()
 
-    private suspend fun withSyncObjectsProbe(original:JSONObject):JSONObject {
+    internal var loadBleFeatureSnapshot: suspend () -> BleFeatureSnapshot = { BleFeatureSnapshot() }
+
+    internal suspend fun withSyncObjectsProbe(original:JSONObject):JSONObject {
+        val flags = currentCoroutineContext()[BleFeatureSnapshot] ?: loadBleFeatureSnapshot()
+        if (flags.noteParts) original.put(NotePartsSync.FEATURE, true)
+        if (flags.chunkResume) original.put("supportsLegacyChunkResumeV1", true)
         val request = withOperationProbe(b2Probe(original), currentCoroutineContext()[BluetoothOperationBudget])
         if (offerSyncV3()) request.put("syncV3",
             com.lightningstudio.watchrss.phone.syncv3.SyncV3Bluetooth.capability().apply {
-                if (BuildConfig.BLE_SYNC_OPERATION_V1 && currentCoroutineContext()[BluetoothOperationBudget]?.negotiated == true) put("maxControlBytes", 4096)
+                if (currentCoroutineContext()[BluetoothOperationBudget]?.negotiated == true) put("maxControlBytes", 4096)
             })
         if(!com.lightningstudio.watchrss.phone.BuildConfig.SYNC_OBJECTS_V2_LOCAL_OBJECTS)return request
         val capability=syncObjectsCapability?.invoke()?:return request
@@ -982,6 +987,7 @@ class PhoneBluetoothSyncClient(
                 val response = transport.withReadDeadlineBudget(sessionReadInitialTimeoutMs(request, readInitialMs)) {
                     readFrameLogged(transport.inputStream, sessionId, "sessionResponse")
                 }
+                constrainOptionalBleCapabilities(wireRequest, response)
                 val guardedBook = transport.guardedLibrarySelected &&
                     action == "syncBooks" && transport.legacyResponseAdmission != null
                 if (guardedBook) transport.legacyResponseAdmission?.invoke()
@@ -2211,7 +2217,7 @@ class PhoneBluetoothSyncClient(
             )
         }
         if (result.exceptionOrNull() is CancellationException) currentCoroutineContext().ensureActive()
-        if (currentCoroutineContext()[BluetoothOperationBudget] != null && result.isFailure) {
+        if (currentCoroutineContext()[BluetoothOperationBudget]?.negotiated == true && result.isFailure) {
             result.exceptionOrNull()?.let { failure ->
                 if (failure is SecurityException || failure is LibraryBluetoothUnavailable) throw failure
             }
@@ -2390,7 +2396,7 @@ class PhoneBluetoothSyncClient(
             if (result.isFailure) pending?.session?.close()
             if (result.isSuccess) return result.getOrThrow()
             val throwable = result.exceptionOrNull() ?: error("蓝牙探测失败但没有异常")
-            if (currentCoroutineContext()[BluetoothOperationBudget] != null &&
+            if (currentCoroutineContext()[BluetoothOperationBudget]?.negotiated == true &&
                 (throwable is SecurityException || throwable is LibraryBluetoothUnavailable)) throw throwable
             if (throwable is CancellationException) currentCoroutineContext().ensureActive()
             val elapsedMs = elapsedSince(attemptStartedAt)
@@ -2450,6 +2456,7 @@ class PhoneBluetoothSyncClient(
             }
             writeFrameLogged(socket, sessionId, "probeRequest", request)
             val response = readFrameLogged(socket, sessionId, "probeResponse")
+            constrainOptionalBleCapabilities(request, response)
             B2Routing.checkDiscovery(response)
             writeResponseAck(socket, sessionId, success = true, applied = true)
             val connectedSocket = checkNotNull(socket)
@@ -2535,7 +2542,7 @@ class PhoneBluetoothSyncClient(
             if (result.isSuccess) return result.getOrThrow()
 
             val throwable = result.exceptionOrNull() ?: error("蓝牙探测失败但没有异常")
-            if (currentCoroutineContext()[BluetoothOperationBudget] != null &&
+            if (currentCoroutineContext()[BluetoothOperationBudget]?.negotiated == true &&
                 (throwable is SecurityException || throwable is LibraryBluetoothUnavailable)) throw throwable
             if (throwable is CancellationException) {
                 currentCoroutineContext().ensureActive()
@@ -3978,4 +3985,11 @@ private fun JSONObject.toWatchCapabilities(): PhoneWatchCapabilities {
             }
         }
     )
+}
+
+internal fun constrainOptionalBleCapabilities(request: JSONObject, response: JSONObject) {
+    if (request.optString("action") != "syncLibrary" || request.optString("phase") != "probe") return
+    if (request.opt(NotePartsSync.FEATURE) != true) response.remove(NotePartsSync.FEATURE)
+    if (request.opt("supportsLegacyChunkResumeV1") != true) response.remove("supportsLegacyChunkResumeV1")
+    if (!request.has("syncOperationId")) response.remove("supportsSyncOperationV1")
 }

@@ -39,10 +39,8 @@ class PhoneSyncSessionReplayDecisionTest {
         val budget = BluetoothOperationBudget { 0L }
         val probe = LibrarySyncPayload.buildProbeRequest("phone", sentAt, noteParts = false, chunkResume = false)
         org.junit.Assert.assertArrayEquals(expected, framed(withOperationProbe(probe, budget, enabled = false)))
-        if (!com.lightningstudio.watchrss.phone.BuildConfig.BLE_NOTE_PARTS_V1 && !com.lightningstudio.watchrss.phone.BuildConfig.BLE_LEGACY_CHUNK_RESUME_V1 && !com.lightningstudio.watchrss.phone.BuildConfig.BLE_SYNC_OPERATION_V1) {
-            val defaultProbe = LibrarySyncPayload.buildProbeRequest("phone").put("sentAt", sentAt)
-            org.junit.Assert.assertArrayEquals(expected, framed(withOperationProbe(defaultProbe, budget)))
-        }
+        val defaultProbe = LibrarySyncPayload.buildProbeRequest("phone").put("sentAt", sentAt)
+        org.junit.Assert.assertArrayEquals(expected, framed(withOperationProbe(defaultProbe, null)))
         val noteOnly = LibrarySyncPayload.buildProbeRequest("phone", sentAt, noteParts = true, chunkResume = false)
         assertTrue(noteOnly.optBoolean(NotePartsSync.FEATURE))
         assertFalse(noteOnly.has("supportsLegacyChunkResumeV1"))
@@ -50,6 +48,17 @@ class PhoneSyncSessionReplayDecisionTest {
         assertFalse(chunkOnly.has(NotePartsSync.FEATURE))
         assertTrue(chunkOnly.optBoolean("supportsLegacyChunkResumeV1"))
         assertEquals(budget.id, withOperationProbe(chunkOnly, budget, enabled = true).getString("syncOperationId"))
+    }
+
+    @Test
+    fun optionalBleRequiresTheLocalOfferEvenIfAnOldPeerAdvertisesEverything() {
+        val response = JSONObject().put(NotePartsSync.FEATURE, true)
+            .put("supportsLegacyChunkResumeV1", true).put("supportsSyncOperationV1", true)
+        val request = LibrarySyncPayload.buildProbeRequest("phone", 17L, noteParts = true, chunkResume = false)
+        constrainOptionalBleCapabilities(request, response)
+        assertTrue(response.getBoolean(NotePartsSync.FEATURE))
+        assertFalse(response.has("supportsLegacyChunkResumeV1"))
+        assertFalse(response.has("supportsSyncOperationV1"))
     }
 
     @Test

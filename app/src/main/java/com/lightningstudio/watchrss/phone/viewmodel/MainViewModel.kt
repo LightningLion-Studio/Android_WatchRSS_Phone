@@ -946,28 +946,23 @@ class MainViewModel(
                     bluetoothDevicePrompt = null,
                     conflictPrompt = null
                 )
-                val budget = if (com.lightningstudio.watchrss.phone.BuildConfig.BLE_SYNC_OPERATION_V1) BluetoothOperationBudget(android.os.SystemClock::elapsedRealtime) else EmptyCoroutineContext
+                val features = bluetoothSyncManager.loadBleFeatureSnapshot()
+                val budget = if (features.syncOperation) BluetoothOperationBudget(android.os.SystemClock::elapsedRealtime) else null
                 val probeTargets = runCatching {
-                    withContext((telemetry ?: EmptyCoroutineContext) + budget) {
-                        if (budget is BluetoothOperationBudget) bluetoothSyncManager.discoverLibrarySyncTargets(mode, onSearch = { attempt ->
-                            if (attempt > 1) {
-                                val status = "正在重连手表（第 $attempt 次搜索）"
-                                sessionState.value = sessionState.value.copy(syncStatusMessage = status)
-                                updateSmoothedSyncProgress(MainSyncProgressUi(phase = status, percent = 0))
-                            }
-                        }, onProbe = { attempt, done, total ->
-                            if (attempt == 1) updateBluetoothProbeProgress(done, total)
-                        }) else bluetoothSyncManager.probeLibrarySyncTargets(::updateBluetoothProbeProgress, libraryMode = mode)
+                    withContext((telemetry ?: EmptyCoroutineContext) + features + (budget ?: EmptyCoroutineContext)) {
+                        if (budget == null) {
+                            bluetoothSyncManager.probeLibrarySyncTargets(::updateBluetoothProbeProgress, libraryMode = mode)
+                        } else {
+                            bluetoothSyncManager.discoverLibrarySyncTargets(mode, budget, onSearch = { attempt ->
+                                if (attempt > 1) {
+                                    val status = "正在重连手表（第 ${attempt} 次搜索）"
+                                    sessionState.value = sessionState.value.copy(syncStatusMessage = status)
+                                    updateSmoothedSyncProgress(MainSyncProgressUi(phase = status, percent = 0))
+                                }
+                            }, onProbe = ::updateBluetoothProbeProgress)
+                        }
                     }
                 }.getOrElse { throwable ->
-                    if (budget is BluetoothOperationBudget && throwable is kotlinx.coroutines.CancellationException) {
-                        clearSmoothedSyncProgress()
-                        sessionState.value = sessionState.value.copy(
-                            isBusy = false, message = null, syncStatusMessage = null,
-                            syncStatusError = null, error = null, bluetoothDevicePrompt = null, conflictPrompt = null
-                        )
-                        throw throwable
-                    }
                     telemetry?.finishFailure(throwable)
                     clearSmoothedSyncProgress()
                     sessionState.value = sessionState.value.copy(
@@ -987,6 +982,7 @@ class MainViewModel(
                     )
                     return@launch
                 }
+                budget?.verifiedAddresses = probeTargets.operationCapableAddresses
                 val reachableDevices = probeTargets.devices
                 when (reachableDevices.size) {
                     0 -> {
@@ -1012,9 +1008,9 @@ class MainViewModel(
                         sessionState.value = sessionState.value.copy(
                             syncTransportLabel = transportLabel(device.address)
                         )
-                        if (budget is BluetoothOperationBudget) withContext(budget) {
+                        withContext(features + (budget?.takeIf { device.address in it.verifiedAddresses } ?: EmptyCoroutineContext)) {
                             runLibrarySync(device.toUi(), probeTargets.sessionLease, forceFull, mode, telemetry, probeTargets.rollout)
-                        } else runLibrarySync(device.toUi(), probeTargets.sessionLease, forceFull, mode, telemetry, probeTargets.rollout)
+                        }
                     }
                     else -> {
                         clearSmoothedSyncProgress()
@@ -1047,9 +1043,9 @@ class MainViewModel(
                             if (librarySyncSelection === selection) librarySyncSelection = null
                         }
                         if (selected != null) {
-                            if (budget is BluetoothOperationBudget) withContext(budget) {
+                            withContext(features + (budget?.takeIf { selected.address in it.verifiedAddresses } ?: EmptyCoroutineContext)) {
                                 runLibrarySync(selected, forceFull = forceFull, mode = mode, telemetry = telemetry, rollout = probeTargets.rollout)
-                            } else runLibrarySync(selected, forceFull = forceFull, mode = mode, telemetry = telemetry, rollout = probeTargets.rollout)
+                            }
                         }
                     }
                 }

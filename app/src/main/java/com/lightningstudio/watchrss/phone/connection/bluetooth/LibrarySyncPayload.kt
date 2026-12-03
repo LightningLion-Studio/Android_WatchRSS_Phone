@@ -1,6 +1,5 @@
 package com.lightningstudio.watchrss.phone.connection.bluetooth
 
-import com.lightningstudio.watchrss.phone.BuildConfig
 
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
 import com.lightningstudio.watchrss.phone.data.db.PhoneRssSourceEntity
@@ -126,7 +125,7 @@ object LibrarySyncPayload {
     }
 
     fun buildProbeRequest(deviceId: String): JSONObject =
-        buildProbeRequest(deviceId, System.currentTimeMillis(), BuildConfig.BLE_NOTE_PARTS_V1, BuildConfig.BLE_LEGACY_CHUNK_RESUME_V1)
+        buildProbeRequest(deviceId, System.currentTimeMillis(), false, false)
 
     internal fun buildProbeRequest(deviceId: String, sentAt: Long, noteParts: Boolean, chunkResume: Boolean): JSONObject {
         return JSONObject().apply {

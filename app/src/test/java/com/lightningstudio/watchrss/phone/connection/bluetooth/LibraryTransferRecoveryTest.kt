@@ -9,6 +9,25 @@ import org.junit.Test
 
 class LibraryTransferRecoveryTest {
     @Test
+    fun discoveryRetriesEmptySearchesUntilThirdFailureOrDeviceFound() = runBlocking {
+        for (found in listOf(false, true)) {
+            val waits = mutableListOf<Long>()
+            val searches = mutableListOf<Int>()
+            val watch = PhoneBluetoothWatchDevice("watch", "00:00:00:00:00:01", 1, "watch")
+            val result = runCatching {
+                discoverLibraryWithRetry(BluetoothOperationBudget { 0L }, { waits += it }) { attempt ->
+                    searches += attempt
+                    PhoneBluetoothProbeTargets(if (found && attempt == 3) listOf(watch) else emptyList())
+                }
+            }
+            assertEquals(listOf(1, 2, 3), searches)
+            assertEquals(listOf(8_000L, 8_000L), waits)
+            if (found) assertEquals(listOf(watch), result.getOrThrow().devices)
+            else assertTrue(result.exceptionOrNull() is LibraryReconnectLimit)
+        }
+    }
+
+    @Test
     fun thirdDisconnectWithinTenSecondsStopsBeforeSearchingAgain() = runBlocking {
         var clock = 0L
         val searches = mutableListOf<Int>()

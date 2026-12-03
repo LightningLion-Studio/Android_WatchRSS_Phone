@@ -206,6 +206,9 @@ internal class ClientConfigRepository(
     fun decide(config: ClientConfig, feature: RegisteredFeature, eligible: Boolean) =
         decide(config, feature, eligible, debugOverride(feature))
 
+    fun decideOptionalBle(config: ClientConfig, feature: RegisteredFeature, debugBuild: Boolean = BuildConfig.DEBUG) =
+        decide(config, feature, eligible = true, override = if (debugBuild) debugOverride(feature) else null)
+
     private fun decide(
         config: ClientConfig,
         feature: RegisteredFeature,

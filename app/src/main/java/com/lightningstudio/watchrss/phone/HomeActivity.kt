@@ -1,5 +1,12 @@
 package com.lightningstudio.watchrss.phone
 
+import com.lightningstudio.watchrss.phone.connection.watchs.WatchSBleBindingPage
+import com.lightningstudio.watchrss.phone.connection.watchs.WatchSBleBindingPrompt
+import com.lightningstudio.watchrss.phone.connection.watchs.WatchSBookPicker
+import com.lightningstudio.watchrss.phone.connection.watchs.WatchSBookSendSheet
+import com.lightningstudio.watchrss.phone.connection.watchs.WatchSHomeCard
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -121,6 +128,23 @@ class HomeActivity : ComponentActivity() {
             pendingBluetoothAction = null
         }
 
+    private var afterWatchSNotificationRequest: (() -> Unit)? = null
+    private val watchSNotificationLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+            afterWatchSNotificationRequest?.invoke()
+            afterWatchSNotificationRequest = null
+        }
+
+    private fun openWatchSBookPicker(open: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            afterWatchSNotificationRequest = open
+            watchSNotificationLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        } else open()
+    }
+
     private val exportBackupLauncher =
         registerForActivityResult(ActivityResultContracts.CreateDocument(WATCHRSS_BACKUP_MIME_TYPE)) { uri ->
             if (uri == null) {
@@ -185,6 +209,32 @@ class HomeActivity : ComponentActivity() {
             WatchRssPhoneTheme {
                 WatchSyncBindingHost(viewModel)
                 ProvideReaderPreset(container.readerPresetRepository) {
+                    val watchS = container.watchSBooks
+                    val watchBinding by watchS.bindings.ui.collectAsState()
+                    val bookTransfer by watchS.transfer.collectAsState()
+                    var bindingPage by rememberSaveable { mutableStateOf(false) }
+                    var bookPicker by rememberSaveable { mutableStateOf(false) }
+                    androidx.compose.runtime.DisposableEffect(bindingPage) {
+                        watchSBindingPage = bindingPage
+                        watchS.bindingForeground(bindingPage && watchSStarted)
+                        onDispose {
+                            if (bindingPage) {
+                                watchSBindingPage = false
+                                watchS.bindingForeground(false)
+                            }
+                        }
+                    }
+                    if (bindingPage) {
+                        WatchSBleBindingPage(watchBinding,
+                            begin = { ensureBluetoothPermissions(watchS::beginBinding) },
+                            unbind = { watchS.bindings.unbind() }, close = { bindingPage = false })
+                    }
+                    watchBinding.request?.let { request ->
+                        WatchSBleBindingPrompt(request) { allowed -> watchS.bindings.decide(request, allowed) }
+                    }
+                    if (bookPicker) WatchSBookPicker(watchS) { bookPicker = false }
+                    bookTransfer?.let { WatchSBookSendSheet(it, watchS::dismiss) }
+
                     val state by viewModel.uiState.collectAsState()
                     val updateState by appUpdateDownloader.state.collectAsState()
                     val currentStorageUsedBytes by storageUsedBytes
@@ -202,6 +252,21 @@ class HomeActivity : ComponentActivity() {
                     ) {
                         MainScreen(
                         uiState = state,
+                        watchSCard = {
+                            WatchSHomeCard(
+                                bound = watchBinding.watch != null,
+                                action = {
+                                    ensureBluetoothPermissions {
+                                        if (watchBinding.watch != null) openWatchSBookPicker { bookPicker = true }
+                                        else {
+                                            bindingPage = true
+                                            if (!watchBinding.waiting && watchBinding.request == null) watchS.beginBinding()
+                                        }
+                                    }
+                                },
+                                settings = { bindingPage = true }
+                            )
+                        },
                         onReauthenticate = if (
                             com.lightningstudio.watchrss.phone.account.rememberAccountSessionStatus(container.accountRepository) ==
                             com.lightningstudio.watchrss.phone.account.AccountSessionStatus.EXPIRED
@@ -485,6 +550,21 @@ class HomeActivity : ComponentActivity() {
         .replace(Regex("`([^`]+)`"), "$1")
         .replace(Regex("\\[([^]]+)]\\([^)]+\\)"), "$1")
         .trim()
+
+    private var watchSBindingPage = false
+    private var watchSStarted = false
+
+    override fun onStart() {
+        super.onStart()
+        watchSStarted = true
+        (application as PhoneCompanionApplication).container.watchSBooks.bindingForeground(watchSBindingPage)
+    }
+
+    override fun onStop() {
+        watchSStarted = false
+        (application as PhoneCompanionApplication).container.watchSBooks.bindingForeground(false)
+        super.onStop()
+    }
 
     override fun onPause() {
         super.onPause()

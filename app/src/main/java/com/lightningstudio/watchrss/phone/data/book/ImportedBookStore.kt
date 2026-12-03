@@ -245,6 +245,23 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
             JSONObject(row.stateJson).takeUnless { it.getBoolean("deleted") }?.let { it to file }
         }
     }
+    internal suspend fun watchSBookId(id: String): String =
+        db.appMetaDao().getString("watchs_book_lineage:$id") ?: id
+
+    /** The import store identifies package contents. A confirmed replacement preserves its Watch S identity. */
+    internal suspend fun recordWatchSBookReplacement(previousId: String, replacementChapterUrl: String) {
+        val replacement = dao.chapterByUrl(replacementChapterUrl) ?: return
+        if (replacement.bookId == previousId) return
+        db.appMetaDao().setIfAbsent(AppMetaEntity("watchs_book_lineage:${replacement.bookId}", watchSBookId(previousId)))
+    }
+
+    internal suspend fun availableBookForWatchS(id: String): Pair<JSONObject, File>? {
+        val row = dao.get(id) ?: return null
+        val state = JSONObject(row.stateJson)
+        if (state.getBoolean("deleted")) return null
+        return state to (availablePackage(row) ?: return null)
+    }
+
     internal fun binaryPackage(id: String, hash: String): File = BookPackageFiles.binary(directory, id, hash)
     internal suspend fun resolvePackage(
         id: String, revision: BookPackageFiles.Revision, work: () -> Unit

@@ -374,7 +374,8 @@ fun MainScreen(
     onDismissSupportAlert: () -> Unit,
     tipSuppression: TipSuppressionState? = null,
     supportDestination: String? = null,
-    onSupportDestinationConsumed: () -> Unit = {}
+    onSupportDestinationConsumed: () -> Unit = {},
+    watchSCard: (@Composable () -> Unit)? = null
 ) {
     var selectedContentChannelKey by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedReaderArticleId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -1252,6 +1253,7 @@ fun MainScreen(
                         ) {
                             when (destination) {
                                 MainPage.DASHBOARD -> DashboardPage(
+                                    watchSCard = watchSCard,
                                     uiState = uiState,
                                     articlesBySource = articlesBySource,
                                     contentPadding = contentPadding,
@@ -1360,6 +1362,7 @@ fun MainScreen(
                                 .zIndex(0.5f)
                         ) {
                             DashboardPage(
+                                watchSCard = watchSCard,
                                 uiState = uiState,
                                 articlesBySource = articlesBySource,
                                 contentPadding = contentPadding,
@@ -1423,6 +1426,7 @@ fun MainScreen(
                     fun RenderTopLevelPage(topLevelPage: MainPage) {
                         when (topLevelPage) {
                             MainPage.DASHBOARD -> DashboardPage(
+                                watchSCard = watchSCard,
                                 uiState = uiState,
                                 articlesBySource = articlesBySource,
                                 contentPadding = contentPadding,
@@ -2916,6 +2920,7 @@ private fun DashboardImportCard(onClick: () -> Unit) {
 
 @Composable
 private fun DashboardPage(
+    watchSCard: (@Composable () -> Unit)?,
     uiState: MainUiState,
     articlesBySource: Map<String, List<PhoneArticleEntity>>,
     contentPadding: PaddingValues,
@@ -2971,6 +2976,7 @@ private fun DashboardPage(
                 ),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                watchSCard?.let { card -> item(key = "watch-s") { card() } }
                 if (storageUsedBytes >= AppStorageManager.CLEANUP_REMINDER_BYTES) {
                     item {
                         StorageCleanupReminderCard(

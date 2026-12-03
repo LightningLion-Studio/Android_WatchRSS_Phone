@@ -650,6 +650,11 @@ class PhoneCompanionRepository(
                 replaceExistingArticles = inspection.imported.kind != LocalContentImportKind.TXT
             )
             books?.ensureRegistered()
+            if (replacingBook != null) {
+                inspection.imported.source.items.firstOrNull()?.let { chapter ->
+                    books?.recordWatchSBookReplacement(replacingBook.bookId, chapter.url)
+                }
+            }
             return@withContext PhoneLocalContentImportResult(
                 source = result.source,
                 articleCount = result.articleCount,

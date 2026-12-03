@@ -22,6 +22,8 @@
         android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <!-- Samsung FlipFont packages have no exported component to query. The font library
          filters this visibility to com.monotype.android.font.* and only reads font assets. -->
     <uses-permission
@@ -42,6 +44,8 @@
         android:theme="@style/Theme.WatchRSS"
         android:networkSecurityConfig="@xml/network_security_config"
         android:usesCleartextTraffic="true">
+        <service android:name=".connection.watchs.WatchSBookService"
+            android:exported="false" android:foregroundServiceType="connectedDevice" />
         <service android:name=".diagnostics.SyncDiagnosticService" android:exported="false" android:permission="android.permission.DUMP" />
         <provider
             android:name="androidx.core.content.FileProvider"

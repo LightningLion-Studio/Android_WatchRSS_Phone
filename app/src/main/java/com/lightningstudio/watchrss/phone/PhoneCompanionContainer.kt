@@ -312,6 +312,14 @@ class PhoneCompanionContainer(context: Context) {
     private val bookStore by lazy {com.lightningstudio.watchrss.phone.data.book.ImportedBookStore(database,
         java.io.File(appContext.filesDir,"imported_books"),articleContentStore,deviceIdentity.deviceId)}
 
+    internal val watchSBooks by lazy {
+        com.lightningstudio.watchrss.phone.connection.watchs.WatchSBookController(
+            appContext, com.lightningstudio.watchrss.phone.connection.watchs.WatchSBookSource(
+                bookStore, java.io.File(appContext.cacheDir, "watchs-books")
+            )
+        )
+    }
+
     private val bleDomains by lazy {com.lightningstudio.watchrss.phone.data.ble.BleDomainStore(database,appContext.filesDir)}
 
     val repository: PhoneCompanionRepository by lazy {

@@ -340,6 +340,9 @@ fun MainScreen(
     onOpenProfile: () -> Unit,
     onOpenNotes: () -> Unit,
     storageUsedBytes: Long,
+    storageCleanableBytes: Long = 0L,
+    showStorageCleanupReminder: Boolean = storageUsedBytes >= AppStorageManager.CLEANUP_REMINDER_BYTES &&
+        storageCleanableBytes >= AppStorageManager.CLEANUP_REMINDER_MIN_CLEANABLE_BYTES,
     onOpenStorage: () -> Unit,
     onChooseBluetoothDevice: (MainBluetoothDeviceUi) -> Unit,
     onDismissBluetoothDevicePrompt: () -> Unit,
@@ -1265,6 +1268,8 @@ fun MainScreen(
                                     onOpenProfile = onOpenProfile,
                                     onOpenNotes = onOpenNotes,
                                     storageUsedBytes = storageUsedBytes,
+                                    storageCleanableBytes = storageCleanableBytes,
+                                    showStorageCleanupReminder = showStorageCleanupReminder,
                                     onOpenStorage = onOpenStorage,
                                     onExportBluetoothLog = onExportBluetoothLog,
                                     onOpenImports = {
@@ -1373,6 +1378,8 @@ fun MainScreen(
                                 onOpenProfile = onOpenProfile,
                                 onOpenNotes = onOpenNotes,
                                 storageUsedBytes = storageUsedBytes,
+                                storageCleanableBytes = storageCleanableBytes,
+                                showStorageCleanupReminder = showStorageCleanupReminder,
                                 onOpenStorage = onOpenStorage,
                                 onExportBluetoothLog = onExportBluetoothLog,
                                 onOpenImports = {
@@ -1436,6 +1443,8 @@ fun MainScreen(
                                 onOpenProfile = onOpenProfile,
                                 onOpenNotes = onOpenNotes,
                                 storageUsedBytes = storageUsedBytes,
+                                storageCleanableBytes = storageCleanableBytes,
+                                showStorageCleanupReminder = showStorageCleanupReminder,
                                 onOpenStorage = onOpenStorage,
                                 onExportBluetoothLog = onExportBluetoothLog,
                                 onOpenImports = {
@@ -2929,6 +2938,9 @@ private fun DashboardPage(
     onOpenProfile: () -> Unit,
     onOpenNotes: () -> Unit,
     storageUsedBytes: Long,
+    storageCleanableBytes: Long = 0L,
+    showStorageCleanupReminder: Boolean = storageUsedBytes >= AppStorageManager.CLEANUP_REMINDER_BYTES &&
+        storageCleanableBytes >= AppStorageManager.CLEANUP_REMINDER_MIN_CLEANABLE_BYTES,
     onOpenStorage: () -> Unit,
     onExportBluetoothLog: () -> Unit,
     onOpenImports: () -> Unit,
@@ -2971,10 +2983,11 @@ private fun DashboardPage(
                 ),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                if (storageUsedBytes >= AppStorageManager.CLEANUP_REMINDER_BYTES) {
+                if (showStorageCleanupReminder) {
                     item {
                         StorageCleanupReminderCard(
                             usedBytes = storageUsedBytes,
+                            cleanableBytes = storageCleanableBytes,
                             onOpenStorage = onOpenStorage
                         )
                     }
@@ -3079,6 +3092,7 @@ private fun DashboardPage(
 @Composable
 private fun StorageCleanupReminderCard(
     usedBytes: Long,
+    cleanableBytes: Long = 0L,
     onOpenStorage: () -> Unit
 ) {
     ElevatedCard(
@@ -3103,7 +3117,11 @@ private fun StorageCleanupReminderCard(
                 }
             }
             Text(
-                "可以清理缓存和手表视频副本，原始照片与视频不会被删除。",
+                if (cleanableBytes > 0L) {
+                    "可清理缓存与手表视频副本 ${formatStorageBytes(cleanableBytes)}，原始照片与视频不会被删除。"
+                } else {
+                    "可以清理缓存和手表视频副本，原始照片与视频不会被删除。"
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onErrorContainer
             )

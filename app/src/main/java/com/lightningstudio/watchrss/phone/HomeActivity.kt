@@ -105,6 +105,8 @@ class HomeActivity : ComponentActivity() {
     }
     private val pendingAnnouncement = mutableStateOf<PhoneAnnouncement?>(null)
     private val storageUsedBytes = mutableStateOf(0L)
+    private val storageCleanableBytes = mutableStateOf(0L)
+    private val showStorageCleanupReminder = mutableStateOf(false)
     private val reviewCoordinator by lazy {
         (application as PhoneCompanionApplication).container.oppoReviewCoordinator
     }
@@ -188,6 +190,8 @@ class HomeActivity : ComponentActivity() {
                     val state by viewModel.uiState.collectAsState()
                     val updateState by appUpdateDownloader.state.collectAsState()
                     val currentStorageUsedBytes by storageUsedBytes
+                    val currentStorageCleanableBytes by storageCleanableBytes
+                    val currentShowStorageCleanupReminder by showStorageCleanupReminder
                     val tipSuppression = remember { TipSuppressionState() }
 
                     LaunchedEffect(Unit) {
@@ -232,6 +236,8 @@ class HomeActivity : ComponentActivity() {
                         startActivity(NotesActivity.createIntent(this@HomeActivity))
                     },
                     storageUsedBytes = currentStorageUsedBytes,
+                    storageCleanableBytes = currentStorageCleanableBytes,
+                    showStorageCleanupReminder = currentShowStorageCleanupReminder,
                     onOpenStorage = {
                         startActivity(SettingsActivity.createIntent(this@HomeActivity, openStorage = true))
                     },
@@ -467,8 +473,12 @@ class HomeActivity : ComponentActivity() {
         super.onResume()
         val manager = (application as PhoneCompanionApplication).container.appStorageManager
         lifecycleScope.launch {
-            runCatching { manager.totalBytes() }
-                .onSuccess { storageUsedBytes.value = it }
+            runCatching { manager.summaryStats() }
+                .onSuccess { stats ->
+                    storageUsedBytes.value = stats.totalBytes
+                    storageCleanableBytes.value = stats.cleanableBytes
+                    showStorageCleanupReminder.value = stats.shouldRemindCleanup
+                }
         }
         (appUpdateDownloader.state.value as? AppUpdateState.Ready)?.let { ready ->
             if (packageManager.canRequestPackageInstalls()) {

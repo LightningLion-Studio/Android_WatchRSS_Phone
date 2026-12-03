@@ -81,4 +81,46 @@ class AppStorageManagerTest {
         manager.clearCache()
         assertEquals(first+2000,manager.totalBytes())
     }
+
+    @Test fun breakdownSeparatesBooksArticleTextAndSyncCache() = runBlocking {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val root = context.filesDir
+        File(root, "imported_books/book1.bin").apply { parentFile!!.mkdirs(); writeBytes(ByteArray(1200)) }
+        File(root, "imported_text/article1.txt").apply { parentFile!!.mkdirs(); writeBytes(ByteArray(2300)) }
+        File(root, "syncv2/obj1.bin").apply { parentFile!!.mkdirs(); writeBytes(ByteArray(3400)) }
+        File(root, "cloud-cache/chunk1.bin").apply { parentFile!!.mkdirs(); writeBytes(ByteArray(600)) }
+        File(root, "notes/assets/pic.bin").apply { parentFile!!.mkdirs(); writeBytes(ByteArray(500)) }
+
+        val stats = AppStorageManager(context).calculate()
+        assertEquals(1200L, stats.importedBooksBytes)
+        assertEquals(2300L, stats.articleTextBytes)
+        assertEquals(4000L, stats.syncCacheBytes)
+        assertTrue(stats.otherBytes >= 500L)
+        assertEquals(
+            stats.totalBytes,
+            stats.originalBackgroundBytes + stats.watchBackgroundBytes + stats.fontBytes +
+                stats.cacheBytes + stats.databaseBytes + stats.importedBooksBytes +
+                stats.articleTextBytes + stats.syncCacheBytes + stats.otherBytes
+        )
+    }
+
+    @Test fun cleanupReminderRequiresBothTotalAndCleanableThresholds() {
+        val mb = 1024L * 1024L
+        val largeDbSmallCache = AppStorageStats(
+            totalBytes = 940L * mb,
+            originalBackgroundBytes = 0L,
+            watchBackgroundBytes = 0L,
+            fontBytes = 55L * mb,
+            cacheBytes = 66L * mb,
+            databaseBytes = 466L * mb,
+            otherBytes = 353L * mb
+        )
+        assertFalse(largeDbSmallCache.shouldRemindCleanup)
+
+        val largeDbLargeCache = largeDbSmallCache.copy(cacheBytes = 120L * mb, totalBytes = 994L * mb)
+        assertTrue(largeDbLargeCache.shouldRemindCleanup)
+
+        val smallTotalLargeCache = largeDbSmallCache.copy(totalBytes = 850L * mb, cacheBytes = 200L * mb)
+        assertFalse(smallTotalLargeCache.shouldRemindCleanup)
+    }
 }

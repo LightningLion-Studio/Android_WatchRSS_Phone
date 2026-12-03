@@ -1922,19 +1922,36 @@ class PhoneCloudSyncService(
             accountRepository.session.value?.let(::cleanRetiredLegacyCache) ?: 0L
         }
 
-    // Called under syncMutex. A feature flag alone does not prove the v2 lane is live.
+    // Called under syncMutex. A feature flag alone does not prove the v2/v3 lane is live.
     private fun cleanRetiredLegacyCache(session: PhoneAccountSession): Long = runCatching {
-        if (!usesSyncV2 || syncV2Product.headOwner(session.userId) == null ||
+        val v3Live = syncV3Activated(session)
+        val v2Live = usesSyncV2 && syncV2Product.headOwner(session.userId) != null
+        if ((!v3Live && !v2Live) ||
             !accountRepository.hasUsableSession || accountRepository.cloudSessionChanging ||
             cloudResetPaused(session) || formatWritePolicy.localMigration ||
             _restoreWarnings.value.any { !it.permanent }) return@runCatching 0L
         checkApprovalOwner(session)
         val scope = client.scopeId(session)
-        cache.pruneRetiredChunks(scope, System.currentTimeMillis() - TransferTemporaryFiles.GRACE_MILLIS) {
+        var freed = cache.pruneRetiredChunks(scope, System.currentTimeMillis() - TransferTemporaryFiles.GRACE_MILLIS) {
             !migrationPreferences.hasPending(migrationContext()) &&
                 !recordStore.hasCycleBlockers(scope) &&
-                syncV2Product.headOwner(session.userId) != null
+                (v3Live || syncV2Product.headOwner(session.userId) != null)
         }
+        if (v3Live) {
+            // Sync v3 is active: retired Sync v1 record store and Sync v2 local object cache are no longer needed.
+            runCatching {
+                recordStore.clear(scope)
+                freed += recordStore.compact()
+            }
+            val syncV2Dir = java.io.File(appContext.filesDir, "syncv2")
+            if (syncV2Dir.exists()) {
+                val before = syncV2Dir.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
+                syncV2Dir.deleteRecursively()
+                val after = if (syncV2Dir.exists()) syncV2Dir.walkBottomUp().filter { it.isFile }.sumOf { it.length() } else 0L
+                freed += (before - after).coerceAtLeast(0L)
+            }
+        }
+        freed
     }.getOrDefault(0L)
 
     private var migrationRetryScope: String? = null

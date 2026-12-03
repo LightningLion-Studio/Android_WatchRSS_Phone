@@ -252,6 +252,13 @@ class PhoneCompanionContainer(context: Context) {
 
     val appStorageManager: AppStorageManager by lazy { AppStorageManager(appContext) }
 
+    suspend fun compactStorageDatabase(): Long = appStorageManager.compactDatabase(
+        database = database.openHelper.writableDatabase,
+        cleanRetiredCloudCache = {
+            if (accountRepository.hasUsableSession) cloudSyncService.cleanRetiredLegacyCache() else 0L
+        }
+    )
+
     val readerPresetRepository: ReaderPresetRepository by lazy {
         ReaderPresetRepository(
             context = appContext,

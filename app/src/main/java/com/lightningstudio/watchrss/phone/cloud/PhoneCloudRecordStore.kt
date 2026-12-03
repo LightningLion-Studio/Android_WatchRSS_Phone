@@ -35,10 +35,11 @@ internal interface CloudRecordState {
     fun save(owner: String, id: String, revision: String, hash: String)
     fun advance(owner: String, cursor: String)
     fun clear(owner: String)
+    fun compact(): Long = 0L
 }
 
 /** Dedicated app-private SQLite, never the unbounded shared-preferences XML. */
-internal class PhoneCloudRecordStore(context: Context) : SQLiteOpenHelper(context, "cloud-records-v1.db", null, 7), CloudRecordState {
+internal class PhoneCloudRecordStore(private val appContext: Context) : SQLiteOpenHelper(appContext, "cloud-records-v1.db", null, 7), CloudRecordState {
     override fun onOpen(db:SQLiteDatabase) {
         super.onOpen(db)
         db.execSQL("CREATE INDEX IF NOT EXISTS raw_documents_owner_access ON raw_documents(owner,access)")
@@ -154,4 +155,12 @@ internal class PhoneCloudRecordStore(context: Context) : SQLiteOpenHelper(contex
         writableDatabase.insertWithOnConflict("cursors", null, ContentValues().apply { put("owner", owner); put("revision", cursor) }, SQLiteDatabase.CONFLICT_REPLACE)
     }
     override fun clear(owner: String) { writableDatabase.delete("raw_document_versions","owner=?",arrayOf(owner)); writableDatabase.delete("raw_documents","owner=?",arrayOf(owner));writableDatabase.delete("pending_records","owner=?",arrayOf(owner)); writableDatabase.delete("rss_states", "owner=?", arrayOf(owner)); writableDatabase.delete("raw_records", "owner=?", arrayOf(owner)); writableDatabase.delete("quarantine", "owner=?", arrayOf(owner)); writableDatabase.delete("records", "owner=?", arrayOf(owner)); writableDatabase.delete("cursors", "owner=?", arrayOf(owner)) }
+    override fun compact(): Long {
+        val file = appContext.getDatabasePath("cloud-records-v1.db")
+        val before = if (file.isFile) file.length() else 0L
+        if (before <= 0L) return 0L
+        runCatching { writableDatabase.execSQL("VACUUM") }
+        val after = if (file.isFile) file.length() else 0L
+        return (before - after).coerceAtLeast(0L)
+    }
 }

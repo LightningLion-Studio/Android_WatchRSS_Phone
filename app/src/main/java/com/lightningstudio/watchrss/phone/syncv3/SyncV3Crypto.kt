@@ -48,6 +48,9 @@ internal class SyncV3Keys(val accountId: String, private val accountKey: (Long) 
         sha(lp(utf8("$V3_CONTEXT/domain-salt"), utf8(accountId), u32(version)))
     }
 
+    fun hasKey(version: Long): Boolean =
+        version in 1..0xffffffffL && accountKey(version)?.size == 32
+
     fun domain(version: Long, name: String): ByteArray = with(SyncV2Codec) {
         if (version !in 1..0xffffffffL) throw SyncV3Error("client_key_unavailable")
         val key = accountKey(version)?.takeIf { it.size == 32 }
@@ -65,6 +68,8 @@ internal class SyncV3Keys(val accountId: String, private val accountKey: (Long) 
 }
 
 internal class SyncV3OpCodec(private val keys: SyncV3Keys) {
+    fun hasKey(version: Long): Boolean = keys.hasKey(version)
+
     data class Secrets(val key: ByteArray, val aad: ByteArray, val nonce: ByteArray)
 
     fun secrets(envelope: JSONObject): Secrets = with(SyncV2Codec) {

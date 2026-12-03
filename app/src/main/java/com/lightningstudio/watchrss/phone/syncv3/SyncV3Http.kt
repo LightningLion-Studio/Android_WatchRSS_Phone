@@ -191,6 +191,7 @@ internal class SyncV3Http(
     private val directExecute: (suspend (Request) -> Response)? = null,
     private val downloadCache: SyncV3DownloadUrlCache = SyncV3DownloadUrlCache(),
     private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val onServerTime: (Long) -> Unit = {},
     private val execute: suspend (Request.Builder) -> Response
 ) {
     private val endpoint = baseUrl.trimEnd('/').toHttpUrl().newBuilder()
@@ -205,6 +206,7 @@ internal class SyncV3Http(
         if (status.has("libraryId") && !status.isNull("libraryId")) {
             downloadCache.observeLibrary(status.optString("libraryId"))
         }
+        status.optLong("serverTimeMs", 0L).takeIf { it > 0L }?.let(onServerTime)
     }
 
     fun clearDownloadUrlCache() {
@@ -220,6 +222,7 @@ internal class SyncV3Http(
     private suspend fun <T> call(builder: Request.Builder, read: (Response) -> T): T =
         withContext(Dispatchers.IO) {
             execute(builder).use { response ->
+                response.headers.getInstant("Date")?.toEpochMilli()?.let(onServerTime)
                 if (!response.isSuccessful) {
                     val error = runCatching { JSONObject(response.peekBody(32 * 1024L).string()).getJSONObject("error") }.getOrNull()
                     val code = error?.optString("code")?.takeIf(String::isNotBlank)

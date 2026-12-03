@@ -36,8 +36,16 @@ internal class SyncV3PhoneRuntime(
     private val reader = SyncV3BlobReader(http, blobs) { cid -> localBlob(cid)?.readBytes() ?: cache.read(cid) }
     private val store = SyncV3RoomStore(database, scope, keys, device, check, diagnostic = diagnostic) { cid -> localBlob(cid)?.readBytes() ?: cache.read(cid) }
     private val codec = SyncV3OpCodec(keys)
-    private val engine = SyncV3Engine(http, codec, store, { parseCanonicalObject(blobs.open(it)) },
-        ::prepareIncoming, ::prepareOutgoing)
+    private val engine = SyncV3Engine(
+        http = http,
+        codec = codec,
+        store = store,
+        manifestReader = { parseCanonicalObject(blobs.open(it)) },
+        prepareIncoming = ::prepareIncoming,
+        prepareOutgoing = ::prepareOutgoing,
+        hydrateNote = ::hydrateIncomingNote,
+        diagnostic = diagnostic
+    )
 
     private fun localBlob(cid: String): File? {
         SyncV2Codec.unhex(cid, 32)
@@ -145,16 +153,7 @@ internal class SyncV3PhoneRuntime(
         val payload = row.payload.copyJson()
         if (row.deleted) {
             // Keep only identity fields; encrypted tombstones have a 512-byte wire limit.
-            val tombstone = JSONObject().put("deleted", true).put("deletedAtMs", stampTime(row.hlc))
-            val fields = when (row.key.type) {
-                "book" -> listOf("bookId")
-                "channel" -> listOf("channelId")
-                "bookmark" -> listOf("bookmarkId", "channelId", "itemId", "articleId", "updatedHlc")
-                "folder" -> listOf("folderId")
-                "note" -> listOf("noteId", "folderId")
-                else -> emptyList()
-            }
-            for (field in fields) payload.opt(field)?.let { tombstone.put(field, it) }
+            val tombstone = compactTombstone(row.key.type, payload, row.hlc)
             return intent.copy(entity = row.copy(payload = tombstone))
         }
 
@@ -232,36 +231,49 @@ internal class SyncV3PhoneRuntime(
 
     private suspend fun prepareIncoming(library: String, entities: List<SyncV3Entity>) {
         for (row in entities) {
-            if (row.key.type != "note" || row.deleted) continue
-            val payload = row.payload
-            val hash = payload.getString("contentSha256")
-            if (!store.hasNote(hash)) {
-                val raw = readBlob(library, payload.getString("contentCid"), SyncV3BlobKind.NOTE_BODY, payload.getLong("contentBytes"))
-                if (v3Cid(raw) != hash) throw SyncV3Error("client_chunk_corrupt")
-                store.rememberNote(hash, Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(raw)).toString())
-            }
-            for (attachment in payload.optJSONArray("attachments")?.objects().orEmpty()) {
-                val cid = attachment.stringOrNull("manifestCid") ?: continue
-                if (store.hasAsset(cid)) continue
-                val key = attachment.getString("assetId")
-                require(NoteAssetFiles.isSafe(key))
-                val raw = readBlob(library, cid, SyncV3BlobKind.ATTACHMENT, attachment.getLong("bytes"))
-                val digest = v3Cid(raw)
-                val revision = com.lightningstudio.watchrss.phone.data.book.BookPackageFiles.Revision(digest, raw.size.toLong())
-                val original = NoteAssetFiles.candidate(files, digest)
-                if (!original.isFile) {
-                    val directory = NoteAssetFiles.ensureCandidateDirectory(files)
-                    val temp = File.createTempFile("sync-v3-", ".part", directory)
-                    try {
-                        java.io.FileOutputStream(temp).use { output -> output.write(raw); output.fd.sync() }
-                        check()
-                        com.lightningstudio.watchrss.phone.data.local.ConditionalBodyFile.linkIfAbsent(original, temp)
-                        com.lightningstudio.watchrss.phone.data.local.syncDirectory(directory)
-                    } finally { temp.delete() }
-                }
-                store.rememberAsset(cid, SyncV3RoomModel.DownloadedAsset(revision))
-            }
+            hydrateIncomingNote(library, row)
         }
+    }
+
+    suspend fun hydrateNote(library: String, noteId: String): Boolean {
+        val entity = store.pendingHydrationNotes().firstOrNull { it.key.id == noteId } ?: return false
+        if (!hydrateIncomingNote(library, entity)) return false
+        store.applyHydratedNote(entity)
+        return true
+    }
+
+    private suspend fun hydrateIncomingNote(library: String, row: SyncV3Entity): Boolean {
+        if (row.key.type != "note" || row.deleted) return false
+        val payload = row.payload
+        val hash = payload.stringOrNull("contentSha256") ?: return false
+        val contentCid = payload.stringOrNull("contentCid")
+        if (!store.hasNote(hash) && contentCid != null) {
+            val raw = readBlob(library, contentCid, SyncV3BlobKind.NOTE_BODY, payload.getLong("contentBytes"))
+            if (v3Cid(raw) != hash) throw SyncV3Error("client_chunk_corrupt")
+            store.rememberNote(hash, Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(raw)).toString())
+        }
+        for (attachment in payload.optJSONArray("attachments")?.objects().orEmpty()) {
+            val cid = attachment.stringOrNull("manifestCid") ?: continue
+            if (store.hasAsset(cid)) continue
+            val key = attachment.getString("assetId")
+            require(NoteAssetFiles.isSafe(key))
+            val raw = readBlob(library, cid, SyncV3BlobKind.ATTACHMENT, attachment.getLong("bytes"))
+            val digest = v3Cid(raw)
+            val revision = com.lightningstudio.watchrss.phone.data.book.BookPackageFiles.Revision(digest, raw.size.toLong())
+            val original = NoteAssetFiles.candidate(files, digest)
+            if (!original.isFile) {
+                val directory = NoteAssetFiles.ensureCandidateDirectory(files)
+                val temp = File.createTempFile("sync-v3-", ".part", directory)
+                try {
+                    java.io.FileOutputStream(temp).use { output -> output.write(raw); output.fd.sync() }
+                    check()
+                    com.lightningstudio.watchrss.phone.data.local.ConditionalBodyFile.linkIfAbsent(original, temp)
+                    com.lightningstudio.watchrss.phone.data.local.syncDirectory(directory)
+                } finally { temp.delete() }
+            }
+            store.rememberAsset(cid, SyncV3RoomModel.DownloadedAsset(revision))
+        }
+        return true
     }
 
     private suspend fun readBlob(library: String, cid: String, kind: SyncV3BlobKind, size: Long): ByteArray {

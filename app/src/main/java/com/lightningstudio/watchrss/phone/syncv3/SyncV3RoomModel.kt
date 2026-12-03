@@ -16,6 +16,96 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
+internal class SyncV3HlcClock(
+    private val device: String,
+    initialLastHlc: String = "",
+    initialServerClockOffsetMs: Long = 0L,
+    private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val onPersist: (lastHlc: String, serverClockOffsetMs: Long) -> Unit = { _, _ -> }
+) {
+    private var lastMs: Long = 0L
+    private var lastCounter: Int = 0
+    private var hasLast: Boolean = false
+    var serverClockOffsetMs: Long = initialServerClockOffsetMs
+        private set
+
+    init {
+        parse(initialLastHlc)?.let { (ms, counter) ->
+            lastMs = ms
+            lastCounter = counter
+            hasLast = true
+        }
+    }
+
+    @Synchronized
+    fun lastHlc(): String = if (!hasLast) "" else format(lastMs, lastCounter, device)
+
+    @Synchronized
+    fun setServerClockOffsetMs(offsetMs: Long) {
+        serverClockOffsetMs = offsetMs
+        onPersist(lastHlc(), serverClockOffsetMs)
+    }
+
+    @Synchronized
+    fun observeServerTime(serverTimeMs: Long, nowMs: Long = nowMillis()) {
+        if (serverTimeMs <= 0L) return
+        setServerClockOffsetMs(serverTimeMs - nowMs)
+    }
+
+    @Synchronized
+    fun next(nowMs: Long = nowMillis()): String {
+        val adjusted = (nowMs + serverClockOffsetMs).coerceIn(0L, MAX_HLC_MS)
+        if (!hasLast || adjusted > lastMs) {
+            lastMs = adjusted
+            lastCounter = 0
+            hasLast = true
+        } else {
+            if (lastCounter >= MAX_COUNTER) {
+                lastMs = (lastMs + 1L).coerceAtMost(MAX_HLC_MS)
+                lastCounter = 0
+            } else {
+                lastCounter += 1
+            }
+        }
+        val generated = format(lastMs, lastCounter, device)
+        onPersist(generated, serverClockOffsetMs)
+        return generated
+    }
+
+    @Synchronized
+    fun observeRemote(remoteHlc: String, nowMs: Long = nowMillis()): Boolean {
+        val (remoteMs, remoteCounter) = parse(remoteHlc) ?: return false
+        val adjustedNow = (nowMs + serverClockOffsetMs).coerceIn(0L, MAX_HLC_MS)
+        if (remoteMs > adjustedNow + MAX_FUTURE_DRIFT_MS) return false
+        val clampedCounter = remoteCounter.coerceIn(0, MAX_COUNTER)
+        if (!hasLast || remoteMs > lastMs || (remoteMs == lastMs && clampedCounter > lastCounter)) {
+            lastMs = remoteMs
+            lastCounter = clampedCounter
+            hasLast = true
+            onPersist(format(lastMs, lastCounter, device), serverClockOffsetMs)
+            return true
+        }
+        return false
+    }
+
+    companion object {
+        internal const val MAX_HLC_MS = 9_999_999_999_999L
+        internal const val MAX_COUNTER = 9_999
+        internal const val MAX_FUTURE_DRIFT_MS = 24L * 60L * 60L * 1000L
+
+        fun format(ms: Long, counter: Int, device: String): String =
+            String.format(Locale.ROOT, "%013d-%04d-%s", ms.coerceIn(0L, MAX_HLC_MS), counter.coerceIn(0, MAX_COUNTER), device)
+
+        fun parse(hlc: String): Pair<Long, Int>? {
+            if (hlc.length < 19 || hlc[13] != '-' || hlc[18] != '-') return null
+            val ms = hlc.substring(0, 13).toLongOrNull() ?: return null
+            val counterText = hlc.substring(14, 18)
+            val counter = counterText.toIntOrNull(10) ?: counterText.toIntOrNull(16) ?: return null
+            return ms to counter
+        }
+    }
+}
+
 internal class SyncV3RoomModel(
     private val room: PhoneCompanionDatabase, private val keys: SyncV3Keys, private val device: String
 ) {
@@ -290,7 +380,7 @@ internal class SyncV3RoomModel(
         val id = entity.key.id
         val previous = known[entity.key]?.payload
         val mark = stampTime(entity.hlc)
-        val by = entity.hlc.substringAfterLast("-0000-", entity.hlc.drop(19))
+        val by = hlcDevice(entity.hlc)
         val writer = SyncV2PhoneApply(db)
         fun upsert(table: String, key: String, fields: JSONObject) = writer.upsert(table, listOf(key), fields)
         when (entity.key.type) {
@@ -369,11 +459,23 @@ internal class SyncV3RoomModel(
                 if (!entity.deleted) {
                     val folder = p.stringOrNull("folderId")?.takeUnless { known[SyncV3EntityKey("folder", it)]?.deleted == true }
                     val hash = p.getString("contentSha256")
-                    val text = markdown[hash] ?: throw SyncV3Error("client_blob_unavailable")
+                    val text = markdown[hash]
                     fields.put("folderId", folder ?: JSONObject.NULL).put("title", p.optString("title"))
                         .put("pinned", p.flag("pinned")).put("createdAt", p.optLong("createdAtMs"))
-                        .put("markdown", text).put("plainText", MarkdownNoteCodec.toPlainText(text)).put("baseMarkdown", text)
-                        .put("baseContentHash", hash).put("contentHash", hash)
+                    if (text != null) {
+                        fields.put("markdown", text).put("plainText", MarkdownNoteCodec.toPlainText(text))
+                            .put("baseMarkdown", text).put("baseContentHash", hash).put("contentHash", hash)
+                    } else {
+                        val existing = db.v3Rows("SELECT markdown,plainText,baseMarkdown,contentHash FROM notes WHERE noteId=?", id)
+                            .singleOrNull()
+                        if (existing != null && existing.stringOrNull("contentHash") == hash) {
+                            fields.put("baseContentHash", hash).put("contentHash", hash)
+                        } else {
+                            val excerpt = p.optString("excerpt")
+                            fields.put("markdown", "").put("plainText", excerpt).put("baseMarkdown", "")
+                                .put("baseContentHash", hash).put("contentHash", hash)
+                        }
+                    }
                 } else if (db.v3Rows("SELECT noteId FROM notes WHERE noteId=?", id).isEmpty()) return
                 upsert("notes", "noteId", fields)
                 if (!entity.deleted) for (attachment in p.optJSONArray("attachments")?.objects().orEmpty()) {
@@ -431,7 +533,12 @@ internal class SyncV3RoomModel(
         val book = JSONObject(readStoredBookJson({ sql, args -> db.query(sql, args) }, id, row.getString("stateJson")))
         val p = entity.payload
         val count = book.getInt("chapterCount")
-        val floor = p.getInt("readMaxOrdinal").also { require(it in 0..count) }
+        val hasRanges = p.has("readRanges") && !p.isNull("readRanges")
+        val ranges = if (hasRanges) SyncV3Merge.parseReadRanges(p.getJSONArray("readRanges")) else null
+        if (ranges != null) {
+            require(ranges.all { it.first in 1..count && it.last in 1..count })
+        }
+        val floor = p.optInt("readMaxOrdinal", 0).also { require(it in 0..count) }
         val floorAt = stampTime(p.getString("readMaxHlc"))
         val cursor = p.getInt("currentOrdinal").also { require(it in 0..count) }
         val stamps = p.getJSONObject("ordinalStamps")
@@ -440,16 +547,25 @@ internal class SyncV3RoomModel(
         book.put("deletedChapters", JSONArray(deletions)).put("deletionClock", deletionAt)
         db.execSQL("UPDATE imported_books SET stateJson=? WHERE bookId=? AND stateJson IS NOT ?",
             arrayOf(book.toString(), id, book.toString()))
-        if (floor > 0) db.execSQL("""UPDATE phone_articles SET isRead=1,readingPositionChangedAt=?
-            WHERE readingPositionChangedAt<? AND articleId IN
-            (SELECT articleId FROM imported_book_chapters WHERE bookId=? AND chapterIndex<=?)""",
-            arrayOf<Any?>(floorAt, floorAt, id, floor))
+        if (ranges != null) {
+            for (range in ranges) {
+                db.execSQL("""UPDATE phone_articles SET isRead=1,readingPositionChangedAt=?
+                    WHERE readingPositionChangedAt<? AND articleId IN
+                    (SELECT articleId FROM imported_book_chapters WHERE bookId=? AND chapterIndex BETWEEN ? AND ?)""",
+                    arrayOf<Any?>(floorAt, floorAt, id, range.first, range.last))
+            }
+        } else if (floor > 0) {
+            db.execSQL("""UPDATE phone_articles SET isRead=1,readingPositionChangedAt=?
+                WHERE readingPositionChangedAt<? AND articleId IN
+                (SELECT articleId FROM imported_book_chapters WHERE bookId=? AND chapterIndex<=?)""",
+                arrayOf<Any?>(floorAt, floorAt, id, floor))
+        }
         val explicit = stamps.keys().asSequence().map(String::toInt).toMutableSet()
         if (cursor > 0) explicit.add(cursor)
         val reading = db.v3Rows("SELECT chapterIndex,stateJson FROM imported_book_reading WHERE bookId=?", id)
             .associate { it.getInt("chapterIndex") to JSONObject(it.getString("stateJson")) }
-        val unread = p.getJSONArray("unreadExceptions").ints().toSet()
-        val extra = p.getJSONArray("extraRead").ints().toSet()
+        val unread = p.optJSONArray("unreadExceptions")?.ints().orEmpty().toSet()
+        val extra = p.optJSONArray("extraRead")?.ints().orEmpty().toSet()
         val stars = p.getJSONArray("starredOrdinals").ints().toSet()
         val defaultDevice = hlcDevice(entity.hlc).ifBlank { device }
         for (ordinal in explicit + reading.keys) {
@@ -457,9 +573,10 @@ internal class SyncV3RoomModel(
             val fields = stamps.optJSONObject(ordinal.toString())
             val readStamp = fields?.optJSONObject("read")
             val starStamp = fields?.optJSONObject("starred")
-            val read = ordinal in extra || ordinal <= floor && ordinal !in unread
+            val inReadRanges = ranges != null && SyncV3Merge.inRanges(ranges, ordinal)
+            val read = if (ranges != null) inReadRanges else (ordinal in extra || ordinal <= floor && ordinal !in unread)
             val readAt = stampTime(readStamp?.optString("hlc").orEmpty()).takeIf { readStamp != null }
-                ?: if (ordinal <= floor) floorAt else 0
+                ?: if (ranges != null && inReadRanges || ranges == null && ordinal <= floor) floorAt else 0
             val cursorAt = if (ordinal == cursor) stampTime(p.optString("cursorHlc")) else 0
             val positionAt = maxOf(readAt, cursorAt)
             val existing = reading[ordinal]

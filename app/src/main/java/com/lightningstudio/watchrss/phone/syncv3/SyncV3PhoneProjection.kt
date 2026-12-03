@@ -81,8 +81,11 @@ internal class SyncV3PhoneProjection(private val database: PhoneCompanionDatabas
         val sparse = SyncV3Merge.compressRead(count, read, starred)
         val deleted = BookSync.deletions(book).sorted()
         if (deleted.size > 2048) throw SyncV3Error("client_state_limit")
-        val floorTime = (1..sparse.floor).asSequence().filter { it in read }
-            .maxOfOrNull { readTimes[it] } ?: 0
+        val floorTime = if (sparse.ranges != null) {
+            read.maxOfOrNull { readTimes[it] } ?: 0
+        } else {
+            (1..sparse.floor).asSequence().filter { it in read }.maxOfOrNull { readTimes[it] } ?: 0
+        }
         val stamps = JSONObject()
         fun stamp(index: Int, field: String, at: Long, value: Int) {
             val key = index.toString()
@@ -107,6 +110,9 @@ internal class SyncV3PhoneProjection(private val database: PhoneCompanionDatabas
             .put("extraRead", JSONArray(sparse.extra)).put("unreadExceptions", JSONArray(sparse.unread))
             .put("starredOrdinals", JSONArray(sparse.starred)).put("deletedOrdinals", JSONArray(deleted))
             .put("ordinalStamps", stamps)
+        if (sparse.ranges != null) {
+            payload.put("readRanges", SyncV3Merge.rangesToJson(sparse.ranges))
+        }
         val latest = maxOf(cursorTime, deletionsAt, starTimes.max())
         if (prior == null && latest == 0L && read.isEmpty() && starred.isEmpty() && deleted.isEmpty()) return null
         return SyncV3Entity(SyncV3EntityKey("book_progress", id), "0",

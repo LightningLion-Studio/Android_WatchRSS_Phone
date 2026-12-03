@@ -4130,6 +4130,11 @@ private fun StorageSettings(
                 enabled = !busy && stats.databaseBytes > 0L,
                 modifier = Modifier.fillMaxWidth()
             ) { Text("整理数据库空间") }
+            Text(
+                "RSS 文章默认保留最近 200 MB，超出后自动清理较早缓存；收藏、稍后阅读、书籍、备忘录与独立导入文章不受影响。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             OutlinedButton(
                 onClick = onClearWatchCopies,
                 enabled = !busy && stats.watchBackgroundBytes > 0L,

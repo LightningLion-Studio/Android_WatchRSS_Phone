@@ -126,11 +126,14 @@ class AppStorageManager(
 
     internal suspend fun compactDatabase(
         database: androidx.sqlite.db.SupportSQLiteDatabase,
-        cleanRetiredCloudCache: suspend () -> Long = { 0L }
+        cleanRetiredCloudCache: suspend () -> Long = { 0L },
+        prepareBeforeCompact: suspend () -> Unit = {}
     ): Long = withContext(Dispatchers.IO) {
         val retiredBytes = runCatching { cleanRetiredCloudCache() }.getOrDefault(0L)
         val dbDir = File(appContext.applicationInfo.dataDir, "databases")
-        val before = dbDir.sizeRecursively()
+        val textDir = File(appContext.filesDir, "imported_text")
+        val before = dbDir.sizeRecursively() + textDir.sizeRecursively()
+        prepareBeforeCompact()
         val mainDb = appContext.getDatabasePath("watchrss-phone.db")
         val requiredFreeBytes = mainDb.length() * 2L + COMPACT_HEADROOM_BYTES
         check(dbDir.usableSpace >= requiredFreeBytes) {
@@ -140,7 +143,7 @@ class AppStorageManager(
         database.execSQL("VACUUM")
         database.query("PRAGMA wal_checkpoint(TRUNCATE)").use { it.moveToFirst() }
         recent = null
-        val after = dbDir.sizeRecursively()
+        val after = dbDir.sizeRecursively() + textDir.sizeRecursively()
         (before - after).coerceAtLeast(0L) + retiredBytes
     }
 

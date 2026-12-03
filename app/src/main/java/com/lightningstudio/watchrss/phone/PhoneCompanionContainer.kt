@@ -256,6 +256,9 @@ class PhoneCompanionContainer(context: Context) {
         database = database.openHelper.writableDatabase,
         cleanRetiredCloudCache = {
             if (accountRepository.hasUsableSession) cloudSyncService.cleanRetiredLegacyCache() else 0L
+        },
+        prepareBeforeCompact = {
+            repository.pruneRssArticlesToByteLimit()
         }
     )
 
@@ -337,7 +340,11 @@ class PhoneCompanionContainer(context: Context) {
             books = bookStore,
             bleDomains = bleDomains,
             articleProvenance = com.lightningstudio.watchrss.phone.data.repo.ArticleProvenanceStore(database)
-        )
+        ).also { repo ->
+            appScope.launch(Dispatchers.IO) {
+                runCatching { repo.pruneRssArticlesToByteLimit() }
+            }
+        }
     }
 
     val noteRepository: NoteRepository by lazy {

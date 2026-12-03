@@ -110,6 +110,12 @@ internal fun sessionReadInitialTimeoutMs(request: JSONObject): Long? {
     return if (phase == "manifest" || finishingBody) PhoneBluetoothSyncClient.BOOK_MANIFEST_READ_TIMEOUT_MS else null
 }
 
+internal fun libraryReadInitialTimeoutMs(label: String): Long? = when (label) {
+    "libraryBatchAck" -> PhoneBluetoothSyncClient.LIBRARY_BATCH_ACK_READ_TIMEOUT_MS
+    "libraryResponse" -> PhoneBluetoothSyncClient.LIBRARY_RESPONSE_READ_TIMEOUT_MS
+    else -> null
+}
+
 private class PreviewStreamStats {
     private var windowStartedAt = SystemClock.elapsedRealtime()
     private var sentFrames = 0
@@ -1821,10 +1827,19 @@ class PhoneBluetoothSyncClient(
             }
             report(PhoneBluetoothSyncStage.TRANSFERRING, 58)
             val responseRead = readLibraryResponse(
-                ipSession.inputStream,
-                sessionId,
-                onProgress,
-                tracker
+                inputStream = ipSession.inputStream,
+                sessionId = sessionId,
+                onProgress = onProgress,
+                byteTracker = tracker,
+                readWithBudget = { read ->
+                    val deadline = ipSession.inputStream as? IpReadDeadline
+                    val initialTimeoutMs = libraryReadInitialTimeoutMs("libraryResponse")
+                    if (deadline != null && initialTimeoutMs != null) {
+                        deadline.withBudget(initialTimeoutMs, progressMs = DEFAULT_READ_PROGRESS_TIMEOUT_MS, read = read)
+                    } else {
+                        read()
+                    }
+                }
             )
             val response = responseRead.response
             report(PhoneBluetoothSyncStage.VERIFYING, 88)
@@ -2023,7 +2038,12 @@ class PhoneBluetoothSyncClient(
                 }
                 if (checkpointBoundary) {
                     LibrarySyncPayload.requireArticleBatchAck(
-                        readFrameLogged(input, sessionId, "libraryBatchAck"),
+                        transport.withReadDeadlineBudget(
+                            initialMs = libraryReadInitialTimeoutMs("libraryBatchAck"),
+                            progressMs = DEFAULT_READ_PROGRESS_TIMEOUT_MS
+                        ) {
+                            readFrameLogged(input, sessionId, "libraryBatchAck")
+                        },
                         "phoneToWatch", index, sentIds.size
                     )
                     newlySent.forEach { (id, hash) -> recovery?.confirmedProgress("sendArticle", "$id|$hash") }
@@ -2034,10 +2054,17 @@ class PhoneBluetoothSyncClient(
         report(PhoneBluetoothSyncStage.TRANSFERRING, 58)
         val receivedIds = mutableSetOf<String>()
         val responseRead = readLibraryResponse(
-            input,
-            sessionId,
-            onProgress,
-            tracker
+            inputStream = input,
+            sessionId = sessionId,
+            onProgress = onProgress,
+            byteTracker = tracker,
+            readWithBudget = { read ->
+                transport.withReadDeadlineBudget(
+                    initialMs = libraryReadInitialTimeoutMs("libraryResponse"),
+                    progressMs = DEFAULT_READ_PROGRESS_TIMEOUT_MS,
+                    block = read
+                )
+            }
         ) { frame, index ->
             bodyStats?.frame("receive", frame)
             if (checkpoint != null) {
@@ -2572,6 +2599,7 @@ class PhoneBluetoothSyncClient(
         sessionId: String,
         onProgress: (PhoneBluetoothSyncProgress) -> Unit,
         byteTracker: ByteTransferTracker,
+        readWithBudget: (() -> JSONObject) -> JSONObject = { it() },
         onFrame: suspend (JSONObject, Int) -> Unit = { _, _ -> }
     ): LibraryResponseRead {
         var lastPercent = -1
@@ -2591,15 +2619,17 @@ class PhoneBluetoothSyncClient(
 
         report(60)
         var responseWireBytesRead = 0L
-        val first = readFrameLogged(
-            inputStream = inputStream,
-            sessionId = sessionId,
-            label = "libraryResponse",
-            byteTracker = byteTracker,
-            onBytesTransferred = { bytes ->
-                responseWireBytesRead += bytes
-            }
-        )
+        val first = readWithBudget {
+            readFrameLogged(
+                inputStream = inputStream,
+                sessionId = sessionId,
+                label = "libraryResponse",
+                byteTracker = byteTracker,
+                onBytesTransferred = { bytes ->
+                    responseWireBytesRead += bytes
+                }
+            )
+        }
         requireLibraryFrameAccepted(first)
         val batchCount = validateBatchFrame(
             frame = first,
@@ -2622,18 +2652,20 @@ class PhoneBluetoothSyncClient(
         }
         while (completed < batchCount) {
             val index = completed
-            val frame = readFrameLogged(
-                inputStream = inputStream,
-                sessionId = sessionId,
-                label = batchLabel("libraryResponse", index, batchCount),
-                byteTracker = byteTracker,
-                onBytesTransferred = { bytes ->
-                    responseWireBytesRead += bytes
-                    if (responseTotalWireBytes != null) {
-                        report(percentBetweenBytes(60, 100, responseWireBytesRead, responseTotalWireBytes))
+            val frame = readWithBudget {
+                readFrameLogged(
+                    inputStream = inputStream,
+                    sessionId = sessionId,
+                    label = batchLabel("libraryResponse", index, batchCount),
+                    byteTracker = byteTracker,
+                    onBytesTransferred = { bytes ->
+                        responseWireBytesRead += bytes
+                        if (responseTotalWireBytes != null) {
+                            report(percentBetweenBytes(60, 100, responseWireBytesRead, responseTotalWireBytes))
+                        }
                     }
-                }
-            )
+                )
+            }
             requireLibraryFrameAccepted(frame)
             validateBatchFrame(
                 frame = frame,
@@ -3661,6 +3693,10 @@ class PhoneBluetoothSyncClient(
         private const val MANIFEST_PREPARATION_TIMEOUT_MS = 180_000L
         // Large book libraries (~40 books) can take >30s for the watch to process manifest/final body frames.
         internal const val BOOK_MANIFEST_READ_TIMEOUT_MS = 60_000L
+        // Watch may need >30s to parse/commit a library article batch or prepare the library response.
+        internal const val LIBRARY_BATCH_ACK_READ_TIMEOUT_MS = 120_000L
+        internal const val LIBRARY_RESPONSE_READ_TIMEOUT_MS = 120_000L
+        internal const val DEFAULT_READ_PROGRESS_TIMEOUT_MS = 30_000L
         private const val PREVIEW_MIN_FRAME_INTERVAL_MS = 32L
         private const val TAG = "WatchRSS_BtSyncClient"
         private const val PHASE_COMPLETE = "complete"

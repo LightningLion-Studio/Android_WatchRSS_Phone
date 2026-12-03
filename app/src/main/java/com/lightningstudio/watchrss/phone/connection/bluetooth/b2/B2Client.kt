@@ -27,6 +27,12 @@ class B2Client(
     private var offerId: String? = null
     private var bindings = emptyList<JSONObject>()
     private val waitBackoff = B2Backoff()
+    internal var enforceDeadlines = true
+    internal var sourceDeadline = B2DurableDeadline()
+    private fun reportProgress(identity: String) {
+        sourceDeadline.confirm(identity)
+        progress(identity)
+    }
     private var lastGrantedEpoch = 0L
     private var rejectedChunks = 0
     private var sourceObjects = emptyList<JSONObject>()
@@ -53,7 +59,9 @@ class B2Client(
         val limits = bindings.find { it.s("jobId") == job }?.o("selection")?.o("limits") ?: echoed!!.o("limits")
         val headerBytes = B2Json.utf8(request.toString()).size
         if (headerBytes > limits.n("maxControlHeaderBytes") || headerBytes + 12 > limits.n("maxFrameBytes")) fail("LIMIT_EXCEEDED")
-        val answer = B2Wire.envelope(exchange(request))
+        val reply = if (enforceDeadlines) withTimeoutOrNull(120_000L) { exchange(request) }
+            ?: throw B2NetworkTimeout("B2 request timed out") else exchange(request)
+        val answer = B2Wire.envelope(reply)
         val maxFrame = bindings.find { it.s("jobId") == job }?.o("selection")?.o("limits")?.n("maxFrameBytes") ?: 262144L
         if (B2Wire.frameBytes(answer) > maxFrame || B2Wire.frameBytes(answer) - 12 > limits.n("maxControlHeaderBytes")) fail("LIMIT_EXCEEDED")
         if (generation != connectionGeneration) fail("STALE_EPOCH")
@@ -62,7 +70,10 @@ class B2Client(
         if (!answer.getBoolean("success")) throw B2Exception(answer.o("error").s("code"), answer.o("error").n("retryAfterMillis"))
         val result = answer.o("result")
         if (phase == "begin" && answer.n("epoch") != lastGrantedEpoch) { waitBackoff.reset(); lastGrantedEpoch = answer.n("epoch") }
-        if (phase in listOf("manifestPage", "apply")) waitBackoff.reset()
+        if (phase in listOf("manifestPage", "apply")) {
+            waitBackoff.reset()
+            sourceDeadline.confirm("durable:$id")
+        }
         val completion = if (phase == "complete") result else if (result.has("completion") && !result.nil("completion")) result.o("completion") else null
         if (completion != null && job != null && plan != null) {
             val expected = B2Digests.completion(job, plan, completion.n("objectCount"), completion.s("receiptsRoot"), completion.n("ackToInclusive"))
@@ -142,6 +153,24 @@ class B2Client(
     /** B2 uses the exact persisted plan and files. Errors are returned to A/B/C
      * orchestration as typed errors; this method never reconnects or downgrades. */
     suspend fun send(job: String): JSONObject {
+        if (!enforceDeadlines) return sendWithRecovery(job)
+        sourceDeadline.start()
+        try {
+            return withTimeoutOrNull(3_600_000L) {
+                coroutineScope {
+                    val watchdog = launch {
+                        sourceDeadline.awaitExpiry()
+                        throw LibraryBinaryStalled()
+                    }
+                    try { sendWithRecovery(job) } finally { watchdog.cancel() }
+                }
+            } ?: throw LibraryBinaryStalled()
+        } catch (failure: LibraryBinaryStalled) {
+            session.close()
+            throw failure
+        }
+    }
+    private suspend fun sendWithRecovery(job: String): JSONObject {
         var resume = false
         while (true) {
             rejectedChunks = 0
@@ -226,7 +255,7 @@ class B2Client(
                     if (to > d.a("chunkHashes").length() || ranges.lastOrNull()?.second?.let { from < it } == true) fail()
                     ranges.add(from to to)
                 }
-                if (!item.nil("receipt")) { val rc = item.o("receipt"); validateReceipt(rc, job, plan, d.s("objectId")); applied[d.s("objectId")] = rc; progress("phoneToWatch:" + B2Progress.applied(d)) }
+                if (!item.nil("receipt")) { val rc = item.o("receipt"); validateReceipt(rc, job, plan, d.s("objectId")); applied[d.s("objectId")] = rc; reportProgress("phoneToWatch:" + B2Progress.applied(d)) }
             }
             if (result.getBoolean("done")) break
             val next = result.o("next")
@@ -252,7 +281,7 @@ class B2Client(
                     val length = minOf(B2Wire.CHUNK.toLong(), d.n("size") - index * B2Wire.CHUNK.toLong())
                     resumeObserver.confirmResumedOutboundChunk(id, index, length.toInt())
                 }
-                if (!alreadyApplied) progress("phoneToWatch:" + B2Progress.chunk(d, index))
+                if (!alreadyApplied) reportProgress("phoneToWatch:" + B2Progress.chunk(d, index))
             }
         }
         while (applied.size < objects.size) {
@@ -288,7 +317,7 @@ class B2Client(
         }
         val c = call("complete", job, plan, epoch,
             obj("objectCount" to objects.size, "receiptsRoot" to root, "ackToInclusive" to through)).o("result")
-        acceptCompletion(job, plan, p, c); session.finishSource(job); progress("complete:phoneToWatch"); return c
+        acceptCompletion(job, plan, p, c); session.finishSource(job); reportProgress("complete:phoneToWatch"); return c
     }
     /** Session routing seam: watch may cancel a job for which the phone is source. */
     suspend fun handleRequest(frame: JSONObject, receiver: B2Receiver): JSONObject {
@@ -368,7 +397,7 @@ class B2Client(
                 if (settled != null) {
                     val index = queued.remove(settled)!!
                     try {
-                        if (settled.await() == 1) progress("phoneToWatch:" + B2Progress.chunk(descriptor, index))
+                        if (settled.await() == 1) reportProgress("phoneToWatch:" + B2Progress.chunk(descriptor, index))
                     } catch (e: B2Exception) {
                         val recovery = B2Results.errorValue(e.code).s("recovery")
                         if (recovery !in listOf("QUERY", "WAIT", "BEGIN")) throw e
@@ -393,7 +422,7 @@ class B2Client(
         val slot = sourceObjects.indexOfFirst { it.s("objectId") == oid }
         if (slot < 0) fail()
         val disposition = session.sendData(chunkRequest(job, plan, epoch, oid, index), slot, bytes)
-        if (disposition == 1) progress("phoneToWatch:" + B2Progress.chunk(sourceObjects[slot], index))
+        if (disposition == 1) reportProgress("phoneToWatch:" + B2Progress.chunk(sourceObjects[slot], index))
         waitBackoff.reset()
     }
 
@@ -418,7 +447,7 @@ class B2Client(
     suspend fun apply(job: String, plan: String, epoch: Long, oid: String): JSONObject {
         val r = call("apply", job, plan, epoch, obj("objectId" to oid)).o("result").o("receipt")
         validateReceipt(r, job, plan, oid)
-        sourceObjects.find { it.s("objectId") == oid }?.let { progress("phoneToWatch:" + B2Progress.applied(it)) }; return r
+        sourceObjects.find { it.s("objectId") == oid }?.let { reportProgress("phoneToWatch:" + B2Progress.applied(it)) }; return r
     }
     suspend fun cancel(job: String, plan: String, epoch: Long, reason: String) = call("cancel", job, plan, epoch, obj("reason" to reason)).o("result")
 }

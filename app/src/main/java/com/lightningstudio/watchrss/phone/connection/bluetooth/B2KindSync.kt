@@ -287,9 +287,47 @@ internal class B2KindSync(private val store: B2Persistence, private val director
         }
     }
 
+    private val durableDeadline = B2DurableDeadline()
+    private fun durableProgress(identity: String) {
+        durableDeadline.confirm(identity)
+        progress(identity)
+    }
+
+    suspend fun <T> withDeadline(close: () -> Unit, block: suspend () -> T): T {
+        if (currentCoroutineContext()[BluetoothOperationBudget]?.negotiated != true) return block()
+        durableDeadline.start()
+        return supervisorScope {
+            val transfer = async { block() }
+            val deadline = async { durableDeadline.awaitExpiry() }
+            try {
+                select {
+                    transfer.onAwait { it }
+                    deadline.onAwait { throw LibraryBinaryStalled() }
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    // Closing releases a reader/writer before joining children.
+                    try {
+                        if (!transfer.isCompleted) close()
+                    } finally {
+                        deadline.cancelAndJoin()
+                        transfer.cancelAndJoin()
+                        durableDeadline.pause()
+                    }
+                }
+            }
+        }
+    }
+
     suspend fun run(input: InputStream, output: OutputStream, probe: JSONObject,
         assets: List<NoteAssetInventoryEntry>, handoff: B2BodyHandoff.Connection? = null,
-        peerPackages: Map<String, JSONObject> = emptyMap(), close: () -> Unit) = supervisorScope {
+        peerPackages: Map<String, JSONObject> = emptyMap(), close: () -> Unit): LibrarySyncStats =
+        runSession(input, output, probe, assets, handoff, peerPackages, close,
+            currentCoroutineContext()[BluetoothOperationBudget]?.negotiated == true)
+
+    private suspend fun runSession(input: InputStream, output: OutputStream, probe: JSONObject,
+        assets: List<NoteAssetInventoryEntry>, handoff: B2BodyHandoff.Connection?,
+        peerPackages: Map<String, JSONObject>, close: () -> Unit, bounded:Boolean) = supervisorScope {
         authorize()
         val window = if (probe.optInt("guardedLibraryVersion") == 1) {
             captureWindow?.invoke() ?: fail("ACCOUNT_REQUIRED")
@@ -334,13 +372,16 @@ internal class B2KindSync(private val store: B2Persistence, private val director
         }
         val retiringDirection = pendingRetirements.firstOrNull()?.s("direction")
         val telemetry = coroutineContext[BtSyncSession]
-        val session = B2Session(input, output, this, close, authorize = authorize).also {
+        val session = B2Session(input, output, this, close, authorize = authorize, retainOnCancellation = bounded).also {
             it.transferObserver = telemetry
         }
-        val client = B2Client(store, snapshots, session::exchange, authorize, session, progress).apply {
+        val client = B2Client(store, snapshots, session::exchange, authorize, session, ::durableProgress).apply {
             commitWindow = window
+            sourceDeadline = durableDeadline
+            enforceDeadlines = bounded
             accountCommitFence = accountFence?.commitFence
         }
+        try {
         if (!client.acceptProbe(probe)) throw B2Exception("CAPABILITY_MISMATCH")
         telemetry?.stage = BtSyncStage.NEGOTIATE
         session.switch(probe.getJSONObject("libraryBinary"), true)
@@ -348,7 +389,6 @@ internal class B2KindSync(private val store: B2Persistence, private val director
         files.onProgress = session::workProgress
         session.start()
         val reverseDone = CompletableDeferred<Unit>()
-        try {
             val offer = client.offer(account, phone, watch, capability, a.getJSONObject("phoneSnapshot"), if (a.isNull("watchSnapshot")) null else a.getJSONObject("watchSnapshot"), verifySource = !retiring)
             val oldBindings = a.getJSONArray("bindings")
             val bindings = if (oldBindings.length() > 0) (0 until oldBindings.length()).map { i ->
@@ -371,7 +411,7 @@ internal class B2KindSync(private val store: B2Persistence, private val director
                     auth.accountCommitFence = accountFence?.commitFence
                     auth.commitWindow = window
                     val receiver = B2Receiver(store, files, auth, business,
-                        monotonic = monotonic, progress = progress,
+                        monotonic = monotonic, progress = ::durableProgress,
                         retentionGeneration = retentionGeneration)
                     receiver.onVerifiedPlan = handoff?.let { it::verified }
                     session.install(receiver) { request ->
@@ -400,7 +440,9 @@ internal class B2KindSync(private val store: B2Persistence, private val director
                 if (retiringDirection == "watchToPhone") {
                     val termination = async { session.awaitTermination() }
                     select<Unit> { reverseDone.onAwait {}; termination.onAwait { throw it } }
-                    val ended = termination.await()
+                    val ended = if (bounded) {
+                        try { termination.await() } finally { termination.cancel() }
+                    } else termination.await()
                     if (ended !is java.io.EOFException && !(ended is B2Exception && ended.code == "JOB_CANCELLED")) throw ended
                 } else if (retiring) {
                     val forward = bindings.single().getString("jobId")
@@ -435,8 +477,20 @@ internal class B2KindSync(private val store: B2Persistence, private val director
                 if (bindings.any { it.getString("direction") == "watchToPhone" }) reverseDone.await()
             }
             val terminated = async { session.awaitTermination() }
-            select<Unit> { work.onAwait { }; terminated.onAwait { throw it } }
-            terminated.cancel()
+            if (bounded) {
+                try {
+                    select<Unit> { work.onAwait { }; terminated.onAwait { throw it } }
+                } finally {
+                    terminated.cancel()
+                    if (!work.isCompleted) {
+                        session.close()
+                        work.cancel()
+                    }
+                }
+            } else {
+                select<Unit> { work.onAwait { }; terminated.onAwait { throw it } }
+                terminated.cancel()
+            }
             session.flush()
             val snapshot = a.getJSONObject("phoneSnapshot")
             val sent = snapshots.descriptors(account, snapshot)
@@ -454,6 +508,18 @@ internal class B2KindSync(private val store: B2Persistence, private val director
                 fun merged(rows: List<JSONObject>) = rows.count { it.getJSONObject("receipt").getString("outcome") == "merged" }
                 LibrarySyncStats(sent.count { article(it.getString("kind")) }, articles.size, merged(articles),
                     sent.count { it.getString("kind") == B2_RSS_SOURCE }, sources.size, merged(sources))
+            }
+            if (bounded) {
+                val binding = bindings.first()
+                val jobId = binding.s("jobId")
+                val namespace = if (binding.s("direction") == "phoneToWatch") "sourceJob" else "job"
+                val job = store.get(account, namespace, jobId) ?: fail("JOURNAL_CORRUPT")
+                if (job.s("state") != "COMPLETE") fail("BUSINESS_REJECTED")
+                withTimeout(30_000L) {
+                    session.exchange(B2Wire.request("missing", jobId, job.s("planDigest"), job.n("epoch"),
+                        obj("afterObjectId" to null, "afterChunkIndex" to null, "limit" to 0,
+                            "operationReceipt" to true)))
+                }
             }
             if (route.hasBinaryLibrary || route.hasBinaryBooks) for (descriptor in sent) {
                 files.frozen(account, snapshot.getString("snapshotId"), descriptor.getString("objectId")).delete()
@@ -473,7 +539,7 @@ internal class B2KindSync(private val store: B2Persistence, private val director
                     stopAttempt(a, rejected, e.code)
                 }
             }
-            if (e is CancellationException || e is B2Exception && e.code in setOf("JOB_CANCELLED", "USER_CANCELLED", "AUTH_REVOKED")) {
+            if (e is CancellationException && (!authorized || !bounded) || e is B2Exception && e.code in setOf("JOB_CANCELLED", "USER_CANCELLED", "AUTH_REVOKED")) {
                 // Cancellation intent survives a lost cancel frame and cannot revive on resume.
                 withContext(NonCancellable + Dispatchers.IO) { store.exclusive { store.transaction {
                     val bindings = a.getJSONArray("bindings")
@@ -490,6 +556,9 @@ internal class B2KindSync(private val store: B2Persistence, private val director
             }
             if (e is android.database.SQLException) throw B2Exception("LOCAL_IO")
             throw e
-        } finally { session.close() }
+        } finally {
+            session.close()
+            if (bounded) withContext(NonCancellable) { session.awaitClosed() }
+        }
     }
 }

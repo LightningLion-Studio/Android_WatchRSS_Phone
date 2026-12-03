@@ -62,4 +62,38 @@ class BookManifestIsolationTest {
         store.markDeleted(id,20)
         assertEquals("manifest_requested_deleted_book",sync(JSONArray(),JSONArray().put(id)).issues.single().reason)
     }
+    @Test fun malformedLegacyFirstChunksAreIsolatedAndLaterBooksStillSync() = runBlocking<Unit> {
+        val invalidBooks = listOf("缺少摘要", "错误长度").mapIndexed { index, title ->
+            val fp = BookSync.fingerprint(listOf(BookSync.chapterHash(1, "chapter", "test $index")))
+            state().put("fingerprint", fp).put("bookId", BookSync.id(fp)).put("title", title)
+                .put("contentAvailable", true)
+        }
+        val requests = mutableListOf<String>()
+        val sync = BookBluetoothSync(store, "phone", File(root, "staging")) { request ->
+            val phase = request.getString("phase")
+            val response = JSONObject().put("action", "syncBooks").put("version", 1).put("success", true)
+            when (phase) {
+                "manifest" -> response.put("phase", phase).put("books", JSONArray(invalidBooks)).put("missingBookIds", JSONArray())
+                "pull" -> {
+                    val id = request.getString("bookId")
+                    val book = invalidBooks.first { it.getString("bookId") == id }
+                    requests += id
+                    response.put("phase", "body").put("bookId", id).put("fingerprint", book.getString("fingerprint"))
+                        .put("byteCount", 1).put("chunkIndex", 0).put("chunkCount", 1).also {
+                            if (book === invalidBooks[1]) it.put("packageSha256", "a".repeat(64)).put("byteCount", "1")
+                        }
+                }
+                "reading" -> {
+                    reading = true
+                    response.put("phase", phase).put("states", JSONArray()).put("hasMore", false).put("nextAfter", 0)
+                }
+                else -> error("Unexpected phase $phase")
+            }
+        }
+        sync.sync()
+        assertEquals(invalidBooks.map { it.getString("bookId") }, requests)
+        assertEquals(listOf("book_package_invalid", "book_package_invalid"), sync.issues.map { it.code })
+        assertTrue(reading)
+    }
+
 }

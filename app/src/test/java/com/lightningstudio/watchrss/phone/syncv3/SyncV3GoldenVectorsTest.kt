@@ -395,4 +395,31 @@ class SyncV3GoldenVectorsTest {
         assertFalse(a.first.contentEquals(b.first))
         assertFalse(a.second.contentEquals(b.second))
     }
+
+    @Test fun rejectsOversizedWrb3ControlBeforeReadingBody() {
+        val header = java.nio.ByteBuffer.allocate(16).putInt(0x57524233)
+            .put(1).put(0).putShort(0).putInt(4097).putInt(0).array()
+        val data = header.inputStream()
+        val result = runCatching { SyncV3Bluetooth.read(data, strictControl = true) }.exceptionOrNull()
+        assertTrue(result is SyncV3Error)
+        assertEquals(0, data.available())
+        val legacyPayload = ByteArray(4097)
+        val legacy = java.io.ByteArrayOutputStream()
+        SyncV3Bluetooth.write(legacy, SyncV3Bluetooth.Frame(SyncV3Bluetooth.CONTROL, 0, 0, legacyPayload))
+        assertArrayEquals(legacyPayload, SyncV3Bluetooth.read(legacy.toByteArray().inputStream()).payload)
+    }
+    @Test fun negotiatedWrb3PreservesTimeoutAndOnlyTagsSocketTermination() {
+        val errors = listOf(java.net.SocketTimeoutException("deadline"), java.io.IOException("local IO"),
+            java.io.EOFException("socket closed"))
+        for (error in errors) {
+            val input = object : java.io.InputStream() {
+                override fun read(): Int = throw error
+            }
+            val sender = SyncV3Bluetooth.Sender(input, ByteArrayOutputStream(), tagTransport = true)
+            val actual = runCatching { sender.authenticate(keys(), 1L, "phone", "watch") }.exceptionOrNull()
+            if (error is java.io.EOFException) assertTrue(actual is Wrb3TransportFailure)
+            else assertSame(error, actual)
+        }
+    }
+
 }

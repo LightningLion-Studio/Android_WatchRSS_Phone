@@ -799,6 +799,9 @@ class PhoneCloudSyncService(
         val session = requireSession(expectedUserId)
         if (!merge) {
             repository.clearLibrary()
+            val pendingBluetooth = java.io.File(appContext.filesDir,
+                com.lightningstudio.watchrss.phone.connection.bluetooth.BLE_PRIVATE_STAGING_DIRECTORY)
+            check(!pendingBluetooth.exists() || pendingBluetooth.deleteRecursively()) { "蓝牙同步暂存清理失败" }
             val database = syncV2Database?.invoke()
             if (database == null) noteRepository.clearForAccountSwitch() else database.withTransaction {
                 noteRepository.clearForAccountSwitch()

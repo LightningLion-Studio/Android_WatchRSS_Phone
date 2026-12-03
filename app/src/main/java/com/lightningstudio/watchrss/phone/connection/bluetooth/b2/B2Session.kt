@@ -14,13 +14,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 class B2Session(private val input: InputStream, private val output: OutputStream,
     parent: CoroutineScope, private val closeTransport: () -> Unit,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
-    private val authorize: () -> Unit = {}) : AutoCloseable {
+    private val authorize: () -> Unit = {},
+    private val retainOnCancellation: Boolean = false) : AutoCloseable {
     internal var transferObserver: B2TransferObserver? = null
     private class DiscardedOldData : Exception()
     private val lifecycle = Any()
     private val job = SupervisorJob(parent.coroutineContext[Job])
     private val scope = CoroutineScope(parent.coroutineContext + job + Dispatchers.IO)
     private val ended = CompletableDeferred<Throwable>()
+    private val cleanedUp = CompletableDeferred<Unit>()
     private sealed interface Outgoing {
         data class Frame(val frame: B2Frame, val heartbeatJob: String? = null) : Outgoing
         data class Data(val request: JSONObject, val slot: Int, val bytes: ByteArray, val answer: CompletableDeferred<Int>) : Outgoing
@@ -538,8 +540,9 @@ class B2Session(private val input: InputStream, private val output: OutputStream
     }
     suspend fun awaitTermination(): Throwable = ended.await()
     fun cancelUser() {
-        val requests = grants.values.map { B2Wire.request("cancel", it.job, it.plan, it.epoch, obj("reason" to "USER_CANCEL")) } +
-            runCatching { receiver?.cancellationRequests("USER_CANCEL").orEmpty() }.getOrDefault(emptyList())
+        val reason = if (retainOnCancellation) "OPERATION_PAUSE" else "USER_CANCEL"
+        val requests = grants.values.map { B2Wire.request("cancel", it.job, it.plan, it.epoch, obj("reason" to reason)) } +
+            runCatching { receiver?.cancellationRequests(reason).orEmpty() }.getOrDefault(emptyList())
         abort(B2Exception("USER_CANCELLED"), requests.distinctBy { it.s("jobId") })
     }
     private fun abort(error: Throwable, cancelRequests: List<JSONObject> = emptyList()) {
@@ -562,13 +565,36 @@ class B2Session(private val input: InputStream, private val output: OutputStream
         }
         // A user cancellation never waits for output or reconnects. If no frame is in
         // progress, the stopped writer hands its stream to one bounded best-effort cancel.
-        if (idle && cancelRequests.isNotEmpty()) {
-            cleanup.launch { delay(250); runCatching(closeTransport) }
-            cleanup.launch { try { cancelRequests.forEach { B2Frames.write(output, B2Frame.Control(it)) } } catch (_: Exception) { }
-                finally { runCatching(closeTransport) } }
-        } else cleanup.launch { runCatching(closeTransport) }
-        cleanup.launch { receiver?.closeIndex() }
+        if (!retainOnCancellation) {
+            if (idle && cancelRequests.isNotEmpty()) {
+                cleanup.launch { delay(250); runCatching(closeTransport) }
+                cleanup.launch {
+                    try { cancelRequests.forEach { B2Frames.write(output, B2Frame.Control(it)) } }
+                    catch (_: Exception) { }
+                    finally { runCatching(closeTransport) }
+                }
+            } else cleanup.launch { runCatching(closeTransport) }
+            cleanup.launch { receiver?.closeIndex() }
+            return
+        }
+        cleanup.launch {
+            try {
+                if (idle && cancelRequests.isNotEmpty()) coroutineScope {
+                    val forceClose = launch { delay(250); runCatching(closeTransport) }
+                    try { cancelRequests.forEach { B2Frames.write(output, B2Frame.Control(it)) } }
+                    catch (_: Exception) { }
+                    finally { forceClose.cancelAndJoin() }
+                }
+            } finally {
+                runCatching(closeTransport)
+                job.join()
+                try { receiver?.closeIndex() } finally { cleanedUp.complete(Unit) }
+            }
+        }
     }
+
+    internal suspend fun awaitClosed() = cleanedUp.await()
+
     override fun close() { abort(CancellationException("B2 connection closed")) }
     companion object {
         private val cleanup = CoroutineScope(SupervisorJob() + Dispatchers.IO)

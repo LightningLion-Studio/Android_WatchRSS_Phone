@@ -34,17 +34,55 @@ interface NoteDao {
     @Query("SELECT * FROM note_folders WHERE deleted = 0 ORDER BY sortOrder, name COLLATE NOCASE")
     fun observeFolders(): Flow<List<NoteFolderEntity>>
 
-    @Query("SELECT * FROM notes WHERE deleted = 0 ORDER BY pinned DESC, updatedAt DESC")
+    @Query("""
+        SELECT noteId,folderId,title,'' AS markdown,substr(plainText,1,512) AS plainText,
+            contentHash,baseContentHash,'' AS baseMarkdown,pinned,createdAt,updatedAt,modifiedBy,deleted,deletedAt
+        FROM notes WHERE deleted=0 ORDER BY pinned DESC,updatedAt DESC
+    """)
     fun observeNotes(): Flow<List<NoteEntity>>
 
     @Query("SELECT * FROM notes WHERE noteId = :noteId LIMIT 1")
     suspend fun note(noteId: String): NoteEntity?
 
-    @Query("SELECT * FROM notes WHERE deleted = 0 AND (title LIKE '%' || :query || '%' OR plainText LIKE '%' || :query || '%') ORDER BY pinned DESC, updatedAt DESC")
-    suspend fun search(query: String): List<NoteEntity>
+    @Query("SELECT noteId FROM notes WHERE deleted = 0 AND (title LIKE '%' || :query || '%' OR plainText LIKE '%' || :query || '%') ORDER BY pinned DESC, updatedAt DESC")
+    suspend fun searchIds(query: String): List<String>
+
+    @Transaction
+    suspend fun search(query:String):List<NoteEntity> = searchIds(query).mapNotNull { readSyncNote(it) }
 
     @Query("SELECT * FROM notes")
     suspend fun allNotes(): List<NoteEntity>
+
+    @Query("""
+        SELECT noteId, folderId, title, '' AS markdown, '' AS plainText, contentHash,
+            baseContentHash, '' AS baseMarkdown, pinned, createdAt, updatedAt, modifiedBy, deleted, deletedAt
+        FROM notes
+    """)
+    suspend fun syncNoteMetadata(): List<NoteEntity>
+
+    @Query("""
+        SELECT noteId, folderId, title, '' AS markdown, '' AS plainText, contentHash,
+            baseContentHash, '' AS baseMarkdown, pinned, createdAt, updatedAt, modifiedBy, deleted, deletedAt
+        FROM notes WHERE noteId = :id
+    """)
+    suspend fun syncNoteHeader(id: String): NoteEntity?
+
+    @Query("""
+        SELECT substr(CAST(CASE :field WHEN 0 THEN markdown WHEN 1 THEN baseMarkdown ELSE plainText END AS BLOB),
+            :offset, 65536) FROM notes WHERE noteId = :id
+    """)
+    suspend fun syncNoteBytes(id: String, field: Int, offset: Int): ByteArray
+
+    @Transaction
+    suspend fun readSyncNote(id: String): NoteEntity? {
+        val header = syncNoteHeader(id) ?: return null
+        // These columns cannot always fit together in a Room cursor window.
+        return header.copy(
+            markdown = readNoteText { syncNoteBytes(id, 0, it) },
+            baseMarkdown = readNoteText { syncNoteBytes(id, 1, it) },
+            plainText = readNoteText { syncNoteBytes(id, 2, it) }
+        )
+    }
 
     @Query("SELECT * FROM note_assets WHERE noteId = :noteId AND deleted = 0")
     suspend fun assets(noteId: String): List<NoteAssetEntity>
@@ -52,7 +90,11 @@ interface NoteDao {
     @Query("SELECT * FROM note_assets WHERE sha256 = :sha256 AND deleted = 0 LIMIT 1")
     suspend fun assetByHash(sha256: String): NoteAssetEntity?
 
-    @Query("SELECT * FROM note_conflicts WHERE resolvedAt = 0 ORDER BY createdAt DESC")
+    @Query("""
+        SELECT conflictId,noteId,'' AS baseMarkdown,'' AS localMarkdown,'' AS remoteMarkdown,
+            remoteDeviceId,createdAt,resolvedAt
+        FROM note_conflicts WHERE resolvedAt = 0 ORDER BY createdAt DESC
+    """)
     fun observeUnresolvedConflicts(): Flow<List<NoteConflictEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -73,13 +115,43 @@ interface NoteDao {
     @Query("SELECT * FROM note_conflicts")
     suspend fun allConflicts(): List<NoteConflictEntity>
 
-    @androidx.room.Transaction
+    @Query("""
+        SELECT conflictId,noteId,'' AS baseMarkdown,'' AS localMarkdown,'' AS remoteMarkdown,
+            remoteDeviceId,createdAt,resolvedAt FROM note_conflicts WHERE noteId = :noteId
+    """)
+    suspend fun conflictHeaders(noteId: String): List<NoteConflictEntity>
+
+    @Query("""
+        SELECT substr(CAST(CASE :field WHEN 0 THEN baseMarkdown WHEN 1 THEN localMarkdown ELSE remoteMarkdown END AS BLOB),
+            :offset, 65536) FROM note_conflicts WHERE conflictId = :id
+    """)
+    suspend fun conflictBytes(id: String, field: Int, offset: Int): ByteArray
+
+    @Transaction
+    suspend fun readConflicts(noteId: String): List<NoteConflictEntity> =
+        conflictHeaders(noteId).map { header ->
+            header.copy(
+                baseMarkdown = readNoteText { conflictBytes(header.conflictId, 0, it) },
+                localMarkdown = readNoteText { conflictBytes(header.conflictId, 1, it) },
+                remoteMarkdown = readNoteText { conflictBytes(header.conflictId, 2, it) }
+            )
+        }
+
+    @Query("SELECT noteId FROM note_conflicts GROUP BY noteId HAVING count(*) > 1")
+    suspend fun possibleConflictAliases(): List<String>
+
+    @Query("DELETE FROM note_conflicts WHERE noteId = :id")
+    suspend fun clearConflictsFor(id: String)
+
+    @Transaction
     suspend fun normalizeConflicts() {
-        val rows = allConflicts()
-        val normalized = normalizeNoteConflicts(rows)
-        if (normalized.size != rows.size) {
-            clearConflicts()
-            upsertConflicts(normalized)
+        for (noteId in possibleConflictAliases()) {
+            val rows = readConflicts(noteId)
+            val normalized = normalizeNoteConflicts(rows)
+            if (normalized.size != rows.size) {
+                clearConflictsFor(noteId)
+                upsertConflicts(normalized)
+            }
         }
     }
 
@@ -105,11 +177,38 @@ interface NoteDao {
         )
     }
 
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM note_conflicts WHERE noteId = :note AND baseMarkdown = :base
+            AND localMarkdown = :local AND remoteMarkdown = :remote AND remoteDeviceId = :device)
+    """)
+    suspend fun hasConflictContent(note: String, base: String, local: String, remote: String, device: String): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM note_conflicts WHERE conflictId = :id)")
+    suspend fun hasConflictId(id: String): Boolean
+
+    @Transaction
+    suspend fun commitSyncedNote(noteId: String, expected: NoteEntity?, replacement: NoteEntity?,
+        conflict: NoteConflictEntity?, receipt: NoteRemoteReceiptEntity, admit: () -> Unit): NoteRemoteWrites? {
+        admit()
+        if (hasRemoteReceipt(receipt.snapshotHash)) return NoteRemoteWrites()
+        if (readSyncNote(noteId) != expected) return null
+        val newConflict = conflict != null && !hasConflictContent(noteId, conflict.baseMarkdown,
+            conflict.localMarkdown, conflict.remoteMarkdown, conflict.remoteDeviceId)
+        if (newConflict && conflict != null) {
+            check(!hasConflictId(conflict.conflictId)) { "conflict_identity_mismatch" }
+            upsertConflicts(listOf(conflict))
+        }
+        if (replacement != null) upsertNotes(listOf(replacement))
+        insertRemoteReceipt(receipt)
+        admit()
+        return NoteRemoteWrites(if (replacement != null && replacement != expected) 1 else 0, if (newConflict) 1 else 0)
+    }
+
     @androidx.room.Transaction
     suspend fun captureConflict(noteId: String, conflictId: String): NoteConflictCapture? {
         normalizeConflicts()
-        val current = note(noteId)?.takeUnless { it.deleted } ?: return null
-        val open = conflictsFor(noteId).filter { it.resolvedAt == 0L }.sortedBy { it.conflictId }
+        val current = readSyncNote(noteId)?.takeUnless { it.deleted } ?: return null
+        val open = readConflicts(noteId).filter { it.resolvedAt == 0L }.sortedBy { it.conflictId }
         val selected = open.find { it.conflictId == conflictId } ?: return null
         return NoteConflictCapture(selected, current, java.util.Collections.unmodifiableList(open.toList()))
     }
@@ -121,17 +220,17 @@ interface NoteDao {
         conflict: NoteConflictEntity? = null, resolvedId: String? = null, resolvedAt: Long = 0L,
         expectedConflicts: List<NoteConflictEntity>? = null
     ): Boolean {
-        if (note(noteId) != expected) return false
+        if (readSyncNote(noteId) != expected) return false
         if (resolvedId != null) {
             normalizeConflicts()
             // The captured conflict and note are checked inside this final transaction.
             if (expected == null || expected.deleted || conflict == null || conflict.conflictId != resolvedId ||
                 conflict.resolvedAt != 0L) return false
-            val open = conflictsFor(noteId).filter { it.resolvedAt == 0L }.sortedBy { it.conflictId }
+            val open = readConflicts(noteId).filter { it.resolvedAt == 0L }.sortedBy { it.conflictId }
             if (open != (expectedConflicts ?: listOf(conflict)).sortedBy { it.conflictId } ||
                 open.find { it.conflictId == resolvedId } != conflict) return false
         } else if (conflict != null) {
-            val known = conflictsFor(noteId)
+            val known = readConflicts(noteId)
             val sameId = known.find { it.conflictId == conflict.conflictId }
             check(sameId == null || sameConflictContent(sameId, conflict)) { "conflict_identity_mismatch" }
             if (known.none { sameConflictContent(it, conflict) }) upsertConflicts(listOf(conflict))
@@ -161,4 +260,15 @@ interface NoteDao {
         clearFolders()
         clearEditorPreferences()
     }
+}
+
+
+private suspend fun readNoteText(readPart: suspend (Int) -> ByteArray): String {
+    val bytes = java.io.ByteArrayOutputStream()
+    do {
+        val part = readPart(bytes.size() + 1)
+        check(bytes.size() + part.size <= 16 * 1024 * 1024) { "备忘录超过同步大小限制" }
+        bytes.write(part)
+    } while (part.size == 65536)
+    return bytes.toString(Charsets.UTF_8.name())
 }

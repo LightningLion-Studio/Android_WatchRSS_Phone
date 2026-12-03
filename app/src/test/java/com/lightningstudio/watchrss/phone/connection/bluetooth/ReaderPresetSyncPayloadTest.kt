@@ -74,4 +74,15 @@ class ReaderPresetSyncPayloadTest {
             }
         }
     }
+
+    @Test fun rejectsWrongCountAndNonfinalLengthBeforeCreatingPartial() {
+        val size = ReaderPresetSyncPayload.CHUNK_BYTES
+        fun failed(data: ByteArray, count: Int) = runCatching {
+            ReaderPresetSyncPayload.applyIncomingChunk(partial, metadata, 0, count, data, size + 1L, "fixture")
+        }.exceptionOrNull()
+        org.junit.Assert.assertTrue(failed(ByteArray(size), 3) is IllegalArgumentException)
+        org.junit.Assert.assertTrue(failed(ByteArray(size - 1), 2) is IllegalArgumentException)
+        org.junit.Assert.assertFalse(partial.exists())
+        org.junit.Assert.assertFalse(metadata.exists())
+    }
 }

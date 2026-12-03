@@ -71,6 +71,8 @@ object NoteSyncPayload {
         }.orEmpty()
     }
 
+    internal fun encodeNote(note: NoteEntity): JSONObject = note.toJson(includeBody = true)
+
     private fun NoteEntity.toJson(includeBody: Boolean): JSONObject = JSONObject().apply {
         put("noteId", noteId); put("folderId", folderId ?: JSONObject.NULL); put("title", title)
         put("contentHash", contentHash); put("updatedAt", updatedAt); put("modifiedBy", modifiedBy)

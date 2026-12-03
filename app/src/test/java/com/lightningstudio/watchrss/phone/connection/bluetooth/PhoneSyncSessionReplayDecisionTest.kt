@@ -15,6 +15,55 @@ import java.util.concurrent.TimeUnit
 
 class PhoneSyncSessionReplayDecisionTest {
     @Test
+    fun probeWithAllThreeFlagsOffMatches53433aaFrameBytes() {
+        val sentAt = 17L
+        // Keep the 53433aa probe fixture independent of the current builder.
+        val baseline = JSONObject().apply {
+            put("version", 14)
+            put("action", "syncLibrary")
+            listOf("supportsNoteManifestV2", "supportsNoteAssetInventory", "supportsRssCanonicalIds",
+                "supportsFullMetadataOnlyArticles", "supportsTokenUsageCursor", "supportsBookSyncV1",
+                "supportsBookReadingDeltaV1", "supportsDomainFastPathV2").forEach { put(it, true) }
+            put("phase", "probe")
+            listOf("supportsArticleBatches", "supportsManifestBatches", "supportsChunkedBodies",
+                "supportsChangeSequences", "supportsMetadataOnlyArticles", "supportsReaderPresets",
+                "supportsReaderAssets", "supportsResourceChunkAck", "supportsReaderPresetPreview",
+                "supportsPersistentSession", "supportsTransferByteProgress").forEach { put(it, true) }
+            put("deviceId", "phone")
+            put("sentAt", sentAt)
+        }
+        fun framed(probe: JSONObject): ByteArray = java.io.ByteArrayOutputStream().also {
+            BluetoothSyncProtocol.writeFrame(it, BluetoothSyncProtocol.withPersistentSessionRequest(probe))
+        }.toByteArray()
+        val expected = framed(baseline)
+        val budget = BluetoothOperationBudget { 0L }
+        val probe = LibrarySyncPayload.buildProbeRequest("phone", sentAt, noteParts = false, chunkResume = false)
+        org.junit.Assert.assertArrayEquals(expected, framed(withOperationProbe(probe, budget, enabled = false)))
+        if (!com.lightningstudio.watchrss.phone.BuildConfig.BLE_NOTE_PARTS_V1 && !com.lightningstudio.watchrss.phone.BuildConfig.BLE_LEGACY_CHUNK_RESUME_V1 && !com.lightningstudio.watchrss.phone.BuildConfig.BLE_SYNC_OPERATION_V1) {
+            val defaultProbe = LibrarySyncPayload.buildProbeRequest("phone").put("sentAt", sentAt)
+            org.junit.Assert.assertArrayEquals(expected, framed(withOperationProbe(defaultProbe, budget)))
+        }
+        val noteOnly = LibrarySyncPayload.buildProbeRequest("phone", sentAt, noteParts = true, chunkResume = false)
+        assertTrue(noteOnly.optBoolean(NotePartsSync.FEATURE))
+        assertFalse(noteOnly.has("supportsLegacyChunkResumeV1"))
+        val chunkOnly = LibrarySyncPayload.buildProbeRequest("phone", sentAt, noteParts = false, chunkResume = true)
+        assertFalse(chunkOnly.has(NotePartsSync.FEATURE))
+        assertTrue(chunkOnly.optBoolean("supportsLegacyChunkResumeV1"))
+        assertEquals(budget.id, withOperationProbe(chunkOnly, budget, enabled = true).getString("syncOperationId"))
+    }
+
+    @Test
+    fun sparseBookFinishingChunkGetsTheLongIpReadBudgetWithoutChangingTheFrame() {
+        val request = JSONObject().put("action", "syncBooks").put("phase", "body")
+            .put("chunkIndex", 0).put("chunkCount", 3)
+        val wire = request.toString()
+        assertEquals(null, sessionReadInitialTimeoutMs(request))
+        val installationBudget = PhoneBluetoothSyncClient.BOOK_MANIFEST_READ_TIMEOUT_MS
+        assertEquals(installationBudget, sessionReadInitialTimeoutMs(request, installationBudget))
+        assertEquals(wire, request.toString())
+    }
+
+    @Test
     fun openingPairingUi_isNotTransparentlyReplayedAfterAnAmbiguousResponse() {
         assertFalse(isSessionOperationSafeForTransparentReplay(BluetoothSyncProtocol.ACTION_OPEN_PAIRING))
     }

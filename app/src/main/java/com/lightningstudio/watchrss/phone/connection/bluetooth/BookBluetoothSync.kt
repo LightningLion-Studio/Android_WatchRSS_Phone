@@ -41,6 +41,7 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
     private suspend fun write(block: suspend () -> Int): Int = commitOwner?.invoke(block) ?: block()
     var rollbackWindow: () -> String? = { null }
     var domainFastPath=false
+    var resumeChunks=false
     var relayedBooks: Set<String> = emptySet()
     var onApplied:(Int)->Unit={}
     var trace:(String)->Unit={}
@@ -107,40 +108,103 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
             }
             val (file, packageHash) = requireNotNull(store.packageForSync(id))
             val count = ((file.length() + CHUNK - 1) / CHUNK).toInt()
-            RandomAccessFile(file,"r").use {input->repeat(count){index->val bytes=ByteArray(minOf(CHUNK.toLong(),file.length()-input.filePointer).toInt());input.readFully(bytes)
-                val ack=send(request("body").put("bookId",id).put("fingerprint",state.getString("fingerprint")).put("packageSha256",packageHash)
-                    .put("byteCount",file.length()).put("chunkIndex",index).put("chunkCount",count).put("dataBase64",Base64.getEncoder().encodeToString(bytes)))
-                require(ack.getString("phase")=="body"&&ack.getBoolean("received"))
-                if(index==count-1)require(ack.getBoolean("complete"))
-                currentCoroutineContext()[LibrarySyncRecovery]?.confirmedProgress("sendBookChunk", "$id|$packageHash|$index")
-            }}
+            val size = file.length()
+            val fingerprint = state.getString("fingerprint")
+            val missingIndices = if (resumeChunks) {
+                val status = send(request("missingChunks").put("bookId",id).put("fingerprint",fingerprint)
+                    .put("packageSha256",packageHash).put("byteCount",size))
+                require(status.getString("phase")=="missingChunks" && status.getString("bookId")==id &&
+                    status.getString("packageSha256")==packageHash && status.getLong("byteCount")==size)
+                val missing = status.getJSONArray("missing")
+                require(missing.length() <= count)
+                List(missing.length()) { missing.getInt(it).also { index -> require(index in 0 until count) } }
+                    .also { require(it.zipWithNext().all { (before,after) -> before < after }) }
+            } else (0 until count).toList()
+            RandomAccessFile(file,"r").use { input ->
+                for ((position,index) in missingIndices.withIndex()) {
+                    input.seek(index.toLong() * CHUNK)
+                    val bytes = ByteArray(minOf(CHUNK.toLong(),size-input.filePointer).toInt())
+                    input.readFully(bytes)
+                    val ack=send(request("body").put("bookId",id).put("fingerprint",fingerprint).put("packageSha256",packageHash)
+                        .put("byteCount",size).put("chunkIndex",index).put("chunkCount",count).put("dataBase64",Base64.getEncoder().encodeToString(bytes)).apply {
+                            if (resumeChunks && position == missingIndices.lastIndex) put("finishingMissingBody",true)
+                        })
+                    require(ack.getString("phase")=="body"&&ack.getBoolean("received"))
+                    if(position==missingIndices.lastIndex)require(ack.getBoolean("complete"))
+                    currentCoroutineContext()[LibrarySyncRecovery]?.confirmedProgress("sendBookChunk", "$id|$packageHash|$index")
+                }
+            }
+
         }
         staging.mkdirs()
         for(state in remote.filter{it.getString("bookId") !in rejected && !it.getBoolean("deleted") && it.opt("contentAvailable")==true}) {
             val id=state.getString("bookId");if(store.packageFile(id)!=null)continue
-            val tmp=File.createTempFile("book-pull-",".part",staging)
+            val fingerprint = state.getString("fingerprint")
+            var tmp: File? = null
+            var deleteAfter = !resumeChunks
             try {
-                var expectedSha="";var expectedSize=0L;var count=1;var index=0
-                val digest=MessageDigest.getInstance("SHA-256")
-                tmp.outputStream().buffered().use {out->do {
-                    val chunk=send(request("pull").put("bookId",id).put("chunkIndex",index))
-                    validateBookPackage {
-                    require(chunk.getString("phase")=="body"&&chunk.getString("bookId")==id&&chunk.getString("fingerprint")==state.getString("fingerprint")&&chunk.getInt("chunkIndex")==index)
-                    if(index==0){expectedSha=chunk.getString("packageSha256");expectedSize=BookSync.integer(chunk,"byteCount");count=chunk.getInt("chunkCount");require(expectedSha.matches(Regex("[0-9a-f]{64}"))&&expectedSize in 1..536870912L&&count==((expectedSize+CHUNK-1)/CHUNK).toInt())}
-                    require(chunk.getString("packageSha256")==expectedSha&&chunk.getLong("byteCount")==expectedSize&&chunk.getInt("chunkCount")==count)
-                    val data=Base64.getDecoder().decode(chunk.getString("dataBase64"));require(data.size==minOf(CHUNK.toLong(),expectedSize-index.toLong()*CHUNK).toInt())
-                    data
-                    }.also {data->digest.update(data);out.write(data);index++}
-                }while(index<count)}
-                validateBookPackage {require(tmp.length()==expectedSize&&digest.digest().joinToString(""){"%02x".format(it)}==expectedSha)}
+                val info = if (resumeChunks) send(request("packageInfo").put("bookId",id).put("fingerprint",fingerprint))
+                    else send(request("pull").put("bookId",id).put("chunkIndex",0))
+                val (expectedSha, expectedSize) = validateBookPackage {
+                    require(info.getString("phase") == if (resumeChunks) "packageInfo" else "body")
+                    require(info.getString("bookId")==id && info.getString("fingerprint")==fingerprint)
+                    val digest = info.getString("packageSha256")
+                    val bytes = BookSync.integer(info, "byteCount")
+                    require(digest.matches(Regex("[0-9a-f]{64}")) && bytes in 1..536870912L)
+                    digest to bytes
+                }
+                val count = ((expectedSize+CHUNK-1)/CHUNK).toInt()
+                val partial = if (resumeChunks) File(staging,"$id-$expectedSha-$expectedSize.part").also { path ->
+                    staging.listFiles()?.filter { it.name.startsWith("$id-") && it != path }?.forEach(File::delete)
+                } else File.createTempFile("book-pull-",".part",staging)
+                tmp = partial
+                RandomAccessFile(partial,"rw").use { out ->
+                    val prefix = out.length().let { if (it == expectedSize) it else it / CHUNK * CHUNK }
+                    validateBookPackage { require(prefix in 0..expectedSize) }
+                    out.setLength(prefix)
+                    out.seek(prefix)
+                    val first = if (prefix==expectedSize) count else (prefix/CHUNK).toInt()
+                    for (index in first until count) {
+                        val chunk = if (!resumeChunks && index==0) info else
+                            send(request("pull").put("bookId",id).put("chunkIndex",index).apply {
+                                if(resumeChunks)put("packageSha256",expectedSha).put("byteCount",expectedSize)
+                            })
+                        val data = validateBookPackage {
+                            require(chunk.getString("phase")=="body"&&chunk.getString("bookId")==id&&chunk.getString("fingerprint")==fingerprint&&chunk.getInt("chunkIndex")==index)
+                            require(chunk.getString("packageSha256")==expectedSha&&chunk.getLong("byteCount")==expectedSize&&chunk.getInt("chunkCount")==count)
+                            Base64.getDecoder().decode(chunk.getString("dataBase64")).also {
+                                require(it.size==minOf(CHUNK.toLong(),expectedSize-index.toLong()*CHUNK).toInt())
+                            }
+                        }
+                        out.write(data)
+                        if (resumeChunks) out.fd.sync()
+                        currentCoroutineContext()[LibrarySyncRecovery]?.confirmedProgress("receiveBookChunk", "$id|$expectedSha|$index")
+                    }
+                }
+                val digest = MessageDigest.getInstance("SHA-256")
+                partial.inputStream().use { input ->
+                    val buffer = ByteArray(CHUNK)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        digest.update(buffer,0,n)
+                    }
+                }
+                validateBookPackage {require(partial.length()==expectedSize&&digest.digest().joinToString(""){"%02x".format(it)}==expectedSha)}
                 val owner = currentCoroutineContext()
                 val revision = BookPackageFiles.Revision(expectedSha, expectedSize)
-                store.receiveVerifiedPackage(id, tmp, revision, admitOwnerCommit, commitOwner) {
+                store.receiveVerifiedPackage(id, partial, revision, admitOwnerCommit, commitOwner) {
                     owner.ensureActive()
                     checkOwner()
                 }.let { applied += it; recordApplied(it) }
-            } catch(e:InvalidBookPackageException) {reject(id,"book_package_invalid",e.reason)}
-            finally {tmp.delete()}
+                deleteAfter = true
+            } catch(e:InvalidBookPackageException) {
+                deleteAfter = true
+                reject(id,"book_package_invalid",e.reason)
+            } finally {
+                if (deleteAfter) tmp?.delete()
+            }
+
         }
         for(id in (remote.asSequence()+local.asSequence()).map{it.getString("bookId")}.filter{it !in rejected}.distinct())diagnosticItem(id,"applied","none")
         trace("packages-ready:ms=${(System.nanoTime()-started)/1_000_000}")

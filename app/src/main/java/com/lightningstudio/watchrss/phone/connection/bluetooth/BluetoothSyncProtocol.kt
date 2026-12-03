@@ -8,6 +8,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
 
+internal const val BLE_PRIVATE_STAGING_DIRECTORY = "ble-sync-staging"
+
 object BluetoothSyncProtocol {
     const val SERVICE_NAME = "WatchRSS Bluetooth Sync"
     val SERVICE_UUID: UUID = UUID.fromString("bb2f0b7d-8f2f-4a96-95b2-d2c91d58a861")

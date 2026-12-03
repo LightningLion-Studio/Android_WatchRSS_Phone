@@ -53,26 +53,25 @@ class LibraryTransferRecoveryTest {
     }
 
     @Test
-    fun thirdReconnectedIntervalWithOnlyReplayedReceiptsStops() = runBlocking {
+    fun legacyAndBinaryShareTheTenSecondWindowAcrossHandoff() = runBlocking {
         var clock = 0L
+        val budget = BluetoothOperationBudget { clock }
         var attempts = 0
-        var searches = 0
-        val recovery = LibrarySyncRecovery(
-            now = { clock }, pause = { error("no pause expected") },
-            reconnect = { searches++ }, onInterrupted = {}, onSearch = {}, onReady = {}
+        val legacy = LibrarySyncRecovery(
+            now = { clock }, pause = {}, reconnect = {}, onInterrupted = {},
+            onSearch = {}, onReady = {}, budget = budget
         )
-        val failure = runCatching {
-            recovery.run {
-                attempts++
-                recovery.confirmedProgress("sendBookChunk", "book|hash|0")
-                clock += 6_000L
-                throw IOException("link lost")
+        legacy.run {
+            if (attempts++ < 2) { clock += 4_000L; throw PhysicalSyncDisconnect(java.io.EOFException("legacy link lost")) }
+        }
+        val binary = LibraryTransferRecovery({ clock }, {}, {}, budget)
+        val stopped = runCatching {
+            binary.handoff(openReady = { binary.observe(1) }) {
+                clock += 2_000L
+                throw LibraryTransportFailure(1, java.io.EOFException("binary link lost"))
             }
         }.exceptionOrNull()
-        assertTrue(failure is LibraryNoProgressLimit)
-        assertEquals(4, attempts)
-        assertEquals(3, searches)
-        assertEquals(failure?.message, com.lightningstudio.watchrss.phone.viewmodel.syncFailureMessage(failure!!, "信息传输中"))
+        assertTrue(stopped is LibraryDisconnectLimit)
     }
 
     @Test
@@ -99,5 +98,17 @@ class LibraryTransferRecoveryTest {
         val rejection = runCatching { recovery.run { throw IllegalArgumentException("socket closed") } }.exceptionOrNull()
         assertTrue(cancellation is CancellationException)
         assertTrue(rejection is IllegalArgumentException)
+    }
+
+    @Test fun onlyTaggedWireBreaksEnterAnOperationRecoveryWindow() = runBlocking {
+        val failures = listOf(IOException("local file"), java.io.EOFException("local file"),
+            java.net.SocketTimeoutException("request deadline"), LibraryBluetoothUnavailable())
+        val recovery = LibrarySyncRecovery({0L},{},{error("unexpected reconnect")},{error("not a link break")},{},
+            onReady={}, budget=BluetoothOperationBudget {0L})
+        for (failure in failures) {
+            val thrown = runCatching { recovery.run { throw failure } }.exceptionOrNull()
+            assertEquals(failure.javaClass, thrown?.javaClass)
+            assertEquals(failure.message, thrown?.message)
+        }
     }
 }

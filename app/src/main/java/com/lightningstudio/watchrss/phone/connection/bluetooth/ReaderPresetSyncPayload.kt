@@ -81,54 +81,89 @@ object ReaderPresetSyncPayload {
         }
     }
 
-    fun pushFrames(repository: ReaderPresetRepository, resource: ResourceDescriptor): Sequence<JSONObject> {
-        val file = existingFile(repository, resource.kind, resource.fileName)
-        require(file.length() == resource.byteCount) { "资源大小已变化" }
-        val count = ((file.length() + CHUNK_BYTES - 1) / CHUNK_BYTES).toInt().coerceAtLeast(1)
-        return sequence {
-            RandomAccessFile(file, "r").use { input ->
-                for (index in 0 until count) {
-                    val size = minOf(CHUNK_BYTES.toLong(), file.length() - input.filePointer).toInt()
-                    val data = ByteArray(size)
-                    input.readFully(data)
-                    yield(JSONObject().apply {
-                        put("version", 11)
-                        put("action", BluetoothSyncProtocol.ACTION_SYNC_READER)
-                        put("phase", PHASE_PUSH_RESOURCE)
-                        put("kind", resource.kind)
-                        put("fileName", resource.fileName)
-                        put("sha256", resource.sha256)
-                        put("totalBytes", resource.byteCount)
-                        put("chunkIndex", index)
-                        put("chunkCount", count)
-                        put("chunkSha256", sha256(data))
-                        put("data", Base64.getEncoder().encodeToString(data))
-                    })
-                }
+    suspend fun sendResourceChunks(
+        repository:ReaderPresetRepository,
+        resource:ResourceDescriptor,
+        start:Int=0,
+        send:suspend (JSONObject)->Unit
+    ) {
+        val file=existingFile(repository,resource.kind,resource.fileName)
+        require(file.length()==resource.byteCount) { "资源大小已变化" }
+        val count=chunkCount(resource)
+        require(start in 0..count)
+        RandomAccessFile(file,"r").use { input ->
+            input.seek(start.toLong()*CHUNK_BYTES)
+            for(index in start until count){
+                val size=minOf(CHUNK_BYTES.toLong(),resource.byteCount-input.filePointer).toInt()
+                val data=ByteArray(size)
+                input.readFully(data)
+                send(JSONObject().apply {
+                    put("version",11)
+                    put("action",BluetoothSyncProtocol.ACTION_SYNC_READER)
+                    put("phase",PHASE_PUSH_RESOURCE)
+                    put("kind",resource.kind)
+                    put("fileName",resource.fileName)
+                    put("sha256",resource.sha256)
+                    put("totalBytes",resource.byteCount)
+                    put("chunkIndex",index)
+                    put("chunkCount",count)
+                    put("chunkSha256",sha256(data))
+                    put("data",Base64.getEncoder().encodeToString(data))
+                })
             }
         }
     }
 
-    fun pullRequest(resource: ResourceDescriptor, index: Int) = JSONObject().apply {
+    fun pullRequest(resource: ResourceDescriptor, index: Int, bindVersion: Boolean = false) = JSONObject().apply {
         put("version", 11)
         put("action", BluetoothSyncProtocol.ACTION_SYNC_READER)
         put("phase", PHASE_PULL_RESOURCE)
         put("kind", resource.kind)
         put("fileName", resource.fileName)
         put("chunkIndex", index)
+        if (bindVersion) put("sha256", resource.sha256).put("totalBytes", resource.byteCount)
     }
+
+    fun missingChunksRequest(resource: ResourceDescriptor) = pullRequest(resource, 0, bindVersion = true)
+        .put("phase", "missingResourceChunks")
+
+    fun nextPushIndex(response: JSONObject, resource: ResourceDescriptor): Int {
+        require(response.getString("phase") == "missingResourceChunks" &&
+            response.getString("kind") == resource.kind && response.getString("fileName") == resource.fileName &&
+            response.getString("sha256") == resource.sha256 && response.getLong("totalBytes") == resource.byteCount)
+        val next = response.getInt("nextIndex")
+        require(next in 0..chunkCount(resource))
+        return next
+    }
+
+    fun nextPullIndex(repository: ReaderPresetRepository, resource: ResourceDescriptor): Int {
+        val count = chunkCount(resource)
+        val target = targetFile(repository, resource.kind, resource.fileName)
+        val partial = File(target.parentFile, "${target.name}.part")
+        val metadata = File(target.parentFile, "${target.name}.part.meta")
+        if (!partial.isFile || !metadata.isFile || metadata.length() > 128 ||
+            metadata.readText() != "${resource.sha256}:${resource.byteCount}:$count") return 0
+        return (partial.length() / CHUNK_BYTES).coerceAtMost((count - 1).toLong()).toInt()
+    }
+
+    private fun chunkCount(resource: ResourceDescriptor): Int =
+        ((resource.byteCount + CHUNK_BYTES - 1) / CHUNK_BYTES).toInt().coerceAtLeast(1)
 
     fun applyPulledChunk(
         response: JSONObject,
         resource: ResourceDescriptor,
-        repository: ReaderPresetRepository
+        repository: ReaderPresetRepository,
+        strict: Boolean = false
     ): Boolean {
-        val data = Base64.getDecoder().decode(response.getString("data"))
-        require(data.size <= CHUNK_BYTES && sha256(data) == response.getString("chunkSha256")) {
-            "下载资源分块校验失败"
-        }
         val index = response.getInt("chunkIndex")
         val count = response.getInt("chunkCount")
+        val data = Base64.getDecoder().decode(response.getString("data"))
+        if(strict) {
+            require(response.getLong("totalBytes") == resource.byteCount)
+            require(response.getString("kind") == resource.kind && response.getString("fileName") == resource.fileName)
+            validateGeometry(index, count, data.size, resource.byteCount)
+        }
+        require(data.size <= CHUNK_BYTES && sha256(data) == response.getString("chunkSha256")) { "下载资源分块校验失败" }
         val target = targetFile(repository, resource.kind, resource.fileName)
         if (
             target.exists() &&
@@ -146,17 +181,30 @@ object ReaderPresetSyncPayload {
             chunkCount = count,
             data = data,
             totalBytes = resource.byteCount,
-            expectedHash = resource.sha256
+            expectedHash = resource.sha256, strict = strict
         )
         if (index != count - 1) return false
         require(partial.length() == resource.byteCount) { "下载资源大小校验失败" }
-        require(runBlockingHash(partial) == resource.sha256) { "下载资源完整校验失败" }
+        if (runBlockingHash(partial) != resource.sha256) {
+            if(strict){partial.delete();metadata.delete()}
+            error("下载资源完整校验失败")
+        }
         com.lightningstudio.watchrss.phone.data.local.CloudExportFileWitness.changing(target) {
-        if (target.exists()) target.delete()
-        require(partial.renameTo(target)) { "下载资源落盘失败" }
+        if(strict) java.nio.file.Files.move(partial.toPath(), target.toPath(),
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        else {
+            if(target.exists()) target.delete()
+            require(partial.renameTo(target)) { "下载资源落盘失败" }
+        }
         }
         metadata.delete()
         return true
+    }
+
+    private fun validateGeometry(index: Int, count: Int, size: Int, totalBytes: Long) {
+        require(totalBytes in 0..536_870_912L)
+        require(count == ((totalBytes + CHUNK_BYTES - 1) / CHUNK_BYTES).toInt().coerceAtLeast(1))
+        require(index in 0 until count && size.toLong() == minOf(CHUNK_BYTES.toLong(), totalBytes - index.toLong() * CHUNK_BYTES))
     }
 
     internal fun applyIncomingChunk(
@@ -166,8 +214,10 @@ object ReaderPresetSyncPayload {
         chunkCount: Int,
         data: ByteArray,
         totalBytes: Long,
-        expectedHash: String
+        expectedHash: String,
+        strict:Boolean = true
     ) {
+        if(strict)validateGeometry(index, chunkCount, data.size, totalBytes)
         val signature = "$expectedHash:$totalBytes:$chunkCount"
         val savedSignature = runCatching { metadata.readText() }.getOrNull()
         if (savedSignature != signature) {

@@ -88,7 +88,8 @@ internal suspend inline fun exchangeManifest(
     write: (Int, JSONObject) -> Unit,
     read: (LibraryManifestRetry.Attempt?) -> JSONObject
 ): JSONObject {
-    val attempt = currentCoroutineContext()[LibraryManifestRetry]?.begin(frames)
+    val context = currentCoroutineContext()
+    val attempt = context[LibraryManifestRetry]?.takeUnless { context[BluetoothOperationBudget]?.negotiated == true }?.begin(frames)
     try {
         frames.forEachIndexed { index, frame ->
             attempt?.writing(index)

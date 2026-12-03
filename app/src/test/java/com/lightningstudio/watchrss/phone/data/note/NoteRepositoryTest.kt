@@ -172,6 +172,10 @@ class NoteRepositoryTest {
         override suspend fun clearRemoteReceipts() { receipts.clear() }
         override suspend fun allConflicts() = emptyList<NoteConflictEntity>()
         override suspend fun conflictsFor(noteId: String) = emptyList<NoteConflictEntity>()
+        override suspend fun conflictHeaders(noteId: String) = emptyList<NoteConflictEntity>()
+        override suspend fun conflictBytes(id: String, field: Int, offset: Int) = ByteArray(0)
+        override suspend fun possibleConflictAliases() = emptyList<String>()
+        override suspend fun clearConflictsFor(id: String) = Unit
         override suspend fun hasAny() = notes.isNotEmpty()
         private val noteFlow = MutableStateFlow<List<NoteEntity>>(emptyList())
 
@@ -182,10 +186,19 @@ class NoteRepositoryTest {
         override fun observeFolders(): Flow<List<NoteFolderEntity>> = MutableStateFlow(emptyList())
         override fun observeNotes(): Flow<List<NoteEntity>> = noteFlow
         override suspend fun note(noteId: String): NoteEntity? = notes[noteId]
-        override suspend fun search(query: String): List<NoteEntity> = notes.values.filter {
+        override suspend fun searchIds(query: String): List<String> = notes.values.filter {
             it.title.contains(query) || it.plainText.contains(query)
-        }
+        }.map { it.noteId }
         override suspend fun allNotes(): List<NoteEntity> = notes.values.toList()
+        override suspend fun syncNoteMetadata() = notes.values.map { it.copy(markdown="",baseMarkdown="",plainText="") }
+        override suspend fun syncNoteHeader(id: String) = notes[id]?.copy(markdown="",baseMarkdown="",plainText="")
+        override suspend fun syncNoteBytes(id: String, field: Int, offset: Int): ByteArray {
+            val row = notes.getValue(id)
+            val value = when (field) { 0 -> row.markdown; 1 -> row.baseMarkdown; else -> row.plainText }
+            return value.toByteArray().drop(offset-1).take(65536).toByteArray()
+        }
+        override suspend fun hasConflictContent(note: String, base: String, local: String, remote: String, device: String) = false
+        override suspend fun hasConflictId(id: String) = false
         override suspend fun assets(noteId: String): List<NoteAssetEntity> =
             assets.values.filter { it.noteId == noteId && !it.deleted }
         override suspend fun assetByHash(sha256: String): NoteAssetEntity? =

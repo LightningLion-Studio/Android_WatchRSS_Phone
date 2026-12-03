@@ -5,6 +5,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.first
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,6 +31,72 @@ class NoteMergeReviewTest {
             assertTrue(dao.conflictsFor("n").any { it.resolvedAt == 0L && it.localMarkdown == "b" && it.remoteMarkdown == "a" })
         } finally { db.close() }
     }
+    @Test fun segmentedSyncReadsAndReplayPreserveLongUnicodeAndBothBodies() = runBlocking {
+        val db = database()
+        try {
+            val dao = db.noteDao()
+            val repo = NoteRepository(dao, "phone")
+            val markdown = "正文🙂\u0000".repeat(170_000)
+            val base = "原稿🙂\n".repeat(115_000)
+            val incoming = NoteEntity("large", null, "标题", markdown, markdown,
+                MarkdownNoteCodec.sha256(markdown), MarkdownNoteCodec.sha256(base), base, false, 1, 2, "watch")
+            assertTrue(markdown.toByteArray().size+base.toByteArray().size > 2*1024*1024)
+            assertEquals(1, repo.applyRemoteWithChanges(incoming,"watch",segmentedReads=true).changedNotes)
+            assertEquals(incoming, repo.syncNote(incoming.noteId))
+            assertEquals("", repo.syncNoteMetadata().single().markdown)
+            assertEquals(0, repo.applyRemoteWithChanges(incoming,"watch",segmentedReads=true).changedNotes)
+            val saved = repo.save(incoming.noteId,"标题",markdown+"尾")
+            assertEquals(base,saved.baseMarkdown)
+            assertEquals(saved,repo.note(incoming.noteId))
+            assertEquals(saved,dao.search("正文").single())
+            assertTrue(dao.observeNotes().first().single().markdown.isEmpty())
+
+            val conflict = NoteConflictEntity("conflict", saved.noteId, base, saved.markdown, markdown, "watch", 3)
+            dao.upsertConflicts(listOf(conflict, conflict.copy(conflictId = "second")))
+            val summary = repo.observeConflicts().first().single()
+            assertEquals("", summary.remoteMarkdown)
+            assertEquals(conflict, repo.captureConflict(summary)?.conflict)
+        } finally { db.close() }
+    }
+
+    @Test fun segmentedImageInventoryMatchesLegacyFormatAndOrder() = runBlocking {
+        val db = database()
+        try {
+            val repo = NoteRepository(db.noteDao(), "phone")
+            repo.save("n", "笔记", "![a](assets/body.png)\n![b](assets/attached.png)\n![c](assets/ignored.png)")
+            val fixtures = listOf(
+                NoteAssetEntity("attachment", "n", "1".repeat(64), "attached.png", "image/png", 12, "attached.png", true, 1),
+                NoteAssetEntity("inline-only", "n", "2".repeat(64), "body.png", "image/png", 23, "body.png", true, 1),
+            )
+            repo.registerAsset(fixtures.first())
+            val files = fixtures.associate {
+                it.storageKey to com.lightningstudio.watchrss.phone.connection.bluetooth.NoteAssetInventoryEntry(it.storageKey, it.sha256, it.byteCount)
+            }
+            val codec = com.lightningstudio.watchrss.phone.connection.bluetooth.NoteAssetSyncPayload
+            val expected = codec.inventory(repo.allNotes(), repo::assets) { files[it] }
+            val actual = codec.inventory(repo.syncNoteMetadata(), repo::assets, repo::syncNote) { files[it] }
+            assertEquals(fixtures.map { files.getValue(it.storageKey) }, expected)
+            assertEquals(expected, actual)
+        } finally { db.close() }
+    }
+
+    @Test fun staleCommitAdmissionRollsBackTheNoteAndItsReceipt() = runBlocking {
+        val db = database()
+        try {
+            val repo = NoteRepository(db.noteDao(), "phone")
+            val note = NoteEntity("old-response", null, "title", "body", "body", "hash", "base", "", false, 1, 2, "watch")
+            var admissions = 0
+            val failure = runCatching {
+                repo.applyRemoteWithChanges(note, "watch", segmentedReads = true) {
+                    if (++admissions == 2) error("AUTH_REVOKED")
+                }
+            }.exceptionOrNull()
+            assertEquals("AUTH_REVOKED", failure?.message)
+            assertNull(repo.note(note.noteId))
+            assertFalse(db.noteDao().hasRemoteReceipt(noteRemoteSnapshotHash(note, "watch")))
+        } finally { db.close() }
+    }
+
     private fun database() = Room.inMemoryDatabaseBuilder(
         ApplicationProvider.getApplicationContext<Context>(), PhoneCompanionDatabase::class.java
     ).allowMainThreadQueries().build()

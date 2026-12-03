@@ -1,5 +1,7 @@
 package com.lightningstudio.watchrss.phone.connection.bluetooth
 
+import com.lightningstudio.watchrss.phone.BuildConfig
+
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
 import com.lightningstudio.watchrss.phone.data.db.PhoneRssSourceEntity
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
@@ -123,11 +125,16 @@ object LibrarySyncPayload {
         put("success", true)
     }
 
-    fun buildProbeRequest(deviceId: String): JSONObject {
+    fun buildProbeRequest(deviceId: String): JSONObject =
+        buildProbeRequest(deviceId, System.currentTimeMillis(), BuildConfig.BLE_NOTE_PARTS_V1, BuildConfig.BLE_LEGACY_CHUNK_RESUME_V1)
+
+    internal fun buildProbeRequest(deviceId: String, sentAt: Long, noteParts: Boolean, chunkResume: Boolean): JSONObject {
         return JSONObject().apply {
             put("version", PROTOCOL_VERSION)
             put("action", BluetoothSyncProtocol.ACTION_SYNC_LIBRARY)
             advertiseBleSyncV2()
+            if (chunkResume) put("supportsLegacyChunkResumeV1",true)
+            if (noteParts) put(NotePartsSync.FEATURE,true)
             put("phase", PHASE_PROBE)
             put("supportsArticleBatches", true)
             put(FIELD_SUPPORTS_MANIFEST_BATCHES, true)
@@ -141,7 +148,7 @@ object LibrarySyncPayload {
             put(BluetoothSyncProtocol.FIELD_SUPPORTS_PERSISTENT_SESSION, true)
             put(FIELD_SUPPORTS_TRANSFER_BYTE_PROGRESS, true)
             put("deviceId", deviceId)
-            put("sentAt", System.currentTimeMillis())
+            put("sentAt", sentAt)
         }
     }
 

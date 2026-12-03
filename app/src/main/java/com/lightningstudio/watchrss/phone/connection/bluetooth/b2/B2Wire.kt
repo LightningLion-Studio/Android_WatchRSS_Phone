@@ -94,11 +94,16 @@ object B2Wire {
                 if (cs.size > 4096 || cs.any { it == 0L } || cs.sum() != p.n("objectCount")) fail("PLAN_CONFLICT")
             }
             "manifestPage" -> { exact("pageIndex", "startIndex", "previousPageDigest", "pageDigest", "entries"); p.n("pageIndex"); p.n("startIndex"); hex("previousPageDigest"); hex("pageDigest"); if (p.a("entries").length() !in 1..16) fail(); p.a("entries").values().forEach { descriptor(it as? JSONObject ?: fail()) } }
-            "missing" -> { exact("afterObjectId", "afterChunkIndex", "limit"); if (!p.nil("afterObjectId")) hex("afterObjectId"); if (!p.nil("afterChunkIndex")) B2Json.integer(p.get("afterChunkIndex"), 256); B2Json.integer(p.get("limit"), 16); if (p.nil("afterObjectId") && !p.nil("afterChunkIndex") || p.n("limit") == 0L && (!p.nil("afterObjectId") || !p.nil("afterChunkIndex"))) fail() }
+            "missing" -> {
+                if (p.has("operationReceipt")) {
+                    exact("afterObjectId", "afterChunkIndex", "limit", "operationReceipt")
+                    if (p.opt("operationReceipt") != true || p.n("limit") != 0L) fail()
+                } else exact("afterObjectId", "afterChunkIndex", "limit")
+                 if (!p.nil("afterObjectId")) hex("afterObjectId"); if (!p.nil("afterChunkIndex")) B2Json.integer(p.get("afterChunkIndex"), 256); B2Json.integer(p.get("limit"), 16); if (p.nil("afterObjectId") && !p.nil("afterChunkIndex") || p.n("limit") == 0L && (!p.nil("afterObjectId") || !p.nil("afterChunkIndex"))) fail() }
             "putChunk" -> { exact("objectId", "chunkIndex"); hex("objectId"); B2Json.integer(p.get("chunkIndex"), 255) }
             "apply" -> { exact("objectId"); hex("objectId") }
             "complete" -> { exact("objectCount", "receiptsRoot", "ackToInclusive"); B2Json.integer(p.get("objectCount"), 4096); hex("receiptsRoot"); p.n("ackToInclusive") }
-            "cancel" -> { exact("reason"); one(p.s("reason"), listOf("USER_CANCEL", "ACCOUNT_CHANGED", "LOCAL_ABORT", "SOURCE_CHANGED")) }
+            "cancel" -> { exact("reason"); one(p.s("reason"), listOf("USER_CANCEL", "ACCOUNT_CHANGED", "LOCAL_ABORT", "SOURCE_CHANGED", "OPERATION_PAUSE")) }
             else -> fail("UNSUPPORTED_PHASE")
         }
     }

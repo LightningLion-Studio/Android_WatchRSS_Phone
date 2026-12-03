@@ -1,5 +1,7 @@
 package com.lightningstudio.watchrss.phone.connection.bluetooth
 
+import com.lightningstudio.watchrss.phone.BuildConfig
+import org.json.JSONObject
 import java.io.IOException
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -43,6 +45,55 @@ internal class LibraryBluetoothUnavailable : IOException("蓝牙未开启")
 internal class LibraryReconnectLimit(cause: Throwable) : IOException("连续 3 次搜索或重新连接手表失败", cause)
 internal class LibraryDisconnectLimit(cause: Throwable) : IOException("10 秒内同步连接断开 3 次", cause)
 
+/** Shared by discovery and every wire route owned by one user operation. */
+internal class BluetoothOperationBudget(private val now: () -> Long) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<BluetoothOperationBudget>
+    val id: String = java.util.UUID.randomUUID().toString()
+    var negotiated = false
+    var verifiedAddresses: Set<String> = emptySet()
+    private val disconnectTimes = ArrayDeque<Long>()
+    private var consecutiveSearchFailures = 0
+
+    @Synchronized fun disconnected(failure: Throwable) {
+        val at = now()
+        while (disconnectTimes.isNotEmpty() && at - disconnectTimes.first() > 10_000L) disconnectTimes.removeFirst()
+        disconnectTimes.addLast(at)
+        if (disconnectTimes.size >= 3) throw LibraryDisconnectLimit(failure)
+    }
+
+    @Synchronized fun nextSearch(): Int = consecutiveSearchFailures + 1
+
+    @Synchronized fun searchFailed(failure: Throwable, report: (Int) -> Unit = {}) {
+        val failures = ++consecutiveSearchFailures
+        report(failures)
+        if (failures >= 3) throw LibraryReconnectLimit(failure)
+    }
+
+    @Synchronized fun ready() { consecutiveSearchFailures = 0 }
+}
+
+internal fun withOperationProbe(
+    request: JSONObject,
+    budget: BluetoothOperationBudget?,
+    enabled: Boolean = BuildConfig.BLE_SYNC_OPERATION_V1
+): JSONObject = request.apply {
+    if (enabled && budget != null) put("syncOperationId", budget.id)
+}
+
+internal class PhysicalSyncDisconnect(cause: IOException) : IOException(cause.message, cause)
+
+internal fun isPhysicalSyncDisconnect(failure: Throwable): Boolean =
+    failure is PhysicalSyncDisconnect || failure is com.lightningstudio.watchrss.phone.syncv3.Wrb3TransportFailure ||
+        failure is LibraryTransportFailure && failure.cause.let { it is IOException && isSocketTermination(it) }
+
+internal fun isSocketTermination(failure: IOException): Boolean =
+    failure !is java.net.SocketTimeoutException && (failure is java.io.EOFException ||
+        failure is java.net.SocketException || failure.message.orEmpty().let {
+            it.startsWith("bt socket closed",ignoreCase=true) ||
+                it.startsWith("socket closed",ignoreCase=true) || it.startsWith("connection reset",ignoreCase=true) ||
+                it.startsWith("broken pipe",ignoreCase=true)
+        })
+
 /** Keeps one rolling disconnect window across all stages of the same sync. */
 internal class LibrarySyncRecovery(
     private val now: () -> Long,
@@ -52,7 +103,8 @@ internal class LibrarySyncRecovery(
     private val onSearch: (Int) -> Unit,
     private val onSearchFailed: (Int) -> Unit = {},
     private val onReady: () -> Unit,
-    private val onProgressConfirmed: () -> Unit = {}
+    private val onProgressConfirmed: () -> Unit = {},
+    private val budget: BluetoothOperationBudget? = null
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<LibrarySyncRecovery>
 
@@ -77,8 +129,14 @@ internal class LibrarySyncRecovery(
             } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
                 if (!isRetryableBluetoothDisconnect(failure)) throw failure
-                val at = now()
+                if (budget != null && !isPhysicalSyncDisconnect(failure)) throw failure
                 onInterrupted(failure)
+                if (budget != null) {
+                    budget.disconnected(failure)
+                    search()
+                    continue
+                }
+                val at = now()
                 while (disconnectTimes.isNotEmpty() && at - disconnectTimes.first() > 10_000L) {
                     disconnectTimes.removeFirst()
                 }
@@ -94,19 +152,25 @@ internal class LibrarySyncRecovery(
     suspend fun search(confirmAccount: Boolean = true) {
         for (attempt in 1..3) {
             currentCoroutineContext().ensureActive()
-            onSearch(attempt)
+            onSearch(budget?.nextSearch() ?: attempt)
             try {
                 reconnect(confirmAccount)
                 currentCoroutineContext().ensureActive()
             } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
                 if (!isRetryableBluetoothDisconnect(failure)) throw failure
-                onSearchFailed(attempt)
-                if (attempt == 3) throw LibraryReconnectLimit(failure)
+                if (budget == null) {
+                    onSearchFailed(attempt)
+                    if (attempt == 3) throw LibraryReconnectLimit(failure)
+                } else {
+                    if (failure is LibraryBluetoothUnavailable) throw failure
+                    budget.searchFailed(failure, onSearchFailed)
+                }
                 // Let the adapter or the watch's previous session settle before the next search.
                 pause(8_000L)
                 continue
             }
+            budget?.ready()
             onReady()
             return
         }

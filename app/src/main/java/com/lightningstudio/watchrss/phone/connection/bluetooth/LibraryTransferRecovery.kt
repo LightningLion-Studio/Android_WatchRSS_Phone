@@ -15,7 +15,8 @@ internal class LibraryBinaryOpenFailure(cause: Throwable? = null) :
 internal class LibraryTransferRecovery(
     private val now: () -> Long,
     private val pause: suspend (Long) -> Unit,
-    private val onSearch: (Int) -> Unit
+    private val onSearch: (Int) -> Unit,
+    private val budget: BluetoothOperationBudget? = null
 ) {
     private val disconnectTimes = ArrayDeque<Long>()
     private val progress = mutableSetOf<String>()
@@ -39,8 +40,13 @@ internal class LibraryTransferRecovery(
     @Synchronized
     private fun disconnected(failure: LibraryTransportFailure): Boolean {
         if (failure.generation != generation || generation == lastDisconnect) return false
+        if (budget != null && !isPhysicalSyncDisconnect(failure)) throw failure
         lastDisconnect = generation
         onDisconnect()
+        if (budget != null) {
+            budget.disconnected(failure)
+            return true
+        }
         val at = now()
         while (disconnectTimes.isNotEmpty() && at - disconnectTimes.first() > 10_000L) {
             disconnectTimes.removeFirst()
@@ -57,7 +63,8 @@ internal class LibraryTransferRecovery(
             try {
                 openReady()
                 currentCoroutineContext().ensureActive()
-                if (reconnecting) synchronized(this) {
+                budget?.ready()
+                if (reconnecting && budget == null) synchronized(this) {
                     reconnectProgress.ready()
                 }
                 return
@@ -68,7 +75,8 @@ internal class LibraryTransferRecovery(
                     is LibraryBinaryOpenFailure -> Unit
                     else -> throw failure
                 }
-                if (attempt == 3) throw LibraryReconnectLimit(failure)
+                if (budget != null) budget.searchFailed(failure)
+                else if (attempt == 3) throw LibraryReconnectLimit(failure)
                 pause(8_000L)
             }
         }

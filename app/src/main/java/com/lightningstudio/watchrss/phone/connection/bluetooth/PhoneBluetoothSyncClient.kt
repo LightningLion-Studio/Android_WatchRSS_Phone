@@ -101,7 +101,8 @@ private data class LibraryResponseRead(
 internal fun isSessionOperationSafeForTransparentReplay(action: String): Boolean =
     action != BluetoothSyncProtocol.ACTION_CLEAR_LIBRARY && action != BluetoothSyncProtocol.ACTION_SYNC_LIBRARY && action != BluetoothSyncProtocol.ACTION_OPEN_PAIRING && action != "syncBooks" && action != "syncDomains"
 
-internal fun sessionReadInitialTimeoutMs(request: JSONObject): Long? {
+internal fun sessionReadInitialTimeoutMs(request: JSONObject, installReadMs: Long? = null): Long? {
+    if (installReadMs != null) return installReadMs
     if (request.optString("action") != "syncBooks") return null
     val phase = request.optString("phase")
     val finishingBody = phase == "body" &&
@@ -196,7 +197,8 @@ data class PhoneBluetoothWatchProbeResult(
     val reachable: Boolean,
     val message: String? = null,
     val capabilities: PhoneWatchCapabilities? = null,
-    val failureCode: String? = null
+    val failureCode: String? = null,
+    val supportsSyncOperation: Boolean = false
 )
 
 internal data class PhoneBluetoothWatchProbeBatch(
@@ -268,8 +270,29 @@ internal class PhoneSyncSession internal constructor(
         private val rawInput = inputStream
         private val rawOutput = outputStream
         @Volatile var binaryAuthorization: (() -> Unit)? = null
-        val inputStream: InputStream get() = binaryAuthorization?.let(::binaryInputStream) ?: rawInput
-        val outputStream: OutputStream get() = binaryAuthorization?.let(::binaryOutputStream) ?: rawOutput
+        @Volatile var operationAware = false
+
+        private inline fun <T> socket(block: () -> T): T = try { block() } catch (failure: IOException) {
+            if (isSocketTermination(failure)) throw PhysicalSyncDisconnect(failure)
+            throw failure
+        }
+        private val operationInput = object : InputStream() {
+            override fun read(): Int = socket {
+                rawInput.read().also { if(it < 0) throw EOFException("同步连接已关闭") }
+            }
+            override fun read(b: ByteArray, off: Int, len: Int): Int = socket {
+                rawInput.read(b,off,len).also { if(it < 0) throw EOFException("同步连接已关闭") }
+            }
+            override fun close() = rawInput.close()
+        }
+        private val operationOutput = object : OutputStream() {
+            override fun write(b: Int) = socket { rawOutput.write(b) }
+            override fun write(b: ByteArray, off: Int, len: Int) = socket { rawOutput.write(b,off,len) }
+            override fun flush() = socket { rawOutput.flush() }
+            override fun close() = rawOutput.close()
+        }
+        val inputStream: InputStream get() = binaryAuthorization?.let(::binaryInputStream) ?: if(operationAware)operationInput else rawInput
+        val outputStream: OutputStream get() = binaryAuthorization?.let(::binaryOutputStream) ?: if(operationAware)operationOutput else rawOutput
         val generation: Long = nextGeneration.incrementAndGet()
         @Volatile private var closed = false
         @Volatile private var binaryRevoked = false
@@ -366,6 +389,14 @@ internal class PhoneSyncSession internal constructor(
     }
 
     internal var bindingProbe:JSONObject?=null
+    internal var notePartsAccount: NotePartsAccountFence? = null
+    internal var supportsOperationHandoff=false
+        set(value) {
+            field=value
+            transport?.operationAware=value
+        }
+    internal fun requireTransport():Transport = transport ?: if(supportsOperationHandoff)
+        throw PhysicalSyncDisconnect(EOFException("持久同步连接已关闭")) else error("持久同步连接已关闭")
     internal var legacyFallback: Boolean = false
     internal val recoveryGate = SingleSessionRecoveryGate()
     @Volatile private var closed: Boolean = false
@@ -373,8 +404,8 @@ internal class PhoneSyncSession internal constructor(
     val isPersistent: Boolean
         get() = persistentAccepted && !closed
 
-    suspend fun exchange(request: JSONObject, sessionId: String): BluetoothSyncExchange =
-        client.exchangeInSession(this, request, sessionId)
+    suspend fun exchange(request: JSONObject, sessionId: String, readInitialMs: Long? = null): BluetoothSyncExchange =
+        client.exchangeInSession(this, request, sessionId, readInitialMs)
 
     internal suspend fun exchangeApplied(request:JSONObject,sessionId:String,validate:suspend (JSONObject)->Unit):BluetoothSyncExchange =
         client.exchangeAppliedInSession(this,request,sessionId,validate)
@@ -396,12 +427,12 @@ internal class PhoneSyncSession internal constructor(
         applyResponse = applyResponse
     )
 
-    suspend fun complete(sessionId: String) {
-        client.finishSession(this, BluetoothSyncProtocol.SESSION_PHASE_COMPLETE, sessionId)
+    suspend fun complete(sessionId: String, pendingBinaryRoutes: Int = 0, businessComplete:Boolean = false, handoff: Boolean = false) {
+        client.finishSession(this, BluetoothSyncProtocol.SESSION_PHASE_COMPLETE, sessionId, pendingBinaryRoutes, businessComplete, handoff = handoff)
     }
 
-    suspend fun abort(sessionId: String) {
-        client.finishSession(this, BluetoothSyncProtocol.SESSION_PHASE_ABORT, sessionId)
+    suspend fun abort(sessionId: String, failed:Boolean = false) {
+        client.finishSession(this, BluetoothSyncProtocol.SESSION_PHASE_ABORT, sessionId, failed = failed)
     }
 
     internal fun requestForExchange(request: JSONObject): JSONObject {
@@ -410,7 +441,10 @@ internal class PhoneSyncSession internal constructor(
     }
 
     internal fun recordNegotiation(response: JSONObject) {
-        if(response.optString("action")=="syncLibrary"&&response.optString("phase")=="probe")bindingProbe=JSONObject(response.toString())
+        if(response.optString("action")=="syncLibrary"&&response.optString("phase")=="probe"){
+            bindingProbe=JSONObject(response.toString())
+            supportsOperationHandoff=response.optBoolean("supportsSyncOperationV1")
+        }
         if (!negotiationPending) return
         negotiationPending = false
         persistentAccepted = BluetoothSyncProtocol.acceptsPersistentSession(response)
@@ -431,6 +465,8 @@ internal class PhoneSyncSession internal constructor(
         negotiationPending = replacement.negotiationPending
         legacyFallback = replacement.legacyFallback
         bindingProbe=replacement.bindingProbe
+        if (notePartsAccount == null) notePartsAccount = replacement.notePartsAccount
+        supportsOperationHandoff=replacement.supportsOperationHandoff
         ipUpgradeExpected = replacement.ipUpgradeExpected
         device = replacement.device
     }
@@ -484,9 +520,11 @@ class PhoneBluetoothSyncClient(
     private val connectionMutex = Mutex()
 
     private suspend fun withSyncObjectsProbe(original:JSONObject):JSONObject {
-        val request = b2Probe(original)
+        val request = withOperationProbe(b2Probe(original), currentCoroutineContext()[BluetoothOperationBudget])
         if (offerSyncV3()) request.put("syncV3",
-            com.lightningstudio.watchrss.phone.syncv3.SyncV3Bluetooth.capability())
+            com.lightningstudio.watchrss.phone.syncv3.SyncV3Bluetooth.capability().apply {
+                if (BuildConfig.BLE_SYNC_OPERATION_V1 && currentCoroutineContext()[BluetoothOperationBudget]?.negotiated == true) put("maxControlBytes", 4096)
+            })
         if(!com.lightningstudio.watchrss.phone.BuildConfig.SYNC_OBJECTS_V2_LOCAL_OBJECTS)return request
         val capability=syncObjectsCapability?.invoke()?:return request
         if(capability.opt("supportsSyncObjectsV2")!=true)return request
@@ -526,8 +564,11 @@ class PhoneBluetoothSyncClient(
                 val transport = session.transport ?: error("persistent transport closed")
                 check(!transport.owner.startsWith("ip:"))
                 try {
+                    val operationNegotiated = session.supportsOperationHandoff &&
+                        currentCoroutineContext()[BluetoothOperationBudget]?.negotiated == true
                     val sender = com.lightningstudio.watchrss.phone.syncv3.SyncV3Bluetooth.Sender(
-                        transport.inputStream, transport.outputStream
+                        transport.inputStream, transport.outputStream, operationNegotiated,
+                        operationNegotiated && probe.optJSONObject("syncV3")?.optInt("maxControlBytes") == 4096
                     )
                     sender.authenticate(keys, version, phoneDeviceId, watchDeviceId)
                     block(sender)
@@ -906,7 +947,7 @@ class PhoneBluetoothSyncClient(
                 device = session.device,
                 localDeviceId = session.localDeviceId,
                 ipSession = confirmedIp
-            )
+            ).also { it.supportsOperationHandoff=session.supportsOperationHandoff }
         } catch (throwable: Throwable) {
             confirmedIp.close()
             throw throwable
@@ -916,7 +957,8 @@ class PhoneBluetoothSyncClient(
     internal suspend fun exchangeInSession(
         session: PhoneSyncSession,
         request: JSONObject,
-        sessionId: String
+        sessionId: String,
+        readInitialMs: Long? = null
     ): BluetoothSyncExchange {
         if (session.legacyFallback) {
             return exchange(
@@ -934,10 +976,10 @@ class PhoneBluetoothSyncClient(
             allowTransparentReplay = isSessionOperationSafeForTransparentReplay(action)
         ) {
             connectionMutex.withLock {
-                val transport = session.transport ?: error("持久同步连接已关闭")
+                val transport = session.requireTransport()
                 val wireRequest = session.requestForExchange(request)
                 writeFrameLogged(transport.outputStream, sessionId, "sessionRequest", wireRequest)
-                val response = transport.withReadDeadlineBudget(sessionReadInitialTimeoutMs(request)) {
+                val response = transport.withReadDeadlineBudget(sessionReadInitialTimeoutMs(request, readInitialMs)) {
                     readFrameLogged(transport.inputStream, sessionId, "sessionResponse")
                 }
                 val guardedBook = transport.guardedLibrarySelected &&
@@ -974,7 +1016,7 @@ class PhoneBluetoothSyncClient(
         check(!session.legacyFallback && session.isPersistent){"阅读增量需要持久同步连接"}
         return executeSessionOperation(session,sessionId,request.optString("action"),allowTransparentReplay=false) {
             connectionMutex.withLock {
-                val transport=session.transport ?: error("持久同步连接已关闭")
+                val transport=session.requireTransport()
                 writeFrameLogged(transport.outputStream,sessionId,"sessionRequest",session.requestForExchange(request))
                 val decoder = if (request.has(B2Routing.GUARDED_OFFER)) B2Routing::decodeGuardedReply else null
                 val response=try {
@@ -1039,7 +1081,11 @@ class PhoneBluetoothSyncClient(
     internal suspend fun finishSession(
         session: PhoneSyncSession,
         phase: String,
-        sessionId: String
+        sessionId: String,
+        pendingBinaryRoutes: Int = 0,
+        businessComplete: Boolean = false,
+        failed:Boolean = false,
+        handoff: Boolean = false
     ) = withContext(Dispatchers.IO) {
         if (session.legacyFallback || session.transport == null) {
             session.close()
@@ -1053,7 +1099,14 @@ class PhoneBluetoothSyncClient(
                     BluetoothSyncProtocol.buildSessionControlRequest(
                         version = LibrarySyncPayload.PROTOCOL_VERSION,
                         phase = phase
-                    )
+                    ).apply { if (businessComplete && session.supportsOperationHandoff) {
+                        put("operationResult","applied")
+                        if (pendingBinaryRoutes > 0) put("pendingBinaryRoutes",pendingBinaryRoutes)
+                    } else if(failed && session.supportsOperationHandoff) {
+                        put("operationResult","failed")
+                    } else if (handoff && session.supportsOperationHandoff) {
+                        put("operationResult", "handoff")
+                    } }
                 )
                 writeFrameLogged(transport.outputStream, sessionId, "sessionFinishRequest", request)
                 val response = readFrameLogged(
@@ -1912,7 +1965,7 @@ class PhoneBluetoothSyncClient(
         onProgress: (PhoneBluetoothSyncProgress) -> Unit,
         applyResponse: suspend (BluetoothLibrarySyncExchange) -> Unit
     ): BluetoothLibrarySyncExchange {
-        val transport = session.transport ?: error("持久同步连接已关闭")
+        val transport = session.requireTransport()
         val recovery = currentCoroutineContext()[LibrarySyncRecovery]
         val bodyStats = recovery?.bodyTransferStats?.also { it.beginAttempt() }
         val ipSession = transport.ipSession
@@ -2158,6 +2211,14 @@ class PhoneBluetoothSyncClient(
             )
         }
         if (result.exceptionOrNull() is CancellationException) currentCoroutineContext().ensureActive()
+        if (currentCoroutineContext()[BluetoothOperationBudget] != null && result.isFailure) {
+            result.exceptionOrNull()?.let { failure ->
+                if (failure is SecurityException || failure is LibraryBluetoothUnavailable) throw failure
+            }
+            requireBluetoothConnectPermission()
+            if (context.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == false)
+                throw LibraryBluetoothUnavailable()
+        }
         val identity = result.getOrNull()
         var ipSession: PhoneIpSyncSession? = null
         var sessionLease = identity?.session
@@ -2212,7 +2273,8 @@ class PhoneBluetoothSyncClient(
                     } else {
                         null
                     },
-                    capabilities = identity.capabilities
+                    capabilities = identity.capabilities,
+                    supportsSyncOperation = identity.session?.supportsOperationHandoff == true
                 )
             },
             onFailure = { throwable ->
@@ -2328,6 +2390,8 @@ class PhoneBluetoothSyncClient(
             if (result.isFailure) pending?.session?.close()
             if (result.isSuccess) return result.getOrThrow()
             val throwable = result.exceptionOrNull() ?: error("蓝牙探测失败但没有异常")
+            if (currentCoroutineContext()[BluetoothOperationBudget] != null &&
+                (throwable is SecurityException || throwable is LibraryBluetoothUnavailable)) throw throwable
             if (throwable is CancellationException) currentCoroutineContext().ensureActive()
             val elapsedMs = elapsedSince(attemptStartedAt)
             val recovery = sdpProbeFailureRecovery(
@@ -2471,6 +2535,8 @@ class PhoneBluetoothSyncClient(
             if (result.isSuccess) return result.getOrThrow()
 
             val throwable = result.exceptionOrNull() ?: error("蓝牙探测失败但没有异常")
+            if (currentCoroutineContext()[BluetoothOperationBudget] != null &&
+                (throwable is SecurityException || throwable is LibraryBluetoothUnavailable)) throw throwable
             if (throwable is CancellationException) {
                 currentCoroutineContext().ensureActive()
             }
@@ -2535,7 +2601,10 @@ class PhoneBluetoothSyncClient(
             persistentAccepted = true,
             negotiationPending = false,
             ipUpgradeExpected = response.optBoolean(FIELD_IP_UPGRADE_ACCEPTED, false)
-        ).also {it.bindingProbe=JSONObject(response.toString())}
+        ).also {
+            it.bindingProbe=JSONObject(response.toString())
+            it.supportsOperationHandoff=response.optBoolean("supportsSyncOperationV1")
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -2555,7 +2624,7 @@ class PhoneBluetoothSyncClient(
         ),
         localDeviceId = localDeviceId,
         ipSession = ipSession
-    )
+    ).also { it.supportsOperationHandoff=identity.session?.supportsOperationHandoff==true }
 
     private fun createIpPhoneSyncSession(
         device: PhoneBluetoothWatchDevice,

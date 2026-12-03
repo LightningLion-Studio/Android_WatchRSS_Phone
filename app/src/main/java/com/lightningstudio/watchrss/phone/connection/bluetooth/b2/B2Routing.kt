@@ -163,3 +163,43 @@ class B2LocalWatchdog(private val clock: () -> Long) {
     fun completedWorkUnit() { lastProgress = clock() }
     fun check() { if (clock() - lastProgress >= 30000) fail("LOCAL_IO") }
 }
+
+internal class LibraryBinaryStalled : IllegalStateException("同步超时，已确认分片会保留")
+
+/** Count only durable, previously unseen object/part receipts. */
+internal class B2DurableDeadline(
+    private val now: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val idleMillis: Long = 180_000L
+) {
+    private val confirmed = HashSet<String>()
+    private var activeSince: Long? = null
+    private var elapsed = 0L
+
+    @Synchronized fun start() {
+        if (activeSince == null) activeSince = now()
+    }
+
+    @Synchronized fun pause() {
+        val started = activeSince ?: return
+        elapsed += now() - started
+        activeSince = null
+    }
+
+    @Synchronized fun confirm(key: String) {
+        if (confirmed.add(key)) {
+            elapsed = 0
+            if (activeSince != null) activeSince = now()
+        }
+    }
+
+    @Synchronized fun remaining(): Long =
+        idleMillis - elapsed - (activeSince?.let { now() - it } ?: 0L)
+
+    suspend fun awaitExpiry() {
+        while (true) {
+            val wait = remaining()
+            if (wait <= 0) return
+            kotlinx.coroutines.delay(wait)
+        }
+    }
+}

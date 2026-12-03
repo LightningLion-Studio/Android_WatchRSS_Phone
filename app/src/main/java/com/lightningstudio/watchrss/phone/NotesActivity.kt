@@ -288,27 +288,28 @@ private fun NotesScreen(
             }
         }
 
-        val openNote: (NoteEntity) -> Unit = { note ->
-            if (editorOpen) {
-                selected = note
-                creating = false
-            } else {
-                fullscreenBackProgress = 0f
-                editorFullscreen = false
-                selected = note
-                creating = false
-                detailProgress = 0f
-                detailTransitioning = true
-                detailAnimationJob?.cancel()
-                detailAnimationJob = navigationScope.launch {
+        val openNote: (NoteEntity) -> Unit = { preview ->
+            detailAnimationJob?.cancel()
+            detailAnimationJob = navigationScope.launch {
+                val note = repository.note(preview.noteId) ?: return@launch
+                if (editorOpen) {
+                    selected = note
+                    creating = false
+                } else {
+                    fullscreenBackProgress = 0f
+                    editorFullscreen = false
+                    selected = note
+                    creating = false
+                    detailProgress = 0f
+                    detailTransitioning = true
                     animate(
                         initialValue = 0f,
                         targetValue = 1f,
                         animationSpec = tween(NOTE_PANE_TRANSITION_MS, easing = FastOutSlowInEasing)
                     ) { value, _ -> detailProgress = value }
                     detailTransitioning = false
-                    detailAnimationJob = null
                 }
+                detailAnimationJob = null
             }
         }
         val openNewNote: () -> Unit = {

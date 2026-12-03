@@ -5,7 +5,6 @@ import androidx.room.Room
 import com.lightningstudio.watchrss.phone.account.B2AccountFence
 import com.lightningstudio.watchrss.phone.connection.bluetooth.B2RoomStore
 import com.lightningstudio.watchrss.phone.connection.bluetooth.B2NoteAssetBusiness
-import com.lightningstudio.watchrss.phone.connection.bluetooth.LibraryNoProgressLimit
 import com.lightningstudio.watchrss.phone.connection.bluetooth.LibraryTransferRecovery
 import com.lightningstudio.watchrss.phone.connection.bluetooth.LibraryTransportFailure
 import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
@@ -441,7 +440,7 @@ class B2RoomIntegrationTest {
         val recovery = LibraryTransferRecovery({ now }, {}, {})
         val answer = recovery.handoff(openReady = { recovery.observe(++generation) }) {
             calls++
-            recovery.confirmedProgress("image|version|$calls")
+            recovery.confirmedProgress("asset-$calls")
             if (calls <= 5) {
                 now += 20_000L
                 throw LibraryTransportFailure(generation, EOFException())
@@ -452,25 +451,22 @@ class B2RoomIntegrationTest {
         assertEquals(6L, generation)
     }
 
-    @Test fun plannedHandoffPreservesRepeatedFailureBudgetAndIgnoresDuplicateReceipts() = runBlocking {
+    @Test fun plannedHandoffPreservesOnlyRealDisconnects() = runBlocking {
         var now = 0L
         var generation = 0L
-        val recovery = LibraryTransferRecovery({ now }, {}, {})
+        val recovery = LibraryTransferRecovery({ now }, {}, {}, com.lightningstudio.watchrss.phone.connection.bluetooth.BluetoothOperationBudget { now })
         val open: suspend () -> Unit = { recovery.observe(++generation) }
-        recovery.confirmedProgress("committed")
         recovery.handoff(open) {
             if (generation == 1L) throw LibraryTransportFailure(generation, EOFException())
         }
         val stopped = runCatching {
             recovery.handoff(open) {
-                recovery.confirmedProgress("committed")
-                now += 20_000L
+                now += 4_000L
                 throw LibraryTransportFailure(generation, EOFException())
             }
         }.exceptionOrNull()
-        assertTrue(stopped is LibraryNoProgressLimit)
-        assertEquals("连续 3 次重连后同步均无进展，请稍后重试。", stopped?.message)
-        assertEquals(5L, generation)
+        assertTrue(stopped is com.lightningstudio.watchrss.phone.connection.bluetooth.LibraryDisconnectLimit)
+        assertEquals(4L, generation)
     }
 
     @Test fun binaryLocalFailureDoesNotOpenAnotherConnection() = runBlocking {

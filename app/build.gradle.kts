@@ -85,6 +85,9 @@ android {
         versionName = "1.4.1-4"
         // P1 is local-only and opt-in. This flag never enables cloud/apply/GC.
         // Debug defaults keep the legacy protocol available for comparison.
+        buildConfigField("boolean", "BLE_SYNC_OPERATION_V1", providers.gradleProperty("bleSyncOperationV1").orNull?.toBooleanStrictOrNull()?.toString() ?: "false")
+        buildConfigField("boolean", "BLE_LEGACY_CHUNK_RESUME_V1", providers.gradleProperty("bleLegacyChunkResumeV1").orNull?.toBooleanStrictOrNull()?.toString() ?: "false")
+        buildConfigField("boolean", "BLE_NOTE_PARTS_V1", providers.gradleProperty("bleNotePartsV1").orNull?.toBooleanStrictOrNull()?.toString() ?: "false")
         buildConfigField("boolean", "B2_ENABLED", providers.gradleProperty("b2Enabled").orNull?.toBooleanStrictOrNull()?.toString() ?: "false")
         buildConfigField("boolean", "SYNC_V2", providers.gradleProperty("syncV2").orNull?.toBooleanStrictOrNull()?.toString() ?: "false")
         buildConfigField("boolean", "SYNC_OBJECTS_V2_CONTENT", providers.gradleProperty("syncObjectsV2Content").orNull?.toBooleanStrictOrNull()?.toString() ?: "false")

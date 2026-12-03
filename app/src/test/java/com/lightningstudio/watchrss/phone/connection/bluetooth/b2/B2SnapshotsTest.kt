@@ -86,4 +86,79 @@ class B2SnapshotsTest {
         } }.toByteArray()
         rejected("INVALID_FRAME") { B2Frames.decode(frame) }
     }
+
+    @Test fun busySenderHitsDurableDeadlineAndClosesTransport() = runBlocking {
+        val root = Files.createTempDirectory("b2-busy").toFile()
+        val store = MemoryB2Store()
+        val account = "3".repeat(64)
+        val snapshots = B2Snapshots(store,B2Files(root))
+        val witness = snapshots.freeze(account,"empty",emptyList()) { error("unexpected body") }
+        val cap = B2Negotiation.capability(setOf("noteAsset"),setOf("noteAsset"))
+        val selection = B2Negotiation.select(cap,cap,"phoneToWatch")!!
+        val job = "7".repeat(32)
+        val closed = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var busy = 0
+        val session = B2Session(ByteArrayInputStream(byteArrayOf()),ByteArrayOutputStream(),this,{closed.complete(Unit)})
+        val client = B2Client(store,snapshots,{ request ->
+            val p=request.o("payload")
+            when(request.s("phase")) {
+                "prepare" -> {
+                    val result = if(p.s("step")=="offer") obj("step" to "offer","watchCapabilities" to cap,
+                        "watchSnapshot" to witness,"offerDigest" to B2Digests.offer(p,cap,witness))
+                    else obj("step" to "confirm","preparationDigest" to p.s("preparationDigest"))
+                    B2Results.answer(request,result,null)
+                }
+                "begin" -> {
+                    busy++
+                    B2Results.answer(request,null,null,"BUSY")
+                }
+                else -> error("Unexpected phase")
+            }
+        },{},session).apply { sourceDeadline = B2DurableDeadline(idleMillis=500) }
+        try {
+            assertTrue(client.acceptProbe(obj("libraryBinary" to cap)))
+            client.offer(account,"phone","watch",cap,witness)
+            client.confirm(listOf(obj("direction" to "phoneToWatch","jobId" to job,"intent" to "create","selection" to selection))) {}
+            val failure=runCatching { client.send(job) }.exceptionOrNull()
+            assertTrue(failure.toString(),failure is LibraryBinaryStalled)
+            assertTrue(busy>0)
+            kotlinx.coroutines.withTimeout(2_000L) { closed.await() }
+            assertTrue(store.get(account,"sourceJob",job) != null)
+        } finally { session.close();root.deleteRecursively() }
+        Unit
+    }
+
+    @Test fun slowUniqueReceiptsExtendIdleBudgetButReplaysDoNot() {
+        var time=0L
+        val deadline=B2DurableDeadline({time},100L)
+        deadline.start()
+        for(index in 1..5){
+            time+=70L
+            assertEquals(30L,deadline.remaining())
+            deadline.confirm("chunk:$index")
+        }
+        time+=70L
+        deadline.confirm("chunk:5")
+        assertEquals(30L,deadline.remaining())
+        time+=31L
+        assertTrue(deadline.remaining()<=0L)
+    }
+    @Test fun aPreparedRouteDoesNotSpendItsDeadlineWhileQueued() {
+        var time = 0L
+        val deadline = B2DurableDeadline({ time }, 180_000)
+        deadline.start()
+        time += 1_000
+        deadline.pause()
+        time += 300_000
+        assertEquals(179_000L, deadline.remaining())
+        deadline.start()
+        time += 90_000
+        deadline.confirm("chunk:0")
+        time += 179_000
+        deadline.confirm("chunk:0")
+        assertEquals(1_000L, deadline.remaining())
+        time += 1_000
+        assertEquals(0L, deadline.remaining())
+    }
+
 }

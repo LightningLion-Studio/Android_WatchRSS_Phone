@@ -28,8 +28,10 @@ class NoteRepository(
         dao.normalizeConflicts()
         emitAll(dao.observeUnresolvedConflicts())
     }
+    internal suspend fun syncNoteMetadata(): List<NoteEntity> = dao.syncNoteMetadata()
+    internal suspend fun syncNote(id: String): NoteEntity? = dao.readSyncNote(id)
     suspend fun allNotes(): List<NoteEntity> = dao.allNotes()
-    suspend fun note(noteId:String):NoteEntity? = dao.note(noteId)
+    suspend fun note(noteId:String):NoteEntity? = dao.readSyncNote(noteId)
     suspend fun assets(noteId: String): List<NoteAssetEntity> = dao.assets(noteId)
     suspend fun registerAsset(asset: NoteAssetEntity): NoteAssetEntity {
         dao.assetByHash(asset.sha256)?.let { return it }
@@ -48,7 +50,7 @@ class NoteRepository(
         require(title.trim().isNotBlank() || MarkdownNoteCodec.toPlainText(markdown).isNotBlank()) {
             "笔记不能为空"
         }
-        val previous = if (noteId == null) null else dao.note(noteId)
+        val previous = if (noteId == null) null else dao.readSyncNote(noteId)
         val instant = nextTime(previous)
         // Preserve authoritative body bytes; retain this branch's monotonic clock and CAS.
         val canonical = markdown
@@ -90,7 +92,7 @@ class NoteRepository(
         instant: Long = now(),
         transform: (NoteEntity) -> NoteEntity
     ): NoteEntity {
-        val local = dao.note(noteId) ?: error("笔记不存在")
+        val local = dao.readSyncNote(noteId) ?: error("笔记不存在")
         val version = nextTime(local, instant)
         val changed = transform(local)
         val updated = changed.copy(updatedAt = version, modifiedBy = deviceId,
@@ -125,8 +127,8 @@ class NoteRepository(
     // Older callers only captured one row. They may commit only while it is the entire open set.
     suspend fun resolveConflict(conflict: NoteConflictEntity, markdown: String, expected: NoteEntity? = null,
         expectedConflicts: List<NoteConflictEntity> = listOf(conflict)): NoteEntity {
-        val local = dao.note(conflict.noteId) ?: error("冲突笔记不存在")
-        val known = dao.conflictsFor(local.noteId).find { it.conflictId == conflict.conflictId }
+        val local = dao.readSyncNote(conflict.noteId) ?: error("冲突笔记不存在")
+        val known = dao.readConflicts(local.noteId).find { it.conflictId == conflict.conflictId }
         check(known == conflict && known.resolvedAt == 0L && !local.deleted &&
             (if (expected == null) local.markdown == conflict.localMarkdown else expected == local)) { "notes_stale" }
         require(local.title.isNotBlank() || MarkdownNoteCodec.toPlainText(markdown).isNotBlank()) { "笔记不能为空" }
@@ -145,13 +147,19 @@ class NoteRepository(
     suspend fun applyRemote(remote: NoteEntity, remoteDeviceId: String): MarkdownMergeResult =
         applyRemoteWithChanges(remote, remoteDeviceId).mergeResult
 
-    suspend fun applyRemoteWithChanges(remote: NoteEntity, remoteDeviceId: String): NoteRemoteApplyResult {
+    suspend fun applyRemoteWithChanges(remote: NoteEntity, remoteDeviceId: String): NoteRemoteApplyResult =
+        applyRemoteWithChanges(remote, remoteDeviceId, false)
+
+    internal suspend fun applyRemoteWithChanges(remote: NoteEntity, remoteDeviceId: String, segmentedReads: Boolean, admit: () -> Unit = {}): NoteRemoteApplyResult {
+        suspend fun commit(expected: NoteEntity?, value: NoteEntity?, conflict: NoteConflictEntity?, receipt: NoteRemoteReceiptEntity) =
+            if (segmentedReads) dao.commitSyncedNote(remote.noteId,expected,value,conflict,receipt,admit)
+            else dao.commitRemoteNote(remote.noteId,expected,value,conflict,receipt)
         val receipt = NoteRemoteReceiptEntity(noteRemoteSnapshotHash(remote, remoteDeviceId), remote.noteId)
         repeat(8) {
-            val local = dao.note(remote.noteId)
+            val local = if (segmentedReads) dao.readSyncNote(remote.noteId) else dao.note(remote.noteId)
             if (local != null && dao.hasRemoteReceipt(receipt.snapshotHash)) return NoteRemoteApplyResult(MarkdownMergeResult.Merged(local.markdown))
             if (local == remote) {
-                if (dao.commitRemoteNote(remote.noteId, local, null, null, receipt) != null) {
+                if (commit(local, null, null, receipt) != null) {
                     return NoteRemoteApplyResult(MarkdownMergeResult.Merged(remote.markdown))
                 }
                 return@repeat
@@ -195,7 +203,7 @@ class NoteRepository(
                     }
                 }
             }
-            dao.commitRemoteNote(remote.noteId, local, value, conflict, receipt)?.let { writes ->
+            commit(local, value, conflict, receipt)?.let { writes ->
                 return NoteRemoteApplyResult(result, writes.changedNotes, writes.addedConflicts)
             }
         }

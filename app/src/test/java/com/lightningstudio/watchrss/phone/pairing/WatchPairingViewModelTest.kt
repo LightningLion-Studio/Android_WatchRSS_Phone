@@ -21,7 +21,7 @@ class WatchPairingViewModelTest {
         val data=PairingTestData
         override val changes=MutableSharedFlow<Unit>(extraBufferCapacity=10)
         var current:PairingOwner?=data.owner
-        var hasKeys=true;var cloudFailure:Exception?=null;var keyReceiptFailure=false;var finishFailure=false
+        var hasKeys=true;var cloudEnabled=true;var cloudFailure:Exception?=null;var keyReceiptFailure=false;var finishFailure=false
         var watchConfirmed=true;var watchRejected=false;var conflict=false;var replaceCap=true
         var replacementGate:CompletableDeferred<Unit>?=null;var ignoreReplacementCancellation=false
         var replaceCalls=0;var replacementFailure:Exception?=null;var replacementReceipt:JSONObject?=null
@@ -45,7 +45,7 @@ class WatchPairingViewModelTest {
             val gate=qrGate?:return qrResult
             return if(ignoreQrCancellation)withContext(NonCancellable){gate.await()}else gate.await()
         }
-        override suspend fun prepareCloud(owner:PairingOwner):PairingCloudPreparation {calls+="prepareCloud";return if(hasKeys)PairingCloudPreparation.Ready(data.epoch)else PairingCloudPreparation.NeedsKey(data.epoch,true)}
+        override suspend fun prepareCloud(owner:PairingOwner):PairingCloudPreparation {calls+="prepareCloud";return if(!cloudEnabled)PairingCloudPreparation.AccountOnly else if(hasKeys)PairingCloudPreparation.Ready(data.epoch)else PairingCloudPreparation.NeedsKey(data.epoch,true)}
         override fun openChannel(qr:WatchPairingQr,owner:PairingOwner):WatchPairingChannel {opens++;channelFactory?.let { return it(qr) };return object:WatchPairingChannel {
             override suspend fun connect(){calls+="claim";claimGate?.await()}
             override suspend fun request(message:JSONObject):JSONObject {
@@ -317,6 +317,15 @@ class WatchPairingViewModelTest {
             assertTrue("watch rejection invalidates the channel",p.invalidated);assertEquals(1,p.closes)
             assertEquals(0,p.cloudCalls);assertEquals(0,p.calls.count{it=="key"});vm.cancel()
         }
+    }
+    @Test fun accountOnlyPairingBindsWatchWithoutCloudKeyDelivery()=runTest {
+        val p=Ports();p.cloudEnabled=false
+        val vm=vm(p);scan(vm);vm.confirmSas(true);runCurrent()
+        assertEquals(WatchPairingState.Done(bound=true,cloudReady=false),vm.state.value)
+        assertEquals(1,p.issueCalls);assertEquals(0,p.cloudCalls)
+        assertEquals(0,p.calls.count {it=="key"})
+        val finish=p.messages.last {it.getString("action")=="finish"}
+        assertFalse(finish.getBoolean("cloudReady"));vm.cancel()
     }
     @Test fun ownerChangeOrCancelWhilePhoneAwaitsPrepareCannotTriggerIssuanceFromALateReceipt()=runTest {
         for(change in listOf("cancel","user","logout","backend","epoch")) {

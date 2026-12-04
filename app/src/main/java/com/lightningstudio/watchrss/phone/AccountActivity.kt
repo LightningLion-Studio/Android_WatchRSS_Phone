@@ -1096,7 +1096,7 @@ internal fun AccountScreen(
                 onClick = onCloudSyncClick
             )
             val pairingContext = LocalContext.current
-            if (cloudEntryAllowed) Button(
+            Button(
                 onClick = { pairingContext.startActivity(WatchPairingActivity.createIntent(pairingContext)) },
                 enabled = !busy && appAccessState is AppAccessState.Authorized,
                 modifier = Modifier.fillMaxWidth()

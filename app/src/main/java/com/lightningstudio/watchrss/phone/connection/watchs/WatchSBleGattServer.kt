@@ -26,6 +26,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
@@ -54,7 +55,6 @@ internal class WatchSBleGattServer(
         val packets = Channel<ByteArray>(16)
         var job: Job? = null
         var mtu = WatchSBleFrames.MIN_MTU
-        var subscribed = false
         var notification: CompletableDeferred<Boolean>? = null
         @Volatile var alive = true
     }
@@ -63,6 +63,8 @@ internal class WatchSBleGattServer(
     private var server: BluetoothGattServer? = null
     private var advertiser: BluetoothLeAdvertiser? = null
     private var peer: Link? = null
+    private val peerMtus = mutableMapOf<String, Int>()
+    private var advertisingRestart: Job? = null
     private val down = BluetoothGattCharacteristic(NOTIFY, BluetoothGattCharacteristic.PROPERTY_NOTIFY, 0)
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
@@ -84,41 +86,33 @@ internal class WatchSBleGattServer(
                     ready.complete(false)
                     return@launch
                 }
-                val started = runCatching {
-                    requireNotNull(advertiser).startAdvertising(
-                        AdvertiseSettings.Builder().setConnectable(true).build(),
-                        AdvertiseData.Builder().addServiceUuid(ParcelUuid(SERVICE)).build(),
-                        advertiseCallback
-                    )
-                }
-                if (started.isFailure) ready.complete(false)
+                if (!startAdvertising()) ready.complete(false)
             }
         }
 
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+            if (newState != BluetoothProfile.STATE_DISCONNECTED) return
             scope.launch {
-                if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    if (status != BluetoothGatt.GATT_SUCCESS || !enabled() || peer != null) {
-                        runCatching { server?.cancelConnection(device) }
-                        return@launch
+                peerMtus.remove(device.address)
+                peer?.takeIf { it.device == device }?.let { disconnect(it, cancelGatt = false) }
+                if (server == null || !enabled() || peer != null) return@launch
+                advertisingRestart?.cancel()
+                advertisingRestart = launch {
+                    // The connectable advertisement may have stopped on a base-station connection.
+                    delay(300)
+                    if (server != null && enabled() && peer == null) {
+                        runCatching { advertiser?.stopAdvertising(advertiseCallback) }
+                        startAdvertising()
                     }
-                    if (server == null) return@launch
-                    val link = Link(device)
-                    peer = link
-                    Log.i(TAG, "connected")
-                    link.job = launch { serve(link) }
-                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    peer?.takeIf { it.device == device }?.let(::disconnect)
                 }
             }
         }
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
             scope.launch {
-                peer?.takeIf { it.device == device }?.let {
-                    it.mtu = mtu.coerceIn(WatchSBleFrames.MIN_MTU, WatchSBleFrames.MAX_MTU)
-                    Log.i(TAG, "att_mtu=$mtu")
-                }
+                val adjusted = mtu.coerceIn(WatchSBleFrames.MIN_MTU, WatchSBleFrames.MAX_MTU)
+                peerMtus[device.address] = adjusted
+                peer?.takeIf { it.device == device }?.mtu = adjusted
             }
         }
 
@@ -133,15 +127,29 @@ internal class WatchSBleGattServer(
             preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray
         ) {
             scope.launch {
-                val link = peer?.takeIf { it.device == device }
                 val enable = value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
                 val disable = value.contentEquals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)
-                val accepted = enabled() && link != null && descriptor.uuid == CCCD &&
+                val valid = server != null && enabled() && descriptor.uuid == CCCD &&
                     descriptor.characteristic.uuid == NOTIFY && !preparedWrite && offset == 0 &&
-                    responseNeeded && (disable || (enable && !link.subscribed))
-                if (accepted) link!!.subscribed = enable
-                respond(device, requestId, responseNeeded, accepted)
-                if (accepted && disable) disconnect(checkNotNull(link))
+                    responseNeeded
+                val link = peer?.takeIf { it.device == device }
+                when {
+                    valid && enable && peer == null -> {
+                        // The same physical connection may also be visible to the Bilibili server.
+                        // Start the book idle timer only after a subscription to this service.
+                        val next = Link(device)
+                        next.mtu = peerMtus[device.address] ?: WatchSBleFrames.MIN_MTU
+                        peer = next
+                        advertisingRestart?.cancel()
+                        respond(device, requestId, responseNeeded, true)
+                        next.job = launch { serve(next) }
+                    }
+                    valid && disable && link != null -> {
+                        respond(device, requestId, responseNeeded, true)
+                        disconnect(link)
+                    }
+                    else -> respond(device, requestId, responseNeeded, false)
+                }
             }
         }
 
@@ -151,7 +159,7 @@ internal class WatchSBleGattServer(
         ) {
             scope.launch {
                 val link = peer?.takeIf { it.device == device }
-                val accepted = enabled() && link?.subscribed == true && characteristic.uuid == WRITE &&
+                val accepted = enabled() && link != null && characteristic.uuid == WRITE &&
                     !preparedWrite && responseNeeded && offset == 0 &&
                     value.size in WatchSBleFrames.HEADER..(link.mtu - 3) &&
                     link.packets.trySend(value.copyOf()).isSuccess
@@ -163,6 +171,14 @@ internal class WatchSBleGattServer(
             scope.launch { respond(device, requestId, true, false) }
         }
     }
+
+    private fun startAdvertising(): Boolean = runCatching {
+        requireNotNull(advertiser).startAdvertising(
+            AdvertiseSettings.Builder().setConnectable(true).build(),
+            AdvertiseData.Builder().addServiceUuid(ParcelUuid(SERVICE)).build(),
+            advertiseCallback
+        )
+    }.isSuccess
 
     private fun respond(device: BluetoothDevice, requestId: Int, requested: Boolean, accepted: Boolean) {
         if (requested) runCatching {
@@ -299,7 +315,7 @@ internal class WatchSBleGattServer(
 
     @Suppress("DEPRECATION")
     private suspend fun notify(link: Link, value: ByteArray) {
-        check(link.alive && link.subscribed && enabled())
+        check(link.alive && enabled())
         val gatt = checkNotNull(server)
         val completion = CompletableDeferred<Boolean>()
         check(link.notification == null)
@@ -317,17 +333,19 @@ internal class WatchSBleGattServer(
         }
     }
 
-    private fun disconnect(link: Link) {
+    private fun disconnect(link: Link, cancelGatt: Boolean = true) {
         if (peer !== link) return
         peer = null
         link.alive = false
         link.packets.cancel()
         link.job?.cancel()
-        runCatching { server?.cancelConnection(link.device) }
+        if (cancelGatt) runCatching { server?.cancelConnection(link.device) }
     }
 
     override fun close() {
-        peer?.let(::disconnect)
+        advertisingRestart?.cancel()
+        peerMtus.clear()
+        peer?.let { disconnect(it) }
         runCatching { advertiser?.stopAdvertising(advertiseCallback) }
         advertiser = null
         runCatching { server?.close() }

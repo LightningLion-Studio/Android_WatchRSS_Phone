@@ -68,13 +68,14 @@ internal class WatchBleBandwidthServer(
 
     private var gattServer: BluetoothGattServer? = null
     private var advertiser: BluetoothLeAdvertiser? = null
-    private var connectedDevice: BluetoothDevice? = null
+    @Volatile private var connectedDevice: BluetoothDevice? = null
     private var pendingNotification: CompletableDeferred<Int>? = null
     private var activeNotificationCharacteristic: BluetoothGattCharacteristic? = null
     private var notificationsEnabled = false
     private var advertising = false
+    private val peerMtus = ConcurrentHashMap<String, Int>()
     private var mtu = BleBandwidthProtocol.DEFAULT_MTU
-    private var nextServiceToRegister = 0
+    @Volatile private var nextServiceToRegister = 0
     private var incomingRpc: IncomingRpc? = null
     private var videoStreamJob: Job? = null
     private var advertisingRestartJob: Job? = null
@@ -82,7 +83,7 @@ internal class WatchBleBandwidthServer(
     private var advertisingAlreadyStartedRetries = 0
 
     @Volatile
-    private var endpointDescriptorProvider: (() -> ByteArray)? = null
+    private var endpointDescriptorProvider: (() -> ByteArray?)? = null
     private val endpointReadSnapshots = EndpointReadSnapshots()
 
     @Volatile
@@ -177,16 +178,21 @@ internal class WatchBleBandwidthServer(
 
     private val gattCallback = object : BluetoothGattServerCallback() {
         override fun onServiceAdded(status: Int, service: BluetoothGattService) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                reportStatus("BLE 服务 ${service.uuid} 注册失败：$status")
-                return
-            }
-            nextServiceToRegister += 1
-            if (nextServiceToRegister < servicesToRegister.size) {
-                addNextService()
-            } else {
-                reportStatus("兼容服务 V1 / V2 / V3 已注册")
-                startAdvertising()
+            synchronized(this@WatchBleBandwidthServer) {
+                if (gattServer == null || servicesToRegister.getOrNull(nextServiceToRegister)?.uuid != service.uuid) return
+                try {
+                    check(status == BluetoothGatt.GATT_SUCCESS) { "BLE 服务 ${service.uuid} 注册失败：$status" }
+                    nextServiceToRegister += 1
+                    if (nextServiceToRegister < servicesToRegister.size) {
+                        addNextService()
+                    } else {
+                        reportStatus("兼容服务 V1 / V2 / V3 已注册")
+                        startAdvertising()
+                    }
+                } catch (error: Exception) {
+                    close()
+                    reportStatus(error.message ?: "无法启动 BLE 服务")
+                }
             }
         }
 
@@ -195,32 +201,14 @@ internal class WatchBleBandwidthServer(
             status: Int,
             newState: Int
         ) {
-            if (newState == BluetoothProfile.STATE_DISCONNECTED) endpointReadSnapshots.remove(device.address)
-            if (status == BluetoothGatt.GATT_SUCCESS &&
-                newState == BluetoothProfile.STATE_CONNECTED
-            ) {
-                if (connectedDevice != null && connectedDevice?.address != device.address) {
-                    gattServer?.cancelConnection(device)
-                    return
-                }
-                connectionEpoch.incrementAndGet()
-                WatchBiliLoginSession.clear()
-                cancelAdvertisingRestart()
-                // Android terminates a connectable legacy advertisement once a
-                // central connects. Reflect that state so a later disconnect
-                // can make this server discoverable again.
-                advertising = false
-                connectedDevice = device
-                mtu = BleBandwidthProtocol.DEFAULT_MTU
-                activeNotificationCharacteristic = null
-                notificationsEnabled = false
-                watchReady = false
-                videoReady = false
-                baseReady = false
-                reportStatus("手表已连接，等待订阅测速通道")
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                // A physical connection can be reported to both local servers.
+                // Claim the base-station session only when its CCCD is enabled.
                 return
             }
-
+            if (newState != BluetoothProfile.STATE_DISCONNECTED) return
+            endpointReadSnapshots.remove(device.address)
+            peerMtus.remove(device.address)
             if (connectedDevice?.address == device.address) {
                 connectionEpoch.incrementAndGet()
                 WatchBiliLoginSession.clear()
@@ -236,11 +224,13 @@ internal class WatchBleBandwidthServer(
                 mtu = BleBandwidthProtocol.DEFAULT_MTU
                 failPending("手表 BLE 已断开：status=$status")
                 reportStatus("等待手表重新连接")
-                restartAdvertising()
             }
+            // Even a peer that never subscribes can consume the connectable advertisement.
+            restartAdvertising()
         }
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
+            peerMtus[device.address] = mtu
             if (connectedDevice?.address == device.address) {
                 this@WatchBleBandwidthServer.mtu = mtu
                 reportStatus("手表已连接，MTU $mtu，等待 READY")
@@ -300,20 +290,30 @@ internal class WatchBleBandwidthServer(
             offset: Int,
             value: ByteArray
         ) {
-            val valid = connectedDevice?.address == device.address &&
-                descriptor.uuid == BleBandwidthProtocol.CCCD_UUID &&
-                !preparedWrite &&
-                offset == 0
+            val enable = value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+            val disable = value.contentEquals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)
+            val valid = descriptor.uuid == BleBandwidthProtocol.CCCD_UUID &&
+                descriptor.characteristic.uuid in BleBandwidthProtocol.DATA_UUIDS &&
+                !preparedWrite && offset == 0 &&
+                ((enable && connectedDevice == null) ||
+                    ((enable || disable) && connectedDevice?.address == device.address))
             if (valid) {
-                notificationsEnabled =
-                    value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                if (notificationsEnabled) {
-                    activeNotificationCharacteristic = descriptor.characteristic
-                } else {
-                    activeNotificationCharacteristic = null
+                if (enable && connectedDevice == null) {
+                    connectionEpoch.incrementAndGet()
+                    WatchBiliLoginSession.clear()
+                    cancelAdvertisingRestart()
+                    connectedDevice = device
+                    mtu = peerMtus[device.address] ?: BleBandwidthProtocol.DEFAULT_MTU
+                }
+                notificationsEnabled = enable
+                activeNotificationCharacteristic = descriptor.characteristic.takeIf { enable }
+                if (disable) {
+                    connectionEpoch.incrementAndGet()
+                    WatchBiliLoginSession.clear()
                     watchReady = false
                     videoReady = false
                     baseReady = false
+                    synchronized(rpcLock) { incomingRpc = null }
                 }
             }
             if (responseNeeded) {
@@ -414,6 +414,7 @@ internal class WatchBleBandwidthServer(
         }
 
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            if (connectedDevice?.address != device.address) return
             synchronized(notificationLock) {
                 pendingNotification?.complete(status)
                 pendingNotification = null
@@ -479,13 +480,21 @@ internal class WatchBleBandwidthServer(
         val response = runCatching {
             val request = BiliBaseStationRequest.decode(bytes)
             requestId = request.id
+            val app = appContext as? PhoneCompanionApplication
+            if (app != null && !app.container.appAccessCoordinator.isAuthorized) {
+                check(app.canUseLocalWatchBiliLogin() &&
+                    (request.method == "auth.open" || request.method == "auth.poll")) {
+                    "手机登录服务不可用"
+                }
+            }
             if (request.method == "notes.sync") {
                 handleNotesSync(request)
             } else if (request.method == "auth.open") {
-                val app = appContext as? PhoneCompanionApplication
-                    ?: error("手机登录服务不可用")
-                if (!withContext(Dispatchers.Main) { epoch == connectionEpoch.get() && app.requestWatchBiliLogin() }) error("请先在手机打开腕上RSS，再从手表发起登录")
-                successResponse(request.id, org.json.JSONObject().put("status", "opened"))
+                checkNotNull(app) { "手机登录服务不可用" }
+                val status = withContext(Dispatchers.Main) {
+                    app.requestWatchBiliLogin { epoch == connectionEpoch.get() }
+                }
+                successResponse(request.id, org.json.JSONObject().put("status", status))
             } else if (request.method == "video.start") {
                 startRealtimeVideo(
                     BiliPlaybackRequest(
@@ -608,11 +617,16 @@ internal class WatchBleBandwidthServer(
         gattServer = bluetoothManager.openGattServer(appContext, gattCallback)
             ?: error("无法创建 BLE GATT Server")
         nextServiceToRegister = 0
-        addNextService()
-        reportStatus("正在注册 WatchRSS BLE 兼容服务")
+        try {
+            addNextService()
+            reportStatus("正在注册 WatchRSS BLE 兼容服务")
+        } catch (error: Exception) {
+            close()
+            throw error
+        }
     }
 
-    fun setEndpointDescriptorProvider(provider: () -> ByteArray) {
+    fun setEndpointDescriptorProvider(provider: () -> ByteArray?) {
         endpointDescriptorProvider = provider
     }
 
@@ -670,7 +684,8 @@ internal class WatchBleBandwidthServer(
         resetAlreadyStartedRetries: Boolean = true,
         delayMs: Long = BLE_ADVERTISING_RESTART_DELAY_MS
     ) {
-        if (gattServer == null || connectedDevice != null) return
+        if (gattServer == null || connectedDevice != null ||
+            nextServiceToRegister < servicesToRegister.size) return
 
         // Do not trust our callback-derived flag here. Samsung can retain the
         // native advertiser after a GATT disconnect even though `advertising`
@@ -1092,10 +1107,12 @@ internal class WatchBleBandwidthServer(
         }
     }
 
+    @Synchronized
     override fun close() {
         connectionEpoch.incrementAndGet()
         WatchBiliLoginSession.clear()
         endpointReadSnapshots.clear()
+        peerMtus.clear()
         failPending("BLE 测试页已关闭")
         localAudioProbeServer.close()
         cancelAdvertisingRestart()

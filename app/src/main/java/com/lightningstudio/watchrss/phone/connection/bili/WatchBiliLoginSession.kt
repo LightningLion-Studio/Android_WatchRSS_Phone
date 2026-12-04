@@ -52,6 +52,13 @@ internal object WatchBiliLoginSession {
     }
 
     @Synchronized
+    fun cancel(token: Long) {
+        if (isCurrent(token) && state.status == "waiting") {
+            fail("手机已结束登录，请重新连接", token)
+        }
+    }
+
+    @Synchronized
     fun watchResponse(): JSONObject {
         if (deadlineNanos != 0L && System.nanoTime() >= deadlineNanos) {
             clear()

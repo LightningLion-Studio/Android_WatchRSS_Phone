@@ -1,11 +1,30 @@
 package com.lightningstudio.watchrss.phone.connection.bili
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WatchBiliLoginSessionTest {
+    @Test
+    fun closingCompletedLoginStillLetsTheWatchPollForItsCookie() {
+        val token = WatchBiliLoginSession.begin()
+        val gateway = PhoneBiliGateway()
+        val params = JSONObject()
+        assertEquals("waiting", gateway.execute("auth.poll", params, "").getString("status"))
+        WatchBiliLoginSession.complete("SESSDATA=phone%2Csession; bili_jct=csrf", "refresh", token)
+        WatchBiliLoginSession.cancel(token)
+
+        val response = gateway.execute("auth.poll", params, "")
+        assertEquals("success", response.getString("status"))
+        assertEquals("SESSDATA=phone%2Csession; bili_jct=csrf", response.getString("cookie"))
+        assertEquals("refresh", response.getString("refreshToken"))
+
+        WatchBiliLoginSession.clear()
+        assertFalse(gateway.execute("auth.poll", params, "").has("cookie"))
+    }
+
     @Test
     fun publishesOnlyACompleteSessionToTheWatch() {
         WatchBiliLoginSession.begin()

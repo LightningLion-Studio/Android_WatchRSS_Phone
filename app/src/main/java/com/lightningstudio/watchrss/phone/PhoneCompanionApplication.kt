@@ -4,6 +4,8 @@ import android.app.Application
 import android.app.Activity
 import android.app.AlarmManager
 import android.app.PendingIntent
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.Manifest
 import android.content.ClipboardManager
 import android.content.Intent
@@ -13,6 +15,8 @@ import android.os.Build
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -25,6 +29,7 @@ import coil.decode.VideoFrameDecoder
 import com.lightningstudio.watchrss.phone.cloud.PhoneCloudSyncWorker
 import com.lightningstudio.watchrss.phone.cloud.RecoveryWordClipboard
 import com.lightningstudio.watchrss.phone.connection.ble.WatchBleBandwidthServer
+import com.lightningstudio.watchrss.phone.connection.bili.WatchBiliLoginSession
 import com.lightningstudio.watchrss.phone.connection.ip.WatchIpSyncService
 import com.lightningstudio.watchrss.phone.data.local.PhoneDeviceIdentity
 import com.lightningstudio.watchrss.phone.privacy.PhonePrivacyConsentStore
@@ -131,6 +136,7 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
                     }
                     return
                 }
+                if (canUseLocalWatchBiliLogin()) startWatchBaseStationIfPermitted()
                 appScope.launch {
                     container.appAccessCoordinator.reconcile()
                     if (container.appAccessCoordinator.isAuthorized) {
@@ -145,11 +151,13 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
                     } else {
                         PhoneCloudSyncWorker.cancel(this@PhoneCompanionApplication)
                         container.stopCloudChangeScheduler()
-                        stopWatchBaseStation()
+                        runCatching { ipSyncService.close() }
+                        if (!canUseLocalWatchBiliLogin()) stopWatchBaseStation()
                         if (activity !is MainActivity && activity !is AccountActivity &&
                             activity !is DataManagementActivity && activity !is ContactDeveloperActivity &&
                             activity !is SupportActivity &&
-                            activity !is com.lightningstudio.watchrss.phone.rollout.FeatureDebugActivity
+                            activity !is com.lightningstudio.watchrss.phone.rollout.FeatureDebugActivity &&
+                            !(activity is BiliWatchLoginActivity && canUseLocalWatchBiliLogin())
                         ) {
                             activity.startActivity(
                                 Intent(activity, MainActivity::class.java)
@@ -227,6 +235,15 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
         container.oppoPushCoordinator.init()
         startForegroundCloudPolling()
         appScope.launch {
+            container.watchSBooks.bindings.ui.collect { binding ->
+                if (binding.watch != null) {
+                    startWatchBaseStationIfPermitted()
+                } else if (!container.appAccessCoordinator.isAuthorized) {
+                    stopWatchBaseStation()
+                }
+            }
+        }
+        appScope.launch {
             accountInitialization.await()
             val access = container.appAccessCoordinator
             val account = container.accountRepository
@@ -285,8 +302,18 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
         }
     }
 
+    internal fun canUseLocalWatchBiliLogin(): Boolean {
+        val consent = PhonePrivacyConsentStore(this)
+        return shouldEnforceAppAccess(consent.hasRequiredConsent(), consent.isOobeComplete()) &&
+            container.watchSBooks.bindings.ui.value.watch != null
+    }
+
+    @Synchronized
     fun startWatchBaseStationIfPermitted(): Boolean {
-        if (!container.appAccessCoordinator.isAuthorized) return false
+        val consent = PhonePrivacyConsentStore(this)
+        if (!shouldEnforceAppAccess(consent.hasRequiredConsent(), consent.isOobeComplete())) return false
+        val authorized = container.appAccessCoordinator.isAuthorized
+        if (!authorized && !canUseLocalWatchBiliLogin()) return false
         val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             listOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE)
         } else {
@@ -296,15 +323,20 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
                 ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
             }
         ) return false
-        return runCatching {
-            ipSyncService.start()
-            WatchBleBandwidthServer.processInstance(this).apply {
-                setEndpointDescriptorProvider {
-                    ipSyncService.endpointProvider.issueDescriptor().toBleJson().toString()
-                        .toByteArray(Charsets.UTF_8)
-                }
-                start()
+        val baseStation = WatchBleBandwidthServer.processInstance(this)
+        if (authorized) {
+            runCatching { ipSyncService.start() }.onFailure { error ->
+                Log.e(TAG, "Failed to start watch IP sync", error)
             }
+        }
+        baseStation.setEndpointDescriptorProvider {
+            if (container.appAccessCoordinator.isAuthorized) {
+                ipSyncService.endpointProvider.issueDescriptor().toBleJson().toString()
+                    .toByteArray(Charsets.UTF_8)
+            } else null
+        }
+        return runCatching {
+            baseStation.start()
             true
         }.onFailure { error ->
             Log.e(TAG, "Failed to start watch base station", error)
@@ -314,17 +346,60 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
     fun currentIpEndpointDescriptorForSync(expectedWatchDeviceId: String? = null): JSONObject? =
         ipSyncService.currentEndpointDescriptorJson(expectedWatchDeviceId)
 
+    @Synchronized
     private fun stopWatchBaseStation() {
         runCatching { ipSyncService.close() }
         runCatching { WatchBleBandwidthServer.processInstance(this).close() }
     }
 
-    /** Only foreground phone sessions may be opened by a watch request. */
-    fun requestWatchBiliLogin(): Boolean {
-        val activity = resumedActivity ?: return false
-        val token = com.lightningstudio.watchrss.phone.connection.bili.WatchBiliLoginSession.begin()
-        activity.startActivity(BiliWatchLoginActivity.createIntent(activity, token))
-        return true
+    internal fun requestWatchBiliLogin(isConnectionCurrent: () -> Boolean): String {
+        check(isConnectionCurrent()) { "手表已断开，请重新连接" }
+        check(container.appAccessCoordinator.isAuthorized || canUseLocalWatchBiliLogin()) {
+            "手机登录服务不可用，请在手机打开腕上RSS"
+        }
+        val activity = resumedActivity?.takeUnless { it.isFinishing || it.isDestroyed }
+        if (activity == null) {
+            val notifications = NotificationManagerCompat.from(this)
+            check(notifications.areNotificationsEnabled()) {
+                "请打开手机版腕上RSS，或允许其发送通知"
+            }
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(NotificationChannel(
+                BILI_LOGIN_CHANNEL, "手表 B 站登录", NotificationManager.IMPORTANCE_HIGH
+            ))
+            check(manager.getNotificationChannel(BILI_LOGIN_CHANNEL).importance != NotificationManager.IMPORTANCE_NONE) {
+                "请打开手机版腕上RSS，或允许手表 B 站登录通知"
+            }
+        }
+        val token = WatchBiliLoginSession.begin()
+        try {
+            check(isConnectionCurrent()) { "手表已断开，请重新连接" }
+            if (activity != null) {
+                activity.startActivity(BiliWatchLoginActivity.createIntent(activity, token))
+                return "opened"
+            }
+
+            val intent = PendingIntent.getActivity(
+                this, BILI_LOGIN_NOTIFICATION,
+                BiliWatchLoginActivity.createIntent(this, token),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            getSystemService(NotificationManager::class.java).notify(
+                BILI_LOGIN_NOTIFICATION,
+                NotificationCompat.Builder(this, BILI_LOGIN_CHANNEL)
+                    .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                    .setContentTitle("Watch S 请求登录 B 站")
+                    .setContentText("点按此通知，打开手机登录页")
+                    .setContentIntent(intent)
+                    .setAutoCancel(true)
+                    .setTimeoutAfter(300_000L)
+                    .build()
+            )
+            return "notification"
+        } catch (error: Exception) {
+            WatchBiliLoginSession.fail("无法打开手机登录页，请重试", token)
+            throw error
+        }
     }
 
     fun restartAfterRemoteEnvironmentChange() {
@@ -349,6 +424,8 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
     }
 
     private companion object {
+        private const val BILI_LOGIN_CHANNEL = "watch_bili_login"
+        private const val BILI_LOGIN_NOTIFICATION = 4822
         private const val TAG = "WatchRSS_BaseStation"
         private const val FOREGROUND_SYNC_THROTTLE_MS = 5 * 60 * 1000L
         private const val REMOTE_ENVIRONMENT_RESTART_REQUEST_CODE = 4821

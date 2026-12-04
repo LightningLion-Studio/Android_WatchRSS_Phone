@@ -87,7 +87,7 @@ class BiliWatchLoginActivity : ComponentActivity() {
     override fun onDestroy() {
         loginJob?.cancel()
         webView?.destroy()
-        if (isFinishing) WatchBiliLoginSession.fail("手机已结束登录，请重新连接", sessionToken)
+        if (isFinishing) WatchBiliLoginSession.cancel(sessionToken)
         super.onDestroy()
     }
 

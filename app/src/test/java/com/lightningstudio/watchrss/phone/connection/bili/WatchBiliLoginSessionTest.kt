@@ -8,6 +8,38 @@ import org.junit.Test
 
 class WatchBiliLoginSessionTest {
     @Test
+    fun signedOutWatchRequestsPromptWithoutOpeningBiliOrLeakingCookie() {
+        var opened = 0
+        var prompted = 0
+        fun request(method: String, signedIn: Boolean): JSONObject =
+            handleWatchBiliAuth(method, signedIn, { prompted++ }) {
+                opened++
+                WatchBiliLoginSession.begin()
+                "opened"
+            }
+
+        val oldSession = WatchBiliLoginSession.begin()
+        WatchBiliLoginSession.complete("SESSDATA=old", "", oldSession)
+        for (method in listOf("auth.poll", "auth.open")) {
+            val error = runCatching { request(method, signedIn = false) }.exceptionOrNull()
+            assertTrue(error is WatchRssAccountRequired)
+            val response = JSONObject(failureResponse(1, requireNotNull(error)).toString(Charsets.UTF_8))
+            assertEquals("accountRequired", response.getString("errorCode"))
+            assertFalse(response.has("data"))
+        }
+        assertEquals(1, prompted)
+        assertEquals(0, opened)
+        assertFalse(WatchBiliLoginSession.isCurrent(oldSession))
+
+        assertEquals("idle", request("auth.poll", signedIn = true).getString("status"))
+        assertEquals("opened", request("auth.open", signedIn = true).getString("status"))
+        assertEquals(1, opened)
+        assertEquals("waiting", request("auth.poll", signedIn = true).getString("status"))
+        WatchBiliLoginSession.complete("SESSDATA=new", "refresh")
+        assertEquals("SESSDATA=new", request("auth.poll", signedIn = true).getString("cookie"))
+    }
+
+    @Test
     fun closingCompletedLoginStillLetsTheWatchPollForItsCookie() {
         val token = WatchBiliLoginSession.begin()
         val gateway = PhoneBiliGateway()

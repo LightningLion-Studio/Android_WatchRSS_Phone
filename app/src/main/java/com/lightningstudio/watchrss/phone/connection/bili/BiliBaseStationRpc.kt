@@ -28,9 +28,30 @@ internal fun successResponse(id: Int, data: JSONObject): ByteArray = JSONObject(
     .toString()
     .toByteArray(Charsets.UTF_8)
 
+internal class WatchRssAccountRequired : IllegalStateException("请先登录腕上 RSS")
+
+internal fun handleWatchBiliAuth(
+    method: String,
+    hasUsableSession: Boolean,
+    showAccountLogin: () -> Unit,
+    openBiliLogin: () -> String
+): JSONObject {
+    if (!hasUsableSession) {
+        WatchBiliLoginSession.clear()
+        if (method == "auth.open") showAccountLogin()
+        throw WatchRssAccountRequired()
+    }
+    return when (method) {
+        "auth.open" -> JSONObject().put("status", openBiliLogin())
+        "auth.poll" -> WatchBiliLoginSession.watchResponse()
+        else -> error("未知登录请求")
+    }
+}
+
 internal fun failureResponse(id: Int, error: Throwable): ByteArray = JSONObject()
     .put("id", id)
     .put("ok", false)
     .put("error", error.message ?: error.javaClass.simpleName)
+    .apply { if (error is WatchRssAccountRequired) put("errorCode", "accountRequired") }
     .toString()
     .toByteArray(Charsets.UTF_8)

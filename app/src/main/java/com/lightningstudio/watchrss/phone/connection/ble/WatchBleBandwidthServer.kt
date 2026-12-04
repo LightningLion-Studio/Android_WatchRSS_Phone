@@ -26,6 +26,8 @@ import com.lightningstudio.watchrss.phone.connection.bili.BiliPlaybackRequest
 import com.lightningstudio.watchrss.phone.connection.bili.BiliRealtimeTranscoder
 import com.lightningstudio.watchrss.phone.connection.bili.PhoneBiliGateway
 import com.lightningstudio.watchrss.phone.connection.bili.failureResponse
+import com.lightningstudio.watchrss.phone.connection.bili.handleWatchBiliAuth
+import com.lightningstudio.watchrss.phone.connection.bili.WatchRssAccountRequired
 import com.lightningstudio.watchrss.phone.connection.bili.successResponse
 import com.lightningstudio.watchrss.phone.connection.bluetooth.NoteSyncPayload
 import com.lightningstudio.watchrss.phone.connection.ip.IpSyncProtocol
@@ -477,24 +479,26 @@ internal class WatchBleBandwidthServer(
     private suspend fun handleRpc(bytes: ByteArray, epoch: Int) {
         if (epoch != connectionEpoch.get()) return
         var requestId = 0
+        val app = appContext as? PhoneCompanionApplication
+        var authPoll = false
         val response = runCatching {
             val request = BiliBaseStationRequest.decode(bytes)
             requestId = request.id
-            val app = appContext as? PhoneCompanionApplication
-            if (app != null && !app.container.appAccessCoordinator.isAuthorized) {
-                check(app.canUseLocalWatchBiliLogin() &&
-                    (request.method == "auth.open" || request.method == "auth.poll")) {
-                    "手机登录服务不可用"
-                }
-            }
-            if (request.method == "notes.sync") {
-                handleNotesSync(request)
-            } else if (request.method == "auth.open") {
+            authPoll = request.method == "auth.poll"
+            if (request.method == "auth.open" || authPoll) {
                 checkNotNull(app) { "手机登录服务不可用" }
-                val status = withContext(Dispatchers.Main) {
-                    app.requestWatchBiliLogin { epoch == connectionEpoch.get() }
+                val result = withContext(Dispatchers.Main) {
+                    check(epoch == connectionEpoch.get()) { "手表已断开，请重新连接" }
+                    handleWatchBiliAuth(
+                        request.method, app.container.accountRepository.hasUsableSession,
+                        app::promptWatchRssLogin
+                    ) { app.requestWatchBiliLogin { epoch == connectionEpoch.get() } }
                 }
-                successResponse(request.id, org.json.JSONObject().put("status", status))
+                successResponse(request.id, result)
+            } else if (app != null && !app.container.appAccessCoordinator.isAuthorized) {
+                error("手机登录服务不可用")
+            } else if (request.method == "notes.sync") {
+                handleNotesSync(request)
             } else if (request.method == "video.start") {
                 startRealtimeVideo(
                     BiliPlaybackRequest(
@@ -518,8 +522,12 @@ internal class WatchBleBandwidthServer(
         }.getOrElse { error -> failureResponse(requestId, error) }
         outboundMutex.withLock {
             if (epoch != connectionEpoch.get()) return@withLock
+            val payload = if (authPoll && app?.container?.accountRepository?.hasUsableSession == false) {
+                WatchBiliLoginSession.clear()
+                failureResponse(requestId, WatchRssAccountRequired())
+            } else response
             sendPayload(
-                response,
+                payload,
                 requestId,
                 BleBandwidthProtocol.PAYLOAD_KIND_RPC,
                 epoch

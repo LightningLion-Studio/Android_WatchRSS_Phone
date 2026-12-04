@@ -67,7 +67,11 @@ class BiliWatchLoginActivity : ComponentActivity() {
     private var loginJob: Job? = null
     private var sessionToken = 0L
     private var waitingForWatch by mutableStateOf(true)
+    private val hasWatchRssSession: Boolean
+        get() = (application as PhoneCompanionApplication).container.accountRepository.hasUsableSession
+
     private fun acceptSession(intent: Intent): Boolean {
+        if (!hasWatchRssSession) return false
         val token = intent.getLongExtra(EXTRA_SESSION, 0L)
         if (token == 0L || !WatchBiliLoginSession.isCurrent(token)) return false
         loginJob?.cancel()
@@ -103,6 +107,11 @@ class BiliWatchLoginActivity : ComponentActivity() {
         lifecycleScope.launch {
             while (isActive) {
                 delay(1000)
+                if (!hasWatchRssSession) {
+                    WatchBiliLoginSession.clear()
+                    finish()
+                    return@launch
+                }
                 if (!waitingForWatch && !WatchBiliLoginSession.isCurrent(sessionToken)) {
                     loginJob?.cancel()
                     qrUrl = ""

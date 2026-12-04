@@ -123,6 +123,11 @@ class BiliWatchLoginActivity : ComponentActivity() {
         }
         setContent {
             WatchRssPhoneTheme {
+              // Surface supplies onBackground as the content color; without it Text defaults to black.
+              androidx.compose.material3.Surface(
+                  modifier = Modifier.fillMaxSize(),
+                  color = androidx.compose.material3.MaterialTheme.colorScheme.background
+              ) {
                 if (waitingForWatch) {
                     Column(
                         Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
@@ -146,6 +151,7 @@ class BiliWatchLoginActivity : ComponentActivity() {
                     onRefresh = ::requestQrCode,
                     onCancel = ::finish
                 )
+              }
             }
         }
     }

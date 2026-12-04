@@ -83,6 +83,7 @@ internal class WatchSBleGattServer(
             scope.launch {
                 if (server == null || service.uuid != SERVICE) return@launch
                 if (status != BluetoothGatt.GATT_SUCCESS || !enabled()) {
+                    Log.w(TAG, "book_service_unavailable status=$status")
                     ready.complete(false)
                     return@launch
                 }
@@ -91,7 +92,12 @@ internal class WatchSBleGattServer(
         }
 
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                Log.i(TAG, "gatt_connected status=$status")
+                return
+            }
             if (newState != BluetoothProfile.STATE_DISCONNECTED) return
+            Log.i(TAG, "gatt_disconnected status=$status")
             scope.launch {
                 peerMtus.remove(device.address)
                 peer?.takeIf { it.device == device }?.let { disconnect(it, cancelGatt = false) }
@@ -110,6 +116,7 @@ internal class WatchSBleGattServer(
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
             scope.launch {
+                Log.i(TAG, "att_mtu=$mtu")
                 val adjusted = mtu.coerceIn(WatchSBleFrames.MIN_MTU, WatchSBleFrames.MAX_MTU)
                 peerMtus[device.address] = adjusted
                 peer?.takeIf { it.device == device }?.mtu = adjusted
@@ -142,6 +149,7 @@ internal class WatchSBleGattServer(
                         peer = next
                         advertisingRestart?.cancel()
                         respond(device, requestId, responseNeeded, true)
+                        Log.i(TAG, "book_notify_subscribed")
                         next.job = launch { serve(next) }
                     }
                     valid && disable && link != null -> {
@@ -233,6 +241,7 @@ internal class WatchSBleGattServer(
                 }
                 if (message == null || terminal != null) continue
                 val reply = endpoint.exchange(frame.id, link.mtu, message)
+                if (frame.id == 1L) Log.i(TAG, "hello pending=${reply.pending != null} rejected=${reply.disconnect} mtu=${reply.nextMtu}")
                 if (reply.bytes != null) sendReply(link, endpoint, receiver, frame.id, responseId++, mtu, reply)
                 if (reply.disconnect) break
                 mtu = reply.nextMtu ?: mtu
@@ -247,8 +256,8 @@ internal class WatchSBleGattServer(
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
-        } catch (_: Exception) {
-            Log.i(TAG, "session_ended")
+        } catch (error: Exception) {
+            Log.i(TAG, "session_ended reason=${error.javaClass.simpleName}")
         } finally {
             try { endpoint.close() } finally { disconnect(link) }
         }

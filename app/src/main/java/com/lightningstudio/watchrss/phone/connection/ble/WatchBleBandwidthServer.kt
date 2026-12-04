@@ -481,6 +481,7 @@ internal class WatchBleBandwidthServer(
         var requestId = 0
         val app = appContext as? PhoneCompanionApplication
         var authPoll = false
+        var credentialsToken: Long? = null
         val response = runCatching {
             val request = BiliBaseStationRequest.decode(bytes)
             requestId = request.id
@@ -491,7 +492,7 @@ internal class WatchBleBandwidthServer(
                     check(epoch == connectionEpoch.get()) { "手表已断开，请重新连接" }
                     handleWatchBiliAuth(
                         request.method, app.container.accountRepository.hasUsableSession,
-                        app::promptWatchRssLogin
+                        app::promptWatchRssLogin, onCredentials = { credentialsToken = it }
                     ) { app.requestWatchBiliLogin { epoch == connectionEpoch.get() } }
                 }
                 successResponse(request.id, result)
@@ -524,6 +525,7 @@ internal class WatchBleBandwidthServer(
             if (epoch != connectionEpoch.get()) return@withLock
             val payload = if (authPoll && app?.container?.accountRepository?.hasUsableSession == false) {
                 WatchBiliLoginSession.clear()
+                credentialsToken = null
                 failureResponse(requestId, WatchRssAccountRequired())
             } else response
             sendPayload(
@@ -532,6 +534,7 @@ internal class WatchBleBandwidthServer(
                 BleBandwidthProtocol.PAYLOAD_KIND_RPC,
                 epoch
             )
+            credentialsToken?.let(WatchBiliLoginSession::markDelivered)
         }
     }
 

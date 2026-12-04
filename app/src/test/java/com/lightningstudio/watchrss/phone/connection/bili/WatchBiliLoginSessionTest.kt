@@ -74,6 +74,24 @@ class WatchBiliLoginSessionTest {
     }
 
     @Test
+    fun deliveryCanOnlyCompleteTheMatchingLoginPage() {
+        val first = WatchBiliLoginSession.begin()
+        WatchBiliLoginSession.complete("SESSDATA=first", "", first)
+        var sentToken: Long? = null
+        WatchBiliLoginSession.watchResponse { sentToken = it }
+        assertEquals(first, sentToken)
+        assertEquals(null, WatchBiliLoginSession.delivered.value)
+
+        val second = WatchBiliLoginSession.begin()
+        WatchBiliLoginSession.complete("SESSDATA=second", "", second)
+        WatchBiliLoginSession.markDelivered(checkNotNull(sentToken))
+        assertEquals(null, WatchBiliLoginSession.delivered.value)
+        WatchBiliLoginSession.watchResponse { sentToken = it }
+        WatchBiliLoginSession.markDelivered(checkNotNull(sentToken))
+        assertEquals(second, WatchBiliLoginSession.delivered.value)
+    }
+
+    @Test
     fun rejectsACookieWithoutSessionData() {
         WatchBiliLoginSession.begin()
 

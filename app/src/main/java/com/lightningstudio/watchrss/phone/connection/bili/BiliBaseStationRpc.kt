@@ -34,6 +34,7 @@ internal fun handleWatchBiliAuth(
     method: String,
     hasUsableSession: Boolean,
     showAccountLogin: () -> Unit,
+    onCredentials: (Long) -> Unit = {},
     openBiliLogin: () -> String
 ): JSONObject {
     if (!hasUsableSession) {
@@ -43,7 +44,7 @@ internal fun handleWatchBiliAuth(
     }
     return when (method) {
         "auth.open" -> JSONObject().put("status", openBiliLogin())
-        "auth.poll" -> WatchBiliLoginSession.watchResponse()
+        "auth.poll" -> WatchBiliLoginSession.watchResponse(onCredentials)
         else -> error("未知登录请求")
     }
 }

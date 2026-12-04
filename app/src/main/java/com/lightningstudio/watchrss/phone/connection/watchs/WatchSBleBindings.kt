@@ -36,14 +36,16 @@ internal class WatchSBleBindings(
     }
 
     fun expire() {
-        if (window?.let { now() >= it } == true) cancel()
+        if (window?.let { now() >= it } == true) {
+            window = null
+            update()
+        }
         request?.takeIf { remaining(it) == 0L }?.let { decide(it, false) }
     }
 
     fun hello(id: String, name: String): Request? {
         expire()
         if (watch != null || window == null || request != null) return null
-        window = null
         return Request(Watch(id, name), now() + WINDOW_MS).also { request = it; update() }
     }
 
@@ -56,10 +58,19 @@ internal class WatchSBleBindings(
                 watch = next
             }
         } finally {
+            window = null
             request = null
             candidate.decision.complete(watch == candidate.watch)
             update()
         }
+    }
+
+    fun disconnected(candidate: Request) {
+        if (request !== candidate) return
+        request = null
+        candidate.decision.complete(false)
+        if (window?.let { now() >= it } == true) window = null
+        update()
     }
 
     fun remaining(candidate: Request) = (candidate.expiresAt - now()).coerceAtLeast(0)
@@ -78,7 +89,7 @@ internal class WatchSBleBindings(
     }
 
     private fun update() {
-        status.value = Status(watch, window != null, request)
+        status.value = Status(watch, window != null && request == null, request)
     }
 
     companion object {

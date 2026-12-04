@@ -34,7 +34,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
@@ -67,6 +66,8 @@ class BiliWatchLoginActivity : ComponentActivity() {
     private var loginJob: Job? = null
     private var sessionToken = 0L
     private var waitingForWatch by mutableStateOf(true)
+    private var credentialsReady by mutableStateOf(false)
+    private var synced by mutableStateOf(false)
     private val hasWatchRssSession: Boolean
         get() = (application as PhoneCompanionApplication).container.accountRepository.hasUsableSession
 
@@ -77,6 +78,8 @@ class BiliWatchLoginActivity : ComponentActivity() {
         loginJob?.cancel()
         sessionToken = token
         waitingForWatch = false
+        credentialsReady = false
+        synced = false
         webLogin = false
         requestQrCode()
         return true
@@ -105,6 +108,16 @@ class BiliWatchLoginActivity : ComponentActivity() {
             return
         }
         lifecycleScope.launch {
+            WatchBiliLoginSession.delivered.collect { token ->
+                if (token == sessionToken && !synced) {
+                    synced = true
+                    status = "登录完成，已同步到手表"
+                    delay(1_500)
+                    if (token == sessionToken) finish()
+                }
+            }
+        }
+        lifecycleScope.launch {
             while (isActive) {
                 delay(1000)
                 if (!hasWatchRssSession) {
@@ -112,7 +125,7 @@ class BiliWatchLoginActivity : ComponentActivity() {
                     finish()
                     return@launch
                 }
-                if (!waitingForWatch && !WatchBiliLoginSession.isCurrent(sessionToken)) {
+                if (!synced && !waitingForWatch && !WatchBiliLoginSession.isCurrent(sessionToken)) {
                     loginJob?.cancel()
                     qrUrl = ""
                     webLogin = false
@@ -139,6 +152,12 @@ class BiliWatchLoginActivity : ComponentActivity() {
                         Text(status)
                         TextButton(onClick = ::finish) { Text("返回") }
                     }
+                } else if (synced || credentialsReady) {
+                    Column(
+                        Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(24.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) { Text(status) }
                 } else if (webLogin) PasswordLoginPage(
                     onWebViewReady = { webView = it },
                     onComplete = ::completeFromWebCookies,
@@ -194,11 +213,7 @@ class BiliWatchLoginActivity : ComponentActivity() {
             }
             when (result.optString("status")) {
                 "success" -> {
-                    WatchBiliLoginSession.complete(
-                        cookie = result.getString("cookie"),
-                        refreshToken = result.optString("refreshToken"), token = token
-                    )
-                    status = "登录完成，正在同步到手表"
+                    completeLogin(result.getString("cookie"), result.optString("refreshToken"), token)
                     return
                 }
                 "scanned" -> status = "已扫码，请在 B 站确认"
@@ -225,9 +240,15 @@ class BiliWatchLoginActivity : ComponentActivity() {
             status = "尚未检测到登录状态，请完成手机号和密码登录后重试"
             return
         }
-        WatchBiliLoginSession.complete(cookie, refreshToken = "", token = sessionToken)
-        status = "登录完成，正在同步到手表"
+        completeLogin(cookie, refreshToken = "", token = sessionToken)
+    }
+
+    private fun completeLogin(cookie: String, refreshToken: String, token: Long) {
+        if (!WatchBiliLoginSession.complete(cookie, refreshToken, token)) return
+        qrUrl = ""
         webLogin = false
+        credentialsReady = true
+        status = "登录完成，正在同步到手表"
     }
 }
 

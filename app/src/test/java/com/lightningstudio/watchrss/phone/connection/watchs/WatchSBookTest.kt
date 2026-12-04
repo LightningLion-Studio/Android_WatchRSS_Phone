@@ -97,6 +97,28 @@ class WatchSBookTest {
         }
     }
 
+    @Test fun disconnectedBeforeApprovalPermitsAnotherHelloInsideTheSameWindow() = runBlocking {
+        var now = 0L
+        val bindings = WatchSBleBindings({ now }, { JSONObject() }, {})
+        val watchId = "a".repeat(32)
+        fun endpoint() = WatchSBleEndpoint(bindings, { null }, { true }, "手机")
+        val hello = JSONObject().put("op", "hello").put("version", 3)
+            .put("watchId", watchId).put("watchName", "Watch S").put("mtu", 23)
+            .put("features", JSONArray().put(WatchSBookWire.FEATURE))
+        bindings.begin()
+        val first = endpoint()
+        val pending = checkNotNull(first.exchange(1, 23, WatchSBookWire.json(hello)).pending)
+        now = 1_000
+        first.close()
+        assertEquals(false, pending.decision.await())
+        assertTrue(bindings.ui.value.waiting)
+        endpoint().use { retry ->
+            val request = checkNotNull(retry.exchange(1, 23, WatchSBookWire.json(hello)).pending)
+            bindings.decide(request, true)
+            assertEquals(watchId, bindings.ui.value.watch?.id)
+        }
+    }
+
     @Test fun reconnectThresholdsAndBinding() {
         var now = 0L
         var disk = JSONObject()

@@ -95,7 +95,7 @@ internal class WatchSBleEndpoint(
     }
 
     override fun close() {
-        pending?.let { bindings.decide(it, false) }
+        pending?.let(bindings::disconnected)
         active?.let { if (helloComplete) it.disconnected() else it.attemptFailed() }
         pending = null
         active = null

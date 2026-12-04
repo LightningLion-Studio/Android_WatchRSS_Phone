@@ -448,8 +448,8 @@ internal object SyncV3Merge {
                     }
                     local.getString("contentSha256") != remote.getString("contentSha256") -> {
                         return Resolution(
-                            remote,
-                            local.copyJson()
+                            SyncV3Payload.overlay(type, remote, remote, local, mergeHlc),
+                            SyncV3Payload.overlay(type, local, remote, local, mergeHlc)
                                 .put("noteId", copyId)
                                 .put("conflictOfNoteId", remote.getString("noteId"))
                         )
@@ -481,6 +481,6 @@ internal object SyncV3Merge {
             }
             else -> throw SyncV3Error("invalid_request")
         }
-        return Resolution(merged)
+        return Resolution(SyncV3Payload.overlay(type, merged, remote, local, mergeHlc))
     }
 }

@@ -139,7 +139,8 @@ internal class SyncV3RoomModel(
         fun add(type: String, id: String, clock: Long, payload: JSONObject, token: JSONObject = payload): SyncV3Intent {
             val key = SyncV3EntityKey(type, id)
             val deleted = payload.flag("deleted")
-            val intent = SyncV3Intent(SyncV3Entity(key, known[key]?.version ?: "0", hlc(clock), payload, deleted),
+            val projected = SyncV3Payload.overlay(type, payload, known[key]?.payload, null, hlc(clock))
+            val intent = SyncV3Intent(SyncV3Entity(key, known[key]?.version ?: "0", hlc(clock), projected, deleted),
                 known[key]?.version ?: "0", localToken = v3Cid(jsonBytes(token)))
             if (only == null || only == key) add(intent)
             return intent

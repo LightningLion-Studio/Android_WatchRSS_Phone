@@ -238,6 +238,39 @@ class SyncV3RobustnessTest {
         assertEquals(setOf("f-good", "f-tampered", "f-k2"), db.v3Rows("SELECT folderId FROM note_folders").map { it.getString("folderId") }.toSet())
     }
 
+    @Test fun TV25_unknownTypesInSnapshotAndUpdatesAreSilent() = runBlocking {
+        val keyRing = keys(1L to rootKey1)
+        val codec = SyncV3OpCodec(keyRing)
+        val diagnostics = mutableListOf<String>()
+        val store = SyncV3RoomStore(room, "acct", keyRing, "phone", {}, diagnostic = diagnostics::add)
+        fun page(prefix: String): JSONArray {
+            fun folder(id: String) = sealEnvelope(codec, "folder", id, "1", "1735689600000-0000-watch",
+                JSONObject().put("folderId", id).put("name", id))
+            fun future(deleted: Boolean) = JSONObject().put("entityType", "future").put("entityId", "$prefix-$deleted")
+                .put("deleted", deleted) // No decryption metadata.
+            return JSONArray().put(folder("${prefix}1")).put(future(false)).put(future(true)).put(folder("${prefix}2"))
+        }
+        val client = http { req ->
+            val response = JSONObject().put("libraryId", library).put("hasMore", false)
+            when (req.path) {
+                "bootstrap" -> 200 to response.put("entities", page("s")).put("snapshotSeq", "4")
+                "updates" -> {
+                    assertEquals("4", req.url.queryParameter("after"))
+                    200 to response.put("ops", page("u")).put("nextAfter", "8")
+                }
+                else -> error(req.path)
+            }
+        }
+        val engine = SyncV3Engine(client, codec, store, diagnostic = diagnostics::add)
+        assertTrue(engine.round(JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", true)))
+        assertEquals(mapOf("future" to 4), engine.skippedUnknownTypes())
+        assertEquals(setOf("s1", "s2", "u1", "u2"), store.entities().map { it.key.id }.toSet())
+        assertEquals("8", store.cursor()?.after)
+        assertTrue(store.pullQuarantined().isEmpty())
+        assertTrue(diagnostics.toString(), diagnostics.isEmpty())
+        assertTrue(store.pending().isEmpty())
+    }
+
     // --- P0-3 (Publish): Quota skips meta but keeps state; poison pill shelved; retryable throws ---
 
     @Test fun p03_publishQuotaSkipsMetaContinuesStateAndPoisonPillIsShelved() = runBlocking {

@@ -219,6 +219,7 @@ internal class SyncV3Http(
         Request.Builder().url(endpoint.newBuilder().addPathSegments(path).apply {
             query.forEach { (key, value) -> addQueryParameter(key, value) }
         }.build()).header("X-WatchRSS-Device-Id", device).header("X-WatchRSS-Sync-Capability", "3")
+            .header("X-WatchRSS-Sync-Revision", "1")
             .apply { library?.let { header("X-WatchRSS-Library-Id", it) } }
 
     private suspend fun <T> call(builder: Request.Builder, read: (Response) -> T): T =

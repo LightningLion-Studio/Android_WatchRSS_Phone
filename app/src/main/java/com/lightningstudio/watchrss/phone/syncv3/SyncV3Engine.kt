@@ -97,6 +97,9 @@ internal class SyncV3Engine(
     private val hydrateNote: (suspend (String, SyncV3Entity) -> Boolean)? = null,
     private val diagnostic: (String) -> Unit = {}
 ) {
+    private val skippedTypeCounts = mutableMapOf<String, Int>()
+    fun skippedUnknownTypes(): Map<String, Int> = skippedTypeCounts.toMap()
+
     private data class DecodedBatch(
         val entities: List<SyncV3Entity>,
         val allKeys: Set<SyncV3EntityKey>
@@ -132,6 +135,12 @@ internal class SyncV3Engine(
         val allKeys = linkedSetOf<SyncV3EntityKey>()
         for (envelope in envelopes) {
             val rawType = envelope.optString("entityType")
+            if (envelope.opt("entityType") is String && rawType.isNotEmpty() && !SyncV3Payload.supports(rawType)) {
+                val count = skippedTypeCounts[rawType]
+                if (count != null && count < Int.MAX_VALUE) skippedTypeCounts[rawType] = count + 1
+                else if (count == null && skippedTypeCounts.size < 16) skippedTypeCounts[rawType] = 1
+                continue
+            }
             val rawId = envelope.optString("entityId")
             if (rawType.isNotEmpty() && rawId.isNotEmpty()) {
                 allKeys.add(SyncV3EntityKey(rawType, rawId))
@@ -571,7 +580,7 @@ internal class SyncV3Engine(
                     return
                 }
                 "conflict" -> {
-                    val resolved = resolveConflict(library, original, result) ?: return
+                    val resolved = resolveConflict(library, original, result, intent.entity.payload) ?: return
                     intent = resolved
                 }
                 "error" -> {
@@ -590,13 +599,18 @@ internal class SyncV3Engine(
     private suspend fun resolveConflict(
         library: String,
         original: SyncV3Intent,
-        result: JSONObject
+        result: JSONObject,
+        attempted: JSONObject = original.entity.payload
     ): SyncV3Intent? {
+        val local = original.entity
+        // Recompute known registers from the original intent. Carry extensions learned on earlier retries.
+        val base = if (attempted === local.payload) local.payload else
+            SyncV3Payload.overlay(local.key.type, local.payload, attempted, local.payload, local.hlc)
         val revision = result.getString("currentVersion")
         val envelope = result.optJSONObject("latestEntity")
         if (envelope == null) {
             if (revision != "0") throw SyncV3Error("client_response_invalid")
-            return original.copy(expectedVersion = "0")
+            return original.copy(entity = local.copy(payload = base), expectedVersion = "0")
         }
         val remote = decode(envelope)
         prepareIncoming(library, listOf(remote))
@@ -607,9 +621,8 @@ internal class SyncV3Engine(
         }
         // The sparse registers lose redundant votes during normalization.
         // Every CAS conflict starts again from the original local intent.
-        val local = original.entity
         val resolution = SyncV3Merge.resolve(
-            local.key.type, local.payload, remote.payload, local.hlc,
+            local.key.type, base, remote.payload, local.hlc,
             remote.hlc, syncV3ConflictId(original, witness = original.localToken),
             if (local.key.type == "channel_cursor") store.itemTimes(local.key.id) else emptyMap()
         )

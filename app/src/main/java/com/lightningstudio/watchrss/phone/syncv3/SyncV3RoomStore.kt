@@ -659,7 +659,8 @@ internal class SyncV3RoomStore(
             if (rollback && prior != null && !prior.entity.deleted && revision(prior.entity) > revision(entity)) {
                 // Local entity has post-backup changes at a higher revision than the rolled-back server.
                 // Preserve local business state and rebase expected version to server's revision for re-upload.
-                val rebased = prior.entity.copy(version = entity.version)
+                val payload = SyncV3Payload.overlay(key.type, prior.entity.payload, entity.payload, prior.entity.payload, prior.entity.hlc)
+                val rebased = prior.entity.copy(version = entity.version, payload = payload)
                 effective[key] = rebased
                 save(rebased, null, prior.conflict)
                 clearPendingHlc(key)
@@ -687,7 +688,8 @@ internal class SyncV3RoomStore(
                 val body = model.noteMarkdown(key.id)
                 val hash = v3Cid(body.toByteArray(Charsets.UTF_8))
                 rememberNote(hash, body)
-                val copy = candidate.entity.payload.copyJson().put("noteId", copyId)
+                val copy = SyncV3Payload.overlay("note", candidate.entity.payload, remote, candidate.entity.payload, candidate.entity.hlc)
+                    .put("noteId", copyId)
                     .put("contentSha256", hash).put("contentCid", JSONObject.NULL).put("conflictOfNoteId", key.id)
                 saveConflictCopy(candidate.entity.copy(key = copyKey, version = "0", payload = copy), effective)
                 // A copy whose old locators were removed must follow the same recovery rules.

@@ -153,6 +153,8 @@ class SyncV3DirectOssTest {
             maxDownloadBatch = 48,
             presignTtlSeconds = 180
         )
+        currentStatus.put("protocol", JSONObject().put("rev", 2)).put("future", true)
+        currentStatus.getJSONObject("blobTransport").put("futureMode", "next")
         http.status()
         assertTrue(http.blobTransport.directUpload)
         assertTrue(http.blobTransport.directDownload)
@@ -682,6 +684,7 @@ class SyncV3DirectOssTest {
         val controlHttp = OkHttpClient.Builder().addInterceptor { chain ->
             val req = chain.request()
             controlRequests.add(req)
+            assertEquals("1", req.header("X-WatchRSS-Sync-Revision"))
             // Control plane MUST have WatchRSS auth headers.
             assertEquals("Bearer secret-bearer-a", req.header("authorization") ?: req.header("Authorization"))
             assertEquals("secret-anon-key", req.header("apikey"))

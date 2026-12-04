@@ -278,24 +278,57 @@ class PhoneBluetoothSyncManager(
     internal var reconnectDelay: suspend (Long) -> Unit = { delay(it) }
 
     /** No sync-binding gate here: an unbound watch is precisely the target of this optional action. */
-    internal suspend fun requestWatchPairingQr(reusableSession: PhoneSyncSession? = null): WatchQrRequest =
-        OpenPairingRequest(
-            selectTarget = { withContext(Dispatchers.IO) { client.pairingTarget(reusableSession?.device?.bluetoothAddress) } },
+    internal suspend fun requestWatchPairingQr(reusableSession: PhoneSyncSession? = null): WatchQrRequest {
+        val sessionId = BluetoothDebugLog.newSessionId("openPairing")
+        var selectedAddress = reusableSession?.device?.bluetoothAddress.orEmpty()
+        debugLog.appendEvent(
+            event = "bt.open_pairing.start",
+            sessionId = sessionId,
+            fields = mapOf("reusableSession" to (reusableSession != null), "hintAddress" to selectedAddress)
+        )
+        return OpenPairingRequest(
+            selectTarget = {
+                withContext(Dispatchers.IO) {
+                    client.pairingTarget(reusableSession?.device?.bluetoothAddress).also {
+                        selectedAddress = it.address
+                    }
+                }
+            },
             exchange = { target, request ->
                 withContext(Dispatchers.IO) {
-                    val sessionId = BluetoothDebugLog.newSessionId("openPairing")
                     (reusableSession?.exchange(request, sessionId) ?: client.exchange(request,
                         deviceAddress = target.address, sessionId = sessionId, rememberDeviceOnSuccess = false)).response
                 }
             }
-        ).send()
+        ).send().also { result ->
+            val reason = (result as? WatchQrRequest.NotOpened)?.reason?.name
+            debugLog.appendEvent(
+                event = "bt.open_pairing.result",
+                sessionId = sessionId,
+                fields = mapOf(
+                    "opened" to (result is WatchQrRequest.Opened),
+                    "reason" to (reason ?: "OPENED"),
+                    "targetAddress" to selectedAddress
+                )
+            )
+        }
+    }
 
     /** Read-only probe on the selected session/route, before sending library data or issuing watch tokens. */
     private suspend fun requireWatchBinding(sessionId: String, deviceAddress: String? = null,
-        syncSession: PhoneSyncSession? = null): String? = checkWatchSyncBinding(currentPhoneUserId) {
-        exchange(LibrarySyncPayload.buildProbeRequest(deviceId), sessionId = "$sessionId-binding",
-            deviceAddress = deviceAddress, syncSession = syncSession)
-    } ?: deviceAddress
+        syncSession: PhoneSyncSession? = null): String? = try {
+        checkWatchSyncBinding(currentPhoneUserId) {
+            exchange(LibrarySyncPayload.buildProbeRequest(deviceId), sessionId = "$sessionId-binding",
+                deviceAddress = deviceAddress, syncSession = syncSession)
+        } ?: deviceAddress
+    } catch (blocked: WatchSyncBlocked) {
+        debugLog.appendEvent(
+            event = "sync.binding.blocked",
+            sessionId = sessionId,
+            fields = mapOf("reason" to blocked.event::class.simpleName.orEmpty(), "deviceAddress" to deviceAddress.orEmpty())
+        )
+        throw blocked
+    }
 
     private suspend fun bindingSnapshot(sessionId:String,address:String?,session:PhoneSyncSession?,cached:BleSyncBindingSnapshot?=null, allowUnboundClear:Boolean=false):BleSyncBindingSnapshot {
         val owner=currentPhoneUserId()?.takeIf { it.isNotBlank() }
@@ -310,7 +343,22 @@ class PhoneBluetoothSyncManager(
         requireSuccess(result.response)
         B2Routing.checkDiscovery(result.response)
         check(currentPhoneUserId()?.takeIf { it.isNotBlank() }==owner) { "手机账号已变化，请重新同步" }
-        if(owner!=null && !(allowUnboundClear && result.response.optJSONObject("account")?.opt("bound")==false))requireWatchSyncBinding(result.response,owner)
+        if(owner!=null && !(allowUnboundClear && result.response.optJSONObject("account")?.opt("bound")==false)) {
+            try {
+                requireWatchSyncBinding(result.response,owner)
+            } catch (blocked: WatchSyncBlocked) {
+                debugLog.appendEvent(
+                    event = "sync.binding.blocked",
+                    sessionId = sessionId,
+                    fields = mapOf(
+                        "reason" to blocked.event::class.simpleName.orEmpty(),
+                        "deviceAddress" to result.deviceAddress.ifBlank { address.orEmpty() },
+                        "watchBound" to (result.response.optJSONObject("account")?.opt("bound") ?: "absent")
+                    )
+                )
+                throw blocked
+            }
+        }
         return BleSyncBindingSnapshot(result.deviceAddress.ifBlank { address.orEmpty() },owner,session,result.response)
     }
 
@@ -424,12 +472,12 @@ class PhoneBluetoothSyncManager(
     }
 
     /** Returns the newest part of the watch log. This is deliberately optional for sharing. */
-    suspend fun collectWatchDebugLog(): WatchDebugLog {
+    suspend fun collectWatchDebugLog(): WatchDebugLog = withContext(Dispatchers.IO) {
         val targets = probeLibrarySyncTargets()
         val device = targets.devices.singleOrNull()
             ?: error(if (targets.devices.isEmpty()) "未连接到可用手表" else "发现多块手表，请先通过同步选择目标手表")
         val sessionId = BluetoothDebugLog.newSessionId("pullWatchLog")
-        return try {
+        try {
             val request = JSONObject().apply {
                 put("version", LibrarySyncPayload.PROTOCOL_VERSION)
                 put("action", BluetoothSyncProtocol.ACTION_PULL_DEBUG_LOG)

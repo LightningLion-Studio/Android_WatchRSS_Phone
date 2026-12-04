@@ -18,6 +18,7 @@ sealed interface PairingCloudPreparation {
     val epoch:String
     data class Ready(override val epoch:String):PairingCloudPreparation
     data class NeedsKey(override val epoch:String,val existingCloud:Boolean):PairingCloudPreparation
+    data object AccountOnly:PairingCloudPreparation { override val epoch:String = "" }
 }
 data class PairingOwner(val userId:String,val backendBaseUrl:String,val epoch:String?,val phoneMasked:String="")
 enum class PairingCameraPermission { NOT_REQUESTED, REQUEST_REQUIRED, GRANTED, DENIED, BLOCKED }
@@ -88,7 +89,7 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
     private var issued:WatchDeviceToken?=null
     private var configureMessage:JSONObject?=null
     private var grant:PairingCloudGrant?=null
-    private var bound=false;private var cloudReady=false;private var finished=false;private var sasConfirmed=false
+    private var bound=false;private var cloudReady=false;private var finished=false;private var sasConfirmed=false;private var deliverCloudKey=true
     private val observer=workScope.launch {
         ports.changes.collect {
             if(owner!=null && !sameOwner()) { invalidate("账号或云资料库已变化，请重新开始扫码绑定");return@collect }
@@ -162,11 +163,13 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
     private fun prepareScan()=launchWork { ticket ->
         mutable.value=WatchPairingState.PreparingCloud
         val cloud=ports.prepareCloud(requireNotNull(owner));check(ticket)
-        owner=requireNotNull(owner).copy(epoch=cloud.epoch)
+        deliverCloudKey=cloud !is PairingCloudPreparation.AccountOnly
+        if(deliverCloudKey)owner=requireNotNull(owner).copy(epoch=cloud.epoch)
         check(ticket)
         mutable.value=when(cloud) {
             is PairingCloudPreparation.NeedsKey -> WatchPairingState.NeedsKey(cloud.existingCloud)
-            is PairingCloudPreparation.Ready -> WatchPairingState.Scanning(if(cameraGranted)PairingCameraPermission.GRANTED else PairingCameraPermission.REQUEST_REQUIRED)
+            is PairingCloudPreparation.Ready,
+            PairingCloudPreparation.AccountOnly -> WatchPairingState.Scanning(if(cameraGranted)PairingCameraPermission.GRANTED else PairingCameraPermission.REQUEST_REQUIRED)
         }
     }
     fun onCameraPermissionResult(granted:Boolean,canAskAgain:Boolean=true) {
@@ -324,7 +327,7 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
                 require(receipt.opt("success")==true&&receipt.opt("bound")==true&&receipt.optString("deviceId")==descriptor.deviceId&&receipt.optString("userId")==pinned.userId) { "手表尚未确认保存账号，请重试" }
                 bound=true;issued=null;configureMessage=null
             }
-            if(!cloudReady) {
+            if(deliverCloudKey && !cloudReady) {
                 mutable.value=WatchPairingState.Configuring("正在核对手表自行登记并交付云密钥")
                 if(grant==null) {val value=ports.grantCloud(descriptor,requireNotNull(prepared).getString("publicKeySpki"),pinned);check(ticket);grant=value}
                 val keyGrant=requireNotNull(grant)
@@ -334,17 +337,17 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
             }
             if(!finished) {
                 mutable.value=WatchPairingState.Configuring("正在结束配对")
-                val receipt=link.request(JSONObject().put("action","finish").put("cloudReady",true));check(ticket)
+                val receipt=link.request(JSONObject().put("action","finish").put("cloudReady",deliverCloudKey));check(ticket)
                 require(receipt.opt("success")==true) { "手表结束确认未送达，请重试" };finished=true
             }
             link.close();check(ticket);channel=null;qr=null;prepared=null
-            mutable.value=WatchPairingState.Done(true,true)
+            mutable.value=WatchPairingState.Done(true,deliverCloudKey)
         } catch(error:CancellationException) {throw error}
         catch(error:Exception) {
             check(ticket)
             if(bound)mutable.value=WatchPairingState.Done(true,cloudReady,
-                cloudError=if(!cloudReady)error.message?:"云授权未完成，请重试"else null,
-                finishError=if(cloudReady)error.message?:"结束确认未送达，账号已保存"else null,
+                cloudError=if(deliverCloudKey && !cloudReady)error.message?:"云授权未完成，请重试"else null,
+                finishError=if(!deliverCloudKey || cloudReady)error.message?:"结束确认未送达，账号已保存"else null,
                 canRetry=now()<descriptor.expiresAt)
             else throw error
         }
@@ -368,7 +371,7 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
     }
     private fun resetPairing() {
         generation.incrementAndGet();work?.cancel();work=null;release();owner=null
-        bound=false;cloudReady=false;finished=false;sasConfirmed=false
+        bound=false;cloudReady=false;finished=false;sasConfirmed=false;deliverCloudKey=true
         confirmationSequenceMax=PairingUxCodec.SEQUENCE_MAX;confirmationStatusCount=0
         consent=null;pendingStatus=null;accountConflict=false;replacing=false;replacementApproved=false
         mutableConfirmation.value=PairingConfirmation()

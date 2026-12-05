@@ -579,7 +579,7 @@ class HomeActivity : ComponentActivity() {
         val uri = runCatching { Uri.parse(prompt.uriString) }.getOrNull()
         if (uri == null) {
             viewModel.dismissSharedImportPrompt()
-            viewModel.showError("文件地址无效")
+            viewModel.showContentError("文件地址无效")
             return
         }
         viewModel.dismissSharedImportPrompt()

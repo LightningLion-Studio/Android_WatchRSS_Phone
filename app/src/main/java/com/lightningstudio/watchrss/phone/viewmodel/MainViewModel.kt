@@ -58,6 +58,8 @@ import com.lightningstudio.watchrss.phone.data.db.PhoneLlmTokenUsageStatisticsPo
 import com.lightningstudio.watchrss.phone.tips.TipEvents
 import com.lightningstudio.watchrss.phone.tips.TipManager
 import com.lightningstudio.watchrss.phone.ui.SupportContactAlertUi
+import com.lightningstudio.watchrss.phone.support.DiagnosticLogCollector
+import com.lightningstudio.watchrss.phone.support.DiagnosticLogReporter
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -200,7 +202,9 @@ class MainViewModel(
     private val llmTokenUsageRepository: PhoneLlmTokenUsageRepository,
     private val usageTelemetry: PhoneUsageTelemetry,
     private val backupService: WatchRssBackupService,
-    private val tipManager: TipManager
+    private val tipManager: TipManager,
+    private val diagnosticLogReporter: DiagnosticLogReporter? = null,
+    private val diagnosticLogCollector: DiagnosticLogCollector? = null
 ) : ViewModel() {
     private var pendingLocalContentInspection: PhoneLocalContentImportInspection? = null
     private val _toastEvent = MutableSharedFlow<String>(extraBufferCapacity = 1)
@@ -293,6 +297,44 @@ class MainViewModel(
 
     fun dismissSupportAlert() {
         sessionState.value = sessionState.value.copy(supportAlert = null)
+    }
+
+    fun uploadDiagnosticLogs() {
+        val alert = sessionState.value.supportAlert ?: return
+        if (alert.reportState == "uploading" || alert.reportState == "uploaded") return
+        val reporter = diagnosticLogReporter
+        val collector = diagnosticLogCollector
+        if (reporter == null || collector == null) {
+            setSupportReportState("failed", detail = "日志上传暂不可用，请联系客服")
+            return
+        }
+        setSupportReportState("uploading", detail = "正在读取本机日志…")
+        viewModelScope.launch {
+            try {
+                val (text, detail) = collector.collect()
+                val receipt = reporter.upload(text) { progress ->
+                    setSupportReportState("uploading", detail = progress)
+                }
+                setSupportReportState("uploaded", code = receipt.code, detail = detail)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                setSupportReportState("failed", detail = e.message ?: "日志上传失败，请重试")
+            }
+        }
+    }
+
+    private fun setSupportReportState(state: String, code: String = "", detail: String = "") {
+        sessionState.update { current ->
+            val alert = current.supportAlert ?: return@update current
+            current.copy(
+                supportAlert = alert.copy(
+                    reportState = state,
+                    reportCode = code,
+                    reportDetail = detail
+                )
+            )
+        }
     }
 
     private fun showSupportAlert(title: String, message: String, errorDetails: String? = null) {
@@ -1377,10 +1419,7 @@ class MainViewModel(
             _toastEvent.tryEmit(error)
             showSupportAlert(
                 title = "资料库同步失败",
-                message = if (throwable is com.lightningstudio.watchrss.phone.connection.bluetooth.WatchAccountSyncRequired ||
-                    throwable is com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneAccountSyncFailed ||
-                    throwable is com.lightningstudio.watchrss.phone.account.PhoneAccountTemporarilyUnavailable) error
-                    else "同步过程中断，请确认手表保持亮屏并重试。",
+                message = "出错了，请联系工作人员",
                 errorDetails = error
             )
         }

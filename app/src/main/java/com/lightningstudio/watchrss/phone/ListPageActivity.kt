@@ -111,7 +111,9 @@ class ListPageActivity : ComponentActivity() {
             (application as PhoneCompanionApplication).container.llmTokenUsageRepository,
             (application as PhoneCompanionApplication).container.usageTelemetry,
             (application as PhoneCompanionApplication).container.backupService,
-            (application as PhoneCompanionApplication).container.tipManager
+            (application as PhoneCompanionApplication).container.tipManager,
+            (application as PhoneCompanionApplication).container.diagnosticLogReporter,
+            (application as PhoneCompanionApplication).container.diagnosticLogCollector
         )
     }
     private val noteImportService by lazy {
@@ -225,6 +227,7 @@ class ListPageActivity : ComponentActivity() {
                     },
                     onDismissMessage = viewModel::clearMessage,
                     onDismissSupportAlert = viewModel::dismissSupportAlert,
+                    onUploadDiagnosticLogs = viewModel::uploadDiagnosticLogs,
                 )
 
                 // 全局对话框（与 MainActivity 共享同一套状态）
@@ -441,7 +444,8 @@ fun ListPageScreen(
     onImportArticle: () -> Unit,
     onImportFile: () -> Unit,
     onDismissMessage: () -> Unit,
-    onDismissSupportAlert: () -> Unit
+    onDismissSupportAlert: () -> Unit,
+    onUploadDiagnosticLogs: () -> Unit
 ) {
     val currentTab = pageType.toMainTab()
 
@@ -543,6 +547,10 @@ fun ListPageScreen(
                     title = alert.title,
                     message = alert.message,
                     errorDetails = alert.errorDetails,
+                    reportState = alert.reportState,
+                    reportCode = alert.reportCode,
+                    reportDetail = alert.reportDetail,
+                    onUploadDiagnosticLogs = onUploadDiagnosticLogs,
                     onDismiss = onDismissSupportAlert
                 )
             }

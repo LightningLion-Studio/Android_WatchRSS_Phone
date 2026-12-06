@@ -45,6 +45,8 @@ import com.lightningstudio.watchrss.phone.tips.TipCatalog
 import com.lightningstudio.watchrss.phone.tips.TipEventStore
 import com.lightningstudio.watchrss.phone.tips.TipManager
 import com.lightningstudio.watchrss.phone.tips.TipStateStore
+import com.lightningstudio.watchrss.phone.support.DiagnosticLogCollector
+import com.lightningstudio.watchrss.phone.support.DiagnosticLogReporter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -240,6 +242,14 @@ class PhoneCompanionContainer(context: Context) {
 
     val bluetoothDebugLog: BluetoothDebugLog by lazy {
         BluetoothDebugLog(appContext)
+    }
+
+    val diagnosticLogCollector: DiagnosticLogCollector by lazy {
+        DiagnosticLogCollector(this)
+    }
+
+    val diagnosticLogReporter: DiagnosticLogReporter by lazy {
+        DiagnosticLogReporter(appContext, accountEnvironment.backendBaseUrl)
     }
 
     val onboardingDraftStore: OnboardingDraftStore by lazy {

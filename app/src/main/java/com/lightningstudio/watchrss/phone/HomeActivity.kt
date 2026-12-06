@@ -90,7 +90,9 @@ class HomeActivity : ComponentActivity() {
             container.llmTokenUsageRepository,
             container.usageTelemetry,
             container.backupService,
-            container.tipManager
+            container.tipManager,
+            container.diagnosticLogReporter,
+            container.diagnosticLogCollector
         )
     }
 
@@ -298,6 +300,7 @@ class HomeActivity : ComponentActivity() {
                     onShowManualConflictOptions = viewModel::showManualConflictOptions,
                     onDismissMessage = viewModel::clearMessage,
                     onDismissSupportAlert = viewModel::dismissSupportAlert,
+                        onUploadDiagnosticLogs = viewModel::uploadDiagnosticLogs,
                     onImportFile = ::selectLocalFile,
                     tipSuppression = tipSuppression
                 )

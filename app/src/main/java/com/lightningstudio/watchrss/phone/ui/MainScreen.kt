@@ -372,6 +372,7 @@ fun MainScreen(
     onShowManualConflictOptions: () -> Unit,
     onDismissMessage: () -> Unit,
     onDismissSupportAlert: () -> Unit,
+    onUploadDiagnosticLogs: () -> Unit,
     tipSuppression: TipSuppressionState? = null,
     supportDestination: String? = null,
     onSupportDestinationConsumed: () -> Unit = {}
@@ -2247,6 +2248,10 @@ fun MainScreen(
             title = alert.title,
             message = alert.message,
             errorDetails = alert.errorDetails,
+            reportState = alert.reportState,
+            reportCode = alert.reportCode,
+            reportDetail = alert.reportDetail,
+            onUploadDiagnosticLogs = onUploadDiagnosticLogs,
             onDismiss = onDismissSupportAlert
         )
     }

@@ -92,7 +92,9 @@ class RssActivity : ComponentActivity() {
             (application as PhoneCompanionApplication).container.llmTokenUsageRepository,
             (application as PhoneCompanionApplication).container.usageTelemetry,
             (application as PhoneCompanionApplication).container.backupService,
-            (application as PhoneCompanionApplication).container.tipManager
+            (application as PhoneCompanionApplication).container.tipManager,
+            (application as PhoneCompanionApplication).container.diagnosticLogReporter,
+            (application as PhoneCompanionApplication).container.diagnosticLogCollector
         )
     }
     private val noteImportService by lazy {
@@ -202,6 +204,7 @@ class RssActivity : ComponentActivity() {
                     },
                     onDismissMessage = viewModel::clearMessage,
                     onDismissSupportAlert = viewModel::dismissSupportAlert,
+                    onUploadDiagnosticLogs = viewModel::uploadDiagnosticLogs,
                 )
                 uiState.txtChapterPrompt?.let { prompt ->
                     TxtChapterImportDialog(
@@ -313,7 +316,8 @@ fun RssScreen(
     onImportArticle: () -> Unit,
     onImportFile: () -> Unit,
     onDismissMessage: () -> Unit,
-    onDismissSupportAlert: () -> Unit
+    onDismissSupportAlert: () -> Unit,
+    onUploadDiagnosticLogs: () -> Unit
 ) {
     val backgroundColor = MaterialTheme.colorScheme.background
     val backdrop = rememberLayerBackdrop {
@@ -404,6 +408,10 @@ fun RssScreen(
                     title = alert.title,
                     message = alert.message,
                     errorDetails = alert.errorDetails,
+                    reportState = alert.reportState,
+                    reportCode = alert.reportCode,
+                    reportDetail = alert.reportDetail,
+                    onUploadDiagnosticLogs = onUploadDiagnosticLogs,
                     onDismiss = onDismissSupportAlert
                 )
             }

@@ -23,6 +23,7 @@ class SyncV3WorkflowTest {
 
     private fun http(respond: (Request) -> Pair<Int, JSONObject>) = SyncV3Http("https://example.invalid", "phone") { builder ->
         val request = builder.build()
+        assertEquals("1", request.header("X-WatchRSS-Sync-Revision"))
         assertEquals("3", request.header("X-WatchRSS-Sync-Capability"))
         assertEquals("phone", request.header("X-WatchRSS-Device-Id"))
         val (status, body) = respond(request)
@@ -235,6 +236,34 @@ class SyncV3WorkflowTest {
         assertEquals(1, store.adopts)
         assertEquals("13", store.cursor?.after)
         assertEquals(listOf("updates:after=4", "bootstrap:", "updates:after=12"), called)
+    }
+
+    @Test fun repeatedConflictsRetainExtensionsFromPreviousAttempts() = runBlocking {
+        val store = State()
+        var calls = 0
+        val client = http { request ->
+            val op = request.json().getJSONArray("ops").getJSONObject(0)
+            val result = JSONObject().put("opId", op.getString("opId"))
+            calls++
+            if (calls <= 2) {
+                val payload = JSONObject().put("folderId", "id").put("name", "remote").put("xx", calls)
+                if (calls == 1) payload.put("yy", JSONArray("[3,2,1]"))
+                val remote = codec.seal("folder", "id", 1, "1735689500000-0000-watch", payload)
+                    .put("revision", calls.toString()).put("deleted", false)
+                result.put("status", "conflict").put("currentVersion", calls.toString()).put("latestEntity", remote)
+            } else {
+                val sent = codec.open(op)
+                assertEquals("local", sent.getString("name"))
+                assertEquals(2, sent.getInt("xx"))
+                assertEquals("[3,2,1]", sent.getJSONArray("yy").toString())
+                result.put("status", "applied").put("newVersion", "3")
+            }
+            200 to JSONObject().put("results", JSONArray().put(result))
+        }
+        val local = JSONObject().put("folderId", "id").put("name", "local")
+        val entity = SyncV3Entity(SyncV3EntityKey("folder", "id"), "0", hlc, local)
+        SyncV3Engine(client, codec, store).submit(library, 1, SyncV3Intent(entity, "0"))
+        assertEquals(3, calls)
     }
 
     @Test fun missingConflictEntityResetsExpectedVersion() = runBlocking {

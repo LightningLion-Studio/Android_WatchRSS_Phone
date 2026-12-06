@@ -60,9 +60,20 @@ internal class SyncV3BlobReader(
     suspend fun wireChunk(library: String, manifest: Manifest, index: Int): ByteArray {
         val range = SyncV3BlobPacker.range(manifest.value, index)
         val segment = cached(range.cid)
-        val wire = if (segment != null && range.end < segment.size && v3Cid(segment) == range.cid) {
-            segment.copyOfRange(range.start, range.end + 1)
-        } else http.chunk(library, range)
+        val fromCache = segment != null && range.end < segment.size && v3Cid(segment) == range.cid
+        val wire = if (fromCache) {
+            segment!!.copyOfRange(range.start, range.end + 1)
+        } else {
+            try {
+                http.chunk(library, range)
+            } catch (error: SyncV3HttpError) {
+                if (error.code == "integrity_mismatch") {
+                    http.reportCorruptBestEffort(library, range.cid)
+                    corrupt()
+                }
+                throw error
+            }
+        }
         val actual = SyncV3BlobCodec.parseHeader(wire)
         val total = manifest.value.getLong("plainTotalBytes")
         val expectedSize = minOf(V3_BLOCK.toLong(), total - index.toLong() * V3_BLOCK).toInt()
@@ -71,7 +82,13 @@ internal class SyncV3BlobReader(
             actual.total != total || actual.plainLength != expectedSize ||
             actual.gzip != manifest.value.getBoolean("compressed") || actual.last != (index == manifest.count - 1) ||
             actual.encodedLength + V3_RECORD_OVERHEAD != wire.size
-        ) corrupt()
+        ) {
+            if (!fromCache) {
+                // Verify full segment bytes against its SHA-256 CID; report-corrupt triggers if corrupt.
+                runCatching { http.readBlob(library, range.cid) }
+            }
+            corrupt()
+        }
         return wire
     }
 

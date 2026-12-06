@@ -31,6 +31,7 @@ internal const val V3_OP_BATCH_BYTES = 480 * 1024
 internal const val V3_OP_BATCH_COUNT = 64
 internal const val V3_DIRECT_UPLOAD_CONCURRENCY = 4
 internal const val V3_DIRECT_URL_EARLY_EXPIRY_MILLIS = 60_000L
+internal const val V3_REPORT_CORRUPT_COOLDOWN_MS = 60_000L
 
 internal class SyncV3HttpError(val status: Int, val code: String, val details: JSONObject?, val retryMillis: Long?) :
     IllegalStateException(code) {
@@ -191,10 +192,12 @@ internal class SyncV3Http(
     private val directExecute: (suspend (Request) -> Response)? = null,
     private val downloadCache: SyncV3DownloadUrlCache = SyncV3DownloadUrlCache(),
     private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val onServerTime: (Long) -> Unit = {},
     private val execute: suspend (Request.Builder) -> Response
 ) {
     private val endpoint = baseUrl.trimEnd('/').toHttpUrl().newBuilder()
         .addPathSegments("functions/v1/sync/v3").build()
+    private val corruptReportAt = LinkedHashMap<String, Long>(32, 0.75f, true)
 
     @Volatile
     var blobTransport: SyncV3BlobTransport = SyncV3BlobTransport.DISABLED
@@ -205,6 +208,7 @@ internal class SyncV3Http(
         if (status.has("libraryId") && !status.isNull("libraryId")) {
             downloadCache.observeLibrary(status.optString("libraryId"))
         }
+        status.optLong("serverTimeMs", 0L).takeIf { it > 0L }?.let(onServerTime)
     }
 
     fun clearDownloadUrlCache() {
@@ -215,11 +219,13 @@ internal class SyncV3Http(
         Request.Builder().url(endpoint.newBuilder().addPathSegments(path).apply {
             query.forEach { (key, value) -> addQueryParameter(key, value) }
         }.build()).header("X-WatchRSS-Device-Id", device).header("X-WatchRSS-Sync-Capability", "3")
+            .header("X-WatchRSS-Sync-Revision", "1")
             .apply { library?.let { header("X-WatchRSS-Library-Id", it) } }
 
     private suspend fun <T> call(builder: Request.Builder, read: (Response) -> T): T =
         withContext(Dispatchers.IO) {
             execute(builder).use { response ->
+                response.headers.getInstant("Date")?.toEpochMilli()?.let(onServerTime)
                 if (!response.isSuccessful) {
                     val error = runCatching { JSONObject(response.peekBody(32 * 1024L).string()).getJSONObject("error") }.getOrNull()
                     val code = error?.optString("code")?.takeIf(String::isNotBlank)
@@ -230,7 +236,9 @@ internal class SyncV3Http(
                     if (code == "library_changed" || code == "device_revoked" || response.code == 401) {
                         downloadCache.clear()
                     }
-                    throw SyncV3HttpError(response.code, code, error?.optJSONObject("details"), retry)
+                    val details = error?.optJSONObject("details")
+                    details?.optLong("serverTimeMs", 0L)?.takeIf { it > 0L }?.let(onServerTime)
+                    throw SyncV3HttpError(response.code, code, details, retry)
                 }
                 read(response)
             }
@@ -664,6 +672,38 @@ internal class SyncV3Http(
                 ?: throw SyncV3Error("client_response_invalid")
         }
 
+    suspend fun reportCorruptBlob(library: String, cid: String): JSONObject? {
+        id(cid, 32)
+        val now = nowMillis()
+        val throttled = synchronized(corruptReportAt) {
+            val last = corruptReportAt[cid]
+            if (last != null && now - last < V3_REPORT_CORRUPT_COOLDOWN_MS) {
+                true
+            } else {
+                corruptReportAt[cid] = now
+                while (corruptReportAt.size > 128) {
+                    val oldest = corruptReportAt.keys.firstOrNull() ?: break
+                    corruptReportAt.remove(oldest)
+                }
+                false
+            }
+        }
+        if (throttled) return null
+        downloadCache.invalidate(cid)
+        return post("blobs/$cid/report-corrupt", JSONObject(), library)
+    }
+
+    internal suspend fun reportCorruptBestEffort(library: String, cid: String) {
+        try {
+            reportCorruptBlob(library, cid)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: SyncV3HttpError) {
+            if (error.code == "library_changed") throw error
+        } catch (_: Exception) {
+        }
+    }
+
     /**
      * Reads a full blob without requiring a prior `headBlob()` RTT when direct download is enabled
      * (`download-urls` returns `wireBytes` alongside the presigned URL or proxy mode).
@@ -675,16 +715,23 @@ internal class SyncV3Http(
                 is SyncV3DownloadUrlEntry.Direct -> {
                     val direct = directDownloadWithRetry(library, cid, entry.wireBytes, null, entry)
                     if (direct != null) {
-                        if (v3Cid(direct) != cid) throw SyncV3Error("client_chunk_corrupt")
-                        return direct
+                        if (v3Cid(direct) == cid) return direct
+                        downloadCache.invalidate(cid)
+                        val refreshed = resolveDownloadUrl(library, cid, forceRefresh = true)
+                        val retried = if (refreshed is SyncV3DownloadUrlEntry.Direct) {
+                            directDownloadWithRetry(library, cid, refreshed.wireBytes, null, refreshed)
+                        } else null
+                        if (retried != null && v3Cid(retried) == cid) return retried
+                        reportCorruptBestEffort(library, cid)
+                        throw SyncV3Error("client_chunk_corrupt")
                     }
-                    return proxyBlob(library, cid, entry.wireBytes)
+                    return proxyBlobWithCorruptCheck(library, cid, entry.wireBytes)
                 }
-                is SyncV3DownloadUrlEntry.Proxy -> return proxyBlob(library, cid, entry.wireBytes)
+                is SyncV3DownloadUrlEntry.Proxy -> return proxyBlobWithCorruptCheck(library, cid, entry.wireBytes)
                 null -> Unit
             }
         }
-        return proxyBlob(library, cid, headBlob(library, cid))
+        return proxyBlobWithCorruptCheck(library, cid, headBlob(library, cid))
     }
 
     suspend fun blob(library: String, cid: String, size: Int): ByteArray {
@@ -696,8 +743,15 @@ internal class SyncV3Http(
                     if (entry.wireBytes != size) throw SyncV3Error("client_response_invalid")
                     val direct = directDownloadWithRetry(library, cid, size, null, entry)
                     if (direct != null) {
-                        if (v3Cid(direct) != cid) throw SyncV3Error("client_chunk_corrupt")
-                        return direct
+                        if (v3Cid(direct) == cid) return direct
+                        downloadCache.invalidate(cid)
+                        val refreshed = resolveDownloadUrl(library, cid, forceRefresh = true)
+                        val retried = if (refreshed is SyncV3DownloadUrlEntry.Direct && refreshed.wireBytes == size) {
+                            directDownloadWithRetry(library, cid, size, null, refreshed)
+                        } else null
+                        if (retried != null && v3Cid(retried) == cid) return retried
+                        reportCorruptBestEffort(library, cid)
+                        throw SyncV3Error("client_chunk_corrupt")
                     }
                 }
                 is SyncV3DownloadUrlEntry.Proxy -> {
@@ -706,7 +760,7 @@ internal class SyncV3Http(
                 null -> Unit
             }
         }
-        return proxyBlob(library, cid, size)
+        return proxyBlobWithCorruptCheck(library, cid, size)
     }
 
     suspend fun chunk(library: String, range: SyncV3BlobPacker.Range): ByteArray {
@@ -729,10 +783,21 @@ internal class SyncV3Http(
         return proxyChunk(library, range)
     }
 
-    private suspend fun proxyBlob(library: String, cid: String, size: Int): ByteArray =
-        bytes("blobs/${id(cid, 32)}", library, size).also {
-            if (v3Cid(it) != cid) throw SyncV3Error("client_chunk_corrupt")
+    private suspend fun proxyBlobWithCorruptCheck(
+        library: String,
+        cid: String,
+        size: Int,
+        alreadyRetried: Boolean = false
+    ): ByteArray {
+        val first = bytes("blobs/${id(cid, 32)}", library, size)
+        if (v3Cid(first) == cid) return first
+        if (!alreadyRetried) {
+            val second = bytes("blobs/$cid", library, size)
+            if (v3Cid(second) == cid) return second
         }
+        reportCorruptBestEffort(library, cid)
+        throw SyncV3Error("client_chunk_corrupt")
+    }
 
     private suspend fun proxyChunk(library: String, range: SyncV3BlobPacker.Range): ByteArray =
         bytes("blobs/${id(range.cid, 32)}", library, range.end - range.start + 1, range)

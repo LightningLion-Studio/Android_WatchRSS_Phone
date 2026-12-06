@@ -134,7 +134,7 @@ class SyncV3PhoneRoomTest {
                 .put("legacyBody", JSONObject().put("carrierId", "f".repeat(32)))),
             row("channel", "channel", JSONObject().put("url", feed).put("title", "Feed")),
             row("folder", "folder", JSONObject().put("folderId", "folder").put("name", "Folder"))
-        ), union = false)
+        ).onEach { it.payload.put("future", JSONArray("[1,null,3]")) }, union = false)
 
         assertEquals("Book", JSONObject(db.v3Rows("SELECT stateJson FROM imported_books").single().getString("stateJson")).getString("title"))
         assertEquals(99_999, db.v3Rows("SELECT chapterIndex FROM imported_book_reading").single().getInt("chapterIndex"))
@@ -142,6 +142,17 @@ class SyncV3PhoneRoomTest {
         assertTrue(db.v3Rows("SELECT favoriteSaved FROM phone_articles").single().flag("favoriteSaved"))
         assertEquals(text, db.v3Rows("SELECT markdown FROM notes").single().getString("markdown"))
         assertTrue(store.pending().isEmpty())
+
+        // TV-22: Rebuild all seven types from Room, including a book whose package changed.
+        db.execSQL("UPDATE imported_books SET packageSha256=?,packageBytes=100", arrayOf("b".repeat(64)))
+        val captured = SyncV3RoomModel(room, keys, "phone").capture(store.entities().associateBy { it.key })
+        assertEquals(setOf("book", "book_progress", "channel", "channel_cursor", "folder", "note", "bookmark"),
+            captured.map { it.entity.key.type }.toSet())
+        for (intent in captured) {
+            assertEquals(intent.entity.key.type, "[1,null,3]", intent.entity.payload.getJSONArray("future").toString())
+        }
+        assertFalse(captured.single { it.entity.key.type == "book" }.entity.payload.has("legacyBody"))
+        db.execSQL("UPDATE imported_books SET packageSha256='',packageBytes=0")
 
         val gone = JSONObject().put("deleted", true)
         store.apply("library", "2", listOf(

@@ -252,6 +252,16 @@ class PhoneCompanionContainer(context: Context) {
 
     val appStorageManager: AppStorageManager by lazy { AppStorageManager(appContext) }
 
+    suspend fun compactStorageDatabase(): Long = appStorageManager.compactDatabase(
+        database = database.openHelper.writableDatabase,
+        cleanRetiredCloudCache = {
+            if (accountRepository.hasUsableSession) cloudSyncService.cleanRetiredLegacyCache() else 0L
+        },
+        prepareBeforeCompact = {
+            repository.pruneRssArticlesToByteLimit()
+        }
+    )
+
     val readerPresetRepository: ReaderPresetRepository by lazy {
         ReaderPresetRepository(
             context = appContext,
@@ -330,7 +340,11 @@ class PhoneCompanionContainer(context: Context) {
             books = bookStore,
             bleDomains = bleDomains,
             articleProvenance = com.lightningstudio.watchrss.phone.data.repo.ArticleProvenanceStore(database)
-        )
+        ).also { repo ->
+            appScope.launch(Dispatchers.IO) {
+                runCatching { repo.pruneRssArticlesToByteLimit() }
+            }
+        }
     }
 
     val noteRepository: NoteRepository by lazy {

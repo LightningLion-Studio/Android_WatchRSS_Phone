@@ -536,6 +536,54 @@ interface PhoneArticleDao {
     @Upsert
     suspend fun upsertAll(articles: List<PhoneArticleEntity>)
 
+    @Query(
+        """
+        SELECT articleId,
+               CASE WHEN substr(contentText, 1, length(:markerPrefix)) = :markerPrefix THEN contentText ELSE NULL END AS contentTextMarker,
+               CASE WHEN contentHtml IS NOT NULL AND substr(contentHtml, 1, length(:markerPrefix)) = :markerPrefix THEN contentHtml ELSE NULL END AS contentHtmlMarker,
+               (
+                   length(CAST(articleId AS BLOB)) +
+                   length(CAST(url AS BLOB)) +
+                   length(CAST(title AS BLOB)) +
+                   length(CAST(siteName AS BLOB)) +
+                   length(CAST(excerpt AS BLOB)) +
+                   length(CAST(contentText AS BLOB)) +
+                   COALESCE(length(CAST(contentHtml AS BLOB)), 0) +
+                   COALESCE(length(CAST(imageUrl AS BLOB)), 0) +
+                   length(CAST(syncChunkHashesJson AS BLOB)) +
+                   256
+               ) AS inlineBytes
+        FROM phone_articles
+        WHERE deleted = 0
+          AND rssSourceUrl IS NOT NULL
+          AND trim(rssSourceUrl) != ''
+          AND independentSaved = 0
+          AND favoriteSaved = 0
+          AND watchLaterSaved = 0
+          AND lower(trim(url)) NOT LIKE 'https://watchrss.local/import-content%'
+          AND lower(trim(url)) NOT LIKE 'https://watchrss.local/import-epub%'
+          AND lower(trim(url)) NOT LIKE 'https://watchrss.local/import-txt-novel%'
+          AND lower(trim(url)) NOT LIKE 'watchrss://import/online-v1/%'
+          AND lower(trim(rssSourceUrl)) NOT LIKE 'https://watchrss.local/import-content%'
+          AND lower(trim(rssSourceUrl)) NOT LIKE 'https://watchrss.local/import-epub%'
+          AND lower(trim(rssSourceUrl)) NOT LIKE 'https://watchrss.local/import-txt-novel%'
+          AND lower(trim(rssSourceUrl)) NOT LIKE 'watchrss://import/online-v1/%'
+          AND NOT EXISTS (
+              SELECT 1 FROM imported_book_chapters c
+              WHERE c.articleId = phone_articles.articleId
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM article_register_provenance p
+              WHERE p.articleId = phone_articles.articleId
+                AND (p.raw != '' OR p.pending IS NOT NULL)
+          )
+        ORDER BY COALESCE(NULLIF(updatedAt, 0), importedAt) DESC, importedAt DESC, articleId DESC
+        """
+    )
+    suspend fun getRssRetentionCandidates(
+        markerPrefix: String = ARTICLE_CONTENT_MARKER_PREFIX
+    ): List<RssRetentionCandidate>
+
     @Query("DELETE FROM phone_articles WHERE rssSourceUrl = :rssSourceUrl")
     suspend fun deleteByRssSourceUrl(rssSourceUrl: String)
 
@@ -545,6 +593,13 @@ interface PhoneArticleDao {
     @Query("DELETE FROM phone_articles")
     suspend fun deleteAll()
 }
+
+data class RssRetentionCandidate(
+    val articleId: String,
+    val contentTextMarker: String?,
+    val contentHtmlMarker: String?,
+    val inlineBytes: Long
+)
 
 /**
  * Read at most 64 KiB per window, then decode the complete UTF-8 byte sequence.

@@ -1572,6 +1572,732 @@
           "recordB64u": "V1JDMwMCAwAAAAABAAAAAAAAABEAAAAoKvNrQebo6OIORt9svxy34sfKHgTCF41r8RhrVtj8XGQAAAAAAAAAESaSF_qBQmSEcp5AXamqYL9twFwqz5LILXtpODbRf7Oovpn8gJNW2c_EFAQQUmECsGrtpoAGdebP"
         }
       }
+    },
+    {
+      "id": "TV-21",
+      "category": "unknown_field_roundtrip",
+      "input": {
+        "accountId": "11111111-2222-4333-8444-555555555555",
+        "keyVersion": 1,
+        "plane": "meta",
+        "opId": "f1234567-0000-4000-8000-123456789021",
+        "entityType": "folder",
+        "entityId": "fd-01",
+        "hlc": "1735689600000-0000-dev_phone_01",
+        "saltB64u": "ICEiIyQlJicoKSorLC0uLw",
+        "nonceB64u": "MDEyMzQ1Njc4OTo7",
+        "payload": {
+          "createdAtMs": 1735689600000,
+          "deleted": false,
+          "deletedAtMs": 0,
+          "folderId": "fd-01",
+          "name": "读书笔记",
+          "sortOrder": 3,
+          "updatedAtMs": 1735689800000,
+          "futureInt": 9007199254740991,
+          "futureText": "扩展",
+          "futureNull": null,
+          "futureObject": {
+            "a": true
+          },
+          "futureList": [
+            3,
+            1,
+            null
+          ]
+        }
+      },
+      "expected": {
+        "opKeyHex": "804d02550a7bfb785da213a9ced64de779cc5b1eeb3e7a8defc9b03a493eedf9",
+        "aadSha256Hex": "766a8bb02eba0a888c46ba8a4654ed4d6d1fd7551d5e277080732fc426aed193",
+        "canonicalPlainUtf8": "{\"createdAtMs\":1735689600000,\"deleted\":false,\"deletedAtMs\":0,\"folderId\":\"fd-01\",\"futureInt\":9007199254740991,\"futureList\":[3,1,null],\"futureNull\":null,\"futureObject\":{\"a\":true},\"futureText\":\"扩展\",\"name\":\"读书笔记\",\"sortOrder\":3,\"updatedAtMs\":1735689800000}",
+        "ciphertextB64u": "Nq8TGaZB0C7e5sU9eIzglBnczVwgfkuRulRPNT2ZqQ1vUpcPeihwEjxuHHYtvLRas1gisz6Vvf6TVtzWNHHgAa0686AcTkfFEoicHBtE1ejbqK4CM5XJg1DIhulTpKlByLUKN3fwxehGxp7EGKsDozEbfD3ALk4yrGw3rUskAEnLEgzKZF1UXHFtqEeGwCEBDVS61WzMoht5DhFcdEQdJ3Hnt9puzznse-OcBqs4LNqDMXNaDaC2BnacjLQ0jCDYDQJ3m5X7WBwYDlROVRhr52CO47lIahh2-Sa4JBksWhkjalgLYP6MOtupP-9bpcGmMDGNB3XrQI7MuD2xOteaQyr1qzjfMmBqMFJix9km04AMKx7rdCfv"
+      }
+    },
+    {
+      "id": "TV-22",
+      "category": "unknown_field_edit_overlay",
+      "input": {
+        "cases": [
+          {
+            "entityType": "book",
+            "remote": {
+              "bookId": "item-1",
+              "title": "old",
+              "futureInt": 9007199254740991,
+              "futureText": "扩展",
+              "futureNull": null,
+              "futureObject": {
+                "a": true
+              },
+              "futureList": [
+                3,
+                1,
+                null
+              ]
+            },
+            "next": {
+              "bookId": "item-1",
+              "title": "new"
+            }
+          },
+          {
+            "entityType": "channel",
+            "remote": {
+              "channelId": "item-1",
+              "title": "old",
+              "futureInt": 9007199254740991,
+              "futureText": "扩展",
+              "futureNull": null,
+              "futureObject": {
+                "a": true
+              },
+              "futureList": [
+                3,
+                1,
+                null
+              ]
+            },
+            "next": {
+              "channelId": "item-1",
+              "title": "new"
+            }
+          },
+          {
+            "entityType": "folder",
+            "remote": {
+              "folderId": "item-1",
+              "name": "old",
+              "futureInt": 9007199254740991,
+              "futureText": "扩展",
+              "futureNull": null,
+              "futureObject": {
+                "a": true
+              },
+              "futureList": [
+                3,
+                1,
+                null
+              ]
+            },
+            "next": {
+              "folderId": "item-1",
+              "name": "new"
+            }
+          },
+          {
+            "entityType": "note",
+            "remote": {
+              "noteId": "item-1",
+              "title": "old",
+              "futureInt": 9007199254740991,
+              "futureText": "扩展",
+              "futureNull": null,
+              "futureObject": {
+                "a": true
+              },
+              "futureList": [
+                3,
+                1,
+                null
+              ]
+            },
+            "next": {
+              "noteId": "item-1",
+              "title": "new"
+            }
+          },
+          {
+            "entityType": "bookmark",
+            "remote": {
+              "bookmarkId": "item-1",
+              "highlights": [],
+              "futureInt": 9007199254740991,
+              "futureText": "扩展",
+              "futureNull": null,
+              "futureObject": {
+                "a": true
+              },
+              "futureList": [
+                3,
+                1,
+                null
+              ]
+            },
+            "next": {
+              "bookmarkId": "item-1",
+              "highlights": [
+                {
+                  "id": "h1"
+                }
+              ]
+            }
+          },
+          {
+            "entityType": "channel_cursor",
+            "remote": {
+              "channelId": "item-1",
+              "readCursorTimeMs": 100,
+              "futureInt": 9007199254740991,
+              "futureText": "扩展",
+              "futureNull": null,
+              "futureObject": {
+                "a": true
+              },
+              "futureList": [
+                3,
+                1,
+                null
+              ]
+            },
+            "next": {
+              "channelId": "item-1",
+              "readCursorTimeMs": 200
+            }
+          },
+          {
+            "entityType": "book_progress",
+            "remote": {
+              "bookId": "item-1",
+              "currentOrdinal": 1,
+              "futureInt": 9007199254740991,
+              "futureText": "扩展",
+              "futureNull": null,
+              "futureObject": {
+                "a": true
+              },
+              "futureList": [
+                3,
+                1,
+                null
+              ]
+            },
+            "next": {
+              "bookId": "item-1",
+              "currentOrdinal": 2
+            }
+          }
+        ]
+      },
+      "expected": {
+        "canonical": [
+          "{\"bookId\":\"item-1\",\"futureInt\":9007199254740991,\"futureList\":[3,1,null],\"futureNull\":null,\"futureObject\":{\"a\":true},\"futureText\":\"扩展\",\"title\":\"new\"}",
+          "{\"channelId\":\"item-1\",\"futureInt\":9007199254740991,\"futureList\":[3,1,null],\"futureNull\":null,\"futureObject\":{\"a\":true},\"futureText\":\"扩展\",\"title\":\"new\"}",
+          "{\"folderId\":\"item-1\",\"futureInt\":9007199254740991,\"futureList\":[3,1,null],\"futureNull\":null,\"futureObject\":{\"a\":true},\"futureText\":\"扩展\",\"name\":\"new\"}",
+          "{\"futureInt\":9007199254740991,\"futureList\":[3,1,null],\"futureNull\":null,\"futureObject\":{\"a\":true},\"futureText\":\"扩展\",\"noteId\":\"item-1\",\"title\":\"new\"}",
+          "{\"bookmarkId\":\"item-1\",\"futureInt\":9007199254740991,\"futureList\":[3,1,null],\"futureNull\":null,\"futureObject\":{\"a\":true},\"futureText\":\"扩展\",\"highlights\":[{\"id\":\"h1\"}]}",
+          "{\"channelId\":\"item-1\",\"futureInt\":9007199254740991,\"futureList\":[3,1,null],\"futureNull\":null,\"futureObject\":{\"a\":true},\"futureText\":\"扩展\",\"readCursorTimeMs\":200}",
+          "{\"bookId\":\"item-1\",\"currentOrdinal\":2,\"futureInt\":9007199254740991,\"futureList\":[3,1,null],\"futureNull\":null,\"futureObject\":{\"a\":true},\"futureText\":\"扩展\"}"
+        ]
+      }
+    },
+    {
+      "id": "TV-23",
+      "category": "unknown_field_conflict_merge",
+      "input": {
+        "cases": [
+          {
+            "entityType": "folder",
+            "local": {
+              "folderId": "fd",
+              "name": "local",
+              "x": 1,
+              "y": 1
+            },
+            "remote": {
+              "folderId": "fd",
+              "name": "remote",
+              "x": 2,
+              "z": 3
+            },
+            "localHlc": "1735689601000-0000-mini",
+            "remoteHlc": "1735689600000-0000-phone"
+          },
+          {
+            "entityType": "folder",
+            "local": {
+              "folderId": "fd",
+              "name": "local",
+              "x": 1,
+              "y": 1
+            },
+            "remote": {
+              "folderId": "fd",
+              "name": "remote",
+              "x": 2,
+              "z": 3
+            },
+            "localHlc": "1735689600000-0000-phone",
+            "remoteHlc": "1735689601000-0000-mini"
+          },
+          {
+            "entityType": "bookmark",
+            "local": {
+              "bookmarkId": "bm",
+              "highlights": [],
+              "deletedHighlightIds": [],
+              "x": 1,
+              "y": 1
+            },
+            "remote": {
+              "bookmarkId": "bm",
+              "highlights": [],
+              "deletedHighlightIds": [],
+              "x": 2,
+              "z": 3
+            },
+            "localHlc": "1735689600000-0000-phone",
+            "remoteHlc": "1735689601000-0000-mini"
+          },
+          {
+            "entityType": "book_progress",
+            "local": {
+              "bookId": "book-0001",
+              "currentOffsetBytes": 0,
+              "currentOrdinal": 2,
+              "currentProgressMicros": 0,
+              "cursorHlc": "1735689601000-0000-mini",
+              "deletedOrdinals": [],
+              "extraRead": [],
+              "ordinalStamps": {},
+              "readMaxHlc": "1735689600000-0000-dev_phone_01",
+              "readMaxOrdinal": 0,
+              "starredOrdinals": [],
+              "unreadExceptions": [],
+              "x": 1,
+              "y": 1
+            },
+            "remote": {
+              "bookId": "book-0001",
+              "currentOffsetBytes": 0,
+              "currentOrdinal": 0,
+              "currentProgressMicros": 0,
+              "cursorHlc": "1735689600000-0000-dev_phone_01",
+              "deletedOrdinals": [],
+              "extraRead": [],
+              "ordinalStamps": {},
+              "readMaxHlc": "1735689600000-0000-dev_phone_01",
+              "readMaxOrdinal": 0,
+              "starredOrdinals": [],
+              "unreadExceptions": [],
+              "x": 2,
+              "z": 3
+            },
+            "localHlc": "1735689601000-0000-mini",
+            "remoteHlc": "1735689600000-0000-phone"
+          },
+          {
+            "entityType": "channel_cursor",
+            "local": {
+              "channelId": "channel-vectors",
+              "readCursorTimeMs": 100,
+              "readCursorHlc": "1735689600000-0000-phone",
+              "privateHistoryHeadCid": null,
+              "unreadExceptionItemIds": [],
+              "extraReadItemIds": [],
+              "itemStamps": {},
+              "x": 1,
+              "y": 1
+            },
+            "remote": {
+              "channelId": "channel-vectors",
+              "readCursorTimeMs": 200,
+              "readCursorHlc": "1735689601000-0000-mini",
+              "privateHistoryHeadCid": null,
+              "unreadExceptionItemIds": [],
+              "extraReadItemIds": [],
+              "itemStamps": {},
+              "x": 2,
+              "z": 3
+            },
+            "localHlc": "1735689600000-0000-phone",
+            "remoteHlc": "1735689601000-0000-mini"
+          },
+          {
+            "entityType": "note",
+            "local": {
+              "noteId": "note-9f2c",
+              "title": "Local",
+              "contentSha256": "86eaa4036c6971f1659e979cf6848ba7c3fea61904ff59c3f099e1f4ce057b3b",
+              "bodyManifestCid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "folderId": null,
+              "pinned": false,
+              "x": 1,
+              "y": 1
+            },
+            "remote": {
+              "noteId": "note-9f2c",
+              "deleted": true,
+              "x": 2,
+              "z": 3
+            },
+            "localHlc": "1735689600000-0000-phone",
+            "remoteHlc": "1735689601000-0000-mini"
+          }
+        ],
+        "copyId": "note-9f2c-copy"
+      },
+      "expected": {
+        "payloads": [
+          {
+            "folderId": "fd",
+            "name": "local",
+            "x": 2,
+            "y": 1,
+            "z": 3
+          },
+          {
+            "folderId": "fd",
+            "name": "remote",
+            "x": 2,
+            "z": 3,
+            "y": 1
+          },
+          {
+            "bookmarkId": "bm",
+            "highlights": [],
+            "deletedHighlightIds": [],
+            "x": 2,
+            "z": 3,
+            "y": 1
+          },
+          {
+            "bookId": "book-0001",
+            "currentOffsetBytes": 0,
+            "currentOrdinal": 2,
+            "currentProgressMicros": 0,
+            "cursorHlc": "1735689601000-0000-mini",
+            "deletedOrdinals": [],
+            "extraRead": [],
+            "ordinalStamps": {},
+            "readMaxHlc": "1735689600000-0000-dev_phone_01",
+            "readMaxOrdinal": 0,
+            "starredOrdinals": [],
+            "unreadExceptions": [],
+            "x": 2,
+            "y": 1,
+            "z": 3
+          },
+          {
+            "channelId": "channel-vectors",
+            "readCursorTimeMs": 200,
+            "readCursorHlc": "1735689601000-0000-mini",
+            "privateHistoryHeadCid": null,
+            "unreadExceptionItemIds": [],
+            "extraReadItemIds": [],
+            "itemStamps": {},
+            "x": 2,
+            "z": 3,
+            "y": 1
+          },
+          {
+            "noteId": "note-9f2c-copy",
+            "title": "Local",
+            "contentSha256": "86eaa4036c6971f1659e979cf6848ba7c3fea61904ff59c3f099e1f4ce057b3b",
+            "bodyManifestCid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "folderId": null,
+            "pinned": false,
+            "x": 1,
+            "y": 1,
+            "conflictOfNoteId": "note-9f2c",
+            "deleted": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "TV-24",
+      "category": "tombstone_drops_unknown",
+      "input": {
+        "entityType": "note",
+        "payload": {
+          "noteId": "note-1",
+          "folderId": "fd",
+          "title": "discard",
+          "futureInt": 9007199254740991,
+          "futureText": "扩展",
+          "futureNull": null,
+          "futureObject": {
+            "a": true
+          },
+          "futureList": [
+            3,
+            1,
+            null
+          ],
+          "deleted": true
+        },
+        "hlc": "1735689600000-0000-phone"
+      },
+      "expected": {
+        "canonical": "{\"deleted\":true,\"deletedAtMs\":1735689600000,\"folderId\":\"fd\",\"noteId\":\"note-1\"}"
+      }
+    },
+    {
+      "id": "TV-25",
+      "category": "unknown_entity_type_skip",
+      "input": {
+        "updates": {
+          "libraryId": "11111111-0000-4000-8000-000000000001",
+          "headSeq": "9",
+          "retentionFloor": "1",
+          "hasMore": false,
+          "ops": [
+            {
+              "entityType": "folder",
+              "entityId": "fd-01",
+              "opId": "f1234567-0000-4000-8000-123456789021",
+              "revision": "1",
+              "lastSeq": "1",
+              "hlc": "1735689600000-0000-dev_phone_01",
+              "authorDeviceId": "dev_phone_01",
+              "keyVersion": 1,
+              "salt": "ICEiIyQlJicoKSorLC0uLw",
+              "nonce": "MDEyMzQ1Njc4OTo7",
+              "ciphertext": "Nq8TGaZB0C7e5sU9eIzglBnczVwgfkuRulRPNT2ZqQ1vUpcPeihwEjxuHHYtvLRas1gisz6Vvf6TVtzWNHHgAa0686AcTkfFEoicHBtE1ejbqK4CM5XJg1DIhulTpKlByLUKN3fwxehGxp7EGKsDozEbfD3ALk4yrGw3rUskAEnLEgzKZF1UXHFtqEeGwCEBDVS61WzMoht5DhFcdEQdJ3Hnt9puzznse-OcBqs4LNqDMXNaDaC2BnacjLQ0jCDYDQJ3m5X7WBwYDlROVRhr52CO47lIahh2-Sa4JBksWhkjalgLYP6MOtupP-9bpcGmMDGNB3XrQI7MuD2xOteaQyr1qzjfMmBqMFJix9km04AMKx7rdCfv",
+              "deleted": false,
+              "seq": "1"
+            },
+            {
+              "entityType": "future_note",
+              "entityId": "future-1",
+              "opId": "f1234567-0000-4000-8000-123456789026",
+              "revision": "1",
+              "lastSeq": "2",
+              "hlc": "1735689600000-0000-dev_phone_01",
+              "authorDeviceId": "dev_phone_01",
+              "keyVersion": 1,
+              "salt": "ICEiIyQlJicoKSorLC0uLw",
+              "nonce": "MDEyMzQ1Njc4OTo7",
+              "ciphertext": "hMVXQWDq64VaXkmhcxfFc0dLmzHa8jvoR3fxVqvyYyqk",
+              "deleted": false,
+              "seq": "2"
+            },
+            {
+              "entityType": "future_note",
+              "entityId": "future-2",
+              "opId": "f1234567-0000-4000-8000-123456789027",
+              "revision": "1",
+              "lastSeq": "3",
+              "hlc": "1735689600000-0000-dev_phone_01",
+              "authorDeviceId": "dev_phone_01",
+              "keyVersion": 1,
+              "salt": "ICEiIyQlJicoKSorLC0uLw",
+              "nonce": "MDEyMzQ1Njc4OTo7",
+              "ciphertext": "E5z3Xi3VwLtuPFA1wm9GetQF5cgE9wEM7oWf6h5AUcs",
+              "deleted": true,
+              "seq": "3"
+            },
+            {
+              "entityType": "book_progress",
+              "entityId": "book-0001",
+              "opId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+              "revision": "1",
+              "lastSeq": "4",
+              "hlc": "1735689600000-0000-dev_phone_01",
+              "authorDeviceId": "dev_phone_01",
+              "keyVersion": 1,
+              "salt": "ICEiIyQlJicoKSorLC0uLw",
+              "nonce": "MDEyMzQ1Njc4OTo7",
+              "ciphertext": "Q17ExZEN6OnBxg5skV8O1EsGChrK7j3TeyrdaQXMxFv1nAy1abN9vrEyZ0nM_kbH-lINA6_6RZey7GPQuupBxULvRslBIpw1dVgYSvgM6WwLqKadeNTyCByFFtyIQXyII5P8tZHu6cBZJVouRgsThv0jJ04xotk6mmFHGuWrxiEXWdV5OqxuzRSR-JLRZOoAQWt6akmDtucW2QHpYGPgx7rwlxe50k7ovY6emYX4uXxsDP445K7DRzQebw4k4sTAQX1RjY8X_ZuqRv3_0Zo84FW-k9oj8dXRhdXBZ3uJqPTwnTC_CoAWtjbdbh-mBgePJtHrfV8qNO3MRzZ9OYbjZw3HgXhRZEI9_XczeXKBTI0Yeog6hb5WpwGb45Tkwkg7vb6BDTkWE2oz1lpvV6MWs-20lflDSJRD8wwdhQ",
+              "deleted": false,
+              "seq": "4"
+            }
+          ],
+          "nextAfter": "9"
+        },
+        "bootstrap": {
+          "libraryId": "11111111-0000-4000-8000-000000000001",
+          "headSeq": "9",
+          "retentionFloor": "1",
+          "hasMore": false,
+          "entities": [
+            {
+              "entityType": "folder",
+              "entityId": "fd-01",
+              "opId": "f1234567-0000-4000-8000-123456789021",
+              "revision": "1",
+              "lastSeq": "1",
+              "hlc": "1735689600000-0000-dev_phone_01",
+              "authorDeviceId": "dev_phone_01",
+              "keyVersion": 1,
+              "salt": "ICEiIyQlJicoKSorLC0uLw",
+              "nonce": "MDEyMzQ1Njc4OTo7",
+              "ciphertext": "Nq8TGaZB0C7e5sU9eIzglBnczVwgfkuRulRPNT2ZqQ1vUpcPeihwEjxuHHYtvLRas1gisz6Vvf6TVtzWNHHgAa0686AcTkfFEoicHBtE1ejbqK4CM5XJg1DIhulTpKlByLUKN3fwxehGxp7EGKsDozEbfD3ALk4yrGw3rUskAEnLEgzKZF1UXHFtqEeGwCEBDVS61WzMoht5DhFcdEQdJ3Hnt9puzznse-OcBqs4LNqDMXNaDaC2BnacjLQ0jCDYDQJ3m5X7WBwYDlROVRhr52CO47lIahh2-Sa4JBksWhkjalgLYP6MOtupP-9bpcGmMDGNB3XrQI7MuD2xOteaQyr1qzjfMmBqMFJix9km04AMKx7rdCfv",
+              "deleted": false
+            },
+            {
+              "entityType": "future_note",
+              "entityId": "future-1",
+              "opId": "f1234567-0000-4000-8000-123456789026",
+              "revision": "1",
+              "lastSeq": "2",
+              "hlc": "1735689600000-0000-dev_phone_01",
+              "authorDeviceId": "dev_phone_01",
+              "keyVersion": 1,
+              "salt": "ICEiIyQlJicoKSorLC0uLw",
+              "nonce": "MDEyMzQ1Njc4OTo7",
+              "ciphertext": "hMVXQWDq64VaXkmhcxfFc0dLmzHa8jvoR3fxVqvyYyqk",
+              "deleted": false
+            },
+            {
+              "entityType": "future_note",
+              "entityId": "future-2",
+              "opId": "f1234567-0000-4000-8000-123456789027",
+              "revision": "1",
+              "lastSeq": "3",
+              "hlc": "1735689600000-0000-dev_phone_01",
+              "authorDeviceId": "dev_phone_01",
+              "keyVersion": 1,
+              "salt": "ICEiIyQlJicoKSorLC0uLw",
+              "nonce": "MDEyMzQ1Njc4OTo7",
+              "ciphertext": "E5z3Xi3VwLtuPFA1wm9GetQF5cgE9wEM7oWf6h5AUcs",
+              "deleted": true
+            },
+            {
+              "entityType": "book_progress",
+              "entityId": "book-0001",
+              "opId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+              "revision": "1",
+              "lastSeq": "4",
+              "hlc": "1735689600000-0000-dev_phone_01",
+              "authorDeviceId": "dev_phone_01",
+              "keyVersion": 1,
+              "salt": "ICEiIyQlJicoKSorLC0uLw",
+              "nonce": "MDEyMzQ1Njc4OTo7",
+              "ciphertext": "Q17ExZEN6OnBxg5skV8O1EsGChrK7j3TeyrdaQXMxFv1nAy1abN9vrEyZ0nM_kbH-lINA6_6RZey7GPQuupBxULvRslBIpw1dVgYSvgM6WwLqKadeNTyCByFFtyIQXyII5P8tZHu6cBZJVouRgsThv0jJ04xotk6mmFHGuWrxiEXWdV5OqxuzRSR-JLRZOoAQWt6akmDtucW2QHpYGPgx7rwlxe50k7ovY6emYX4uXxsDP445K7DRzQebw4k4sTAQX1RjY8X_ZuqRv3_0Zo84FW-k9oj8dXRhdXBZ3uJqPTwnTC_CoAWtjbdbh-mBgePJtHrfV8qNO3MRzZ9OYbjZw3HgXhRZEI9_XczeXKBTI0Yeog6hb5WpwGb45Tkwkg7vb6BDTkWE2oz1lpvV6MWs-20lflDSJRD8wwdhQ",
+              "deleted": false
+            }
+          ],
+          "snapshotSeq": "9",
+          "activeKeyVersion": 1,
+          "nextCursor": null
+        }
+      },
+      "expected": {
+        "applied": [
+          "fd-01",
+          "book-0001"
+        ],
+        "quarantined": 0,
+        "generatedOps": 0,
+        "cursor": "9"
+      }
+    },
+    {
+      "id": "TV-26",
+      "category": "status_additive",
+      "input": {
+        "cases": [
+          {
+            "protocolVersion": 3,
+            "accountId": "11111111-2222-4333-8444-555555555555",
+            "libraryId": "11111111-0000-4000-8000-000000000001",
+            "headSeq": "9",
+            "retentionFloor": "1",
+            "activeKeyVersion": 1,
+            "writable": true,
+            "serverTimeMs": 1735689600000,
+            "quota": {
+              "usedBytes": 0,
+              "quotaBytes": 1048576
+            },
+            "migrationState": "v2_retired",
+            "migration": {
+              "adoptMode": "prune",
+              "driverPlatform": null,
+              "legacyRefs": 0,
+              "retryAfterMillis": null
+            },
+            "keyRotationRecommended": false,
+            "blobTransport": {
+              "directUpload": false,
+              "directDownload": false,
+              "maxIntentBatch": 32,
+              "maxDownloadBatch": 64,
+              "presignTtlSeconds": 300,
+              "futureMode": true
+            },
+            "protocol": {
+              "rev": 1,
+              "minClientRev": 0,
+              "features": [
+                "et.xyz"
+              ],
+              "fleetMinRev": 0,
+              "fleetFeatures": []
+            },
+            "futureField": 123
+          },
+          {
+            "protocolVersion": 3,
+            "accountId": "11111111-2222-4333-8444-555555555555",
+            "libraryId": "11111111-0000-4000-8000-000000000001",
+            "headSeq": "9",
+            "retentionFloor": "1",
+            "activeKeyVersion": 1,
+            "writable": true,
+            "serverTimeMs": 1735689600000,
+            "quota": {
+              "usedBytes": 0,
+              "quotaBytes": 1048576
+            },
+            "migrationState": "v2_retired",
+            "migration": {
+              "adoptMode": "prune",
+              "driverPlatform": null,
+              "legacyRefs": 0,
+              "retryAfterMillis": null
+            },
+            "keyRotationRecommended": false,
+            "blobTransport": {
+              "directUpload": false,
+              "directDownload": false,
+              "maxIntentBatch": 32,
+              "maxDownloadBatch": 64,
+              "presignTtlSeconds": 300
+            }
+          }
+        ]
+      },
+      "expected": {
+        "protocols": [
+          {
+            "rev": 1,
+            "features": [
+              "et.xyz"
+            ]
+          },
+          {
+            "rev": 0,
+            "features": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "TV-28",
+      "category": "overlay_size_limit",
+      "input": {
+        "entityType": "folder",
+        "remote": {
+          "folderId": "fd",
+          "name": "old",
+          "futureText": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        },
+        "next": {
+          "folderId": "fd",
+          "name": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+        },
+        "limitBytes": 4080
+      },
+      "expected": {
+        "error": "entity_too_large",
+        "pending": true,
+        "published": false,
+        "plainBytes": 4093,
+        "sha256": "fe162b26fc2576b7831b88f3fc58139f9a62c026e2b9046b2620cfaeb5ac8b14"
+      }
     }
   ],
   "generatedBy": "reference-openssl-node",

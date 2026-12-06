@@ -14,8 +14,18 @@ data class AppStorageStats(
     val fontBytes: Long,
     val cacheBytes: Long,
     val databaseBytes: Long,
-    val otherBytes: Long
-)
+    val otherBytes: Long,
+    val importedBooksBytes: Long = 0L,
+    val articleTextBytes: Long = 0L,
+    val syncCacheBytes: Long = 0L
+) {
+    val cleanableBytes: Long
+        get() = cacheBytes + watchBackgroundBytes
+
+    val shouldRemindCleanup: Boolean
+        get() = totalBytes >= AppStorageManager.CLEANUP_REMINDER_BYTES &&
+            cleanableBytes >= AppStorageManager.CLEANUP_REMINDER_MIN_CLEANABLE_BYTES
+}
 
 class AppStorageManager(
     context: Context,
@@ -24,11 +34,15 @@ class AppStorageManager(
     private val appContext = context.applicationContext
     @Volatile private var recent: Pair<Long, AppStorageStats>? = null
 
-    /** The total for a summary view. A recent result is used again; the directory tree is not read. */
-    suspend fun totalBytes(minIntervalMillis: Long = TOTAL_REFRESH_INTERVAL_MILLIS): Long {
-        recent?.let { (at, stats) -> if (elapsedMillis() - at in 0 until minIntervalMillis) return stats.totalBytes }
-        return calculate().totalBytes
+    /** The summary stats for a dashboard view. A recent result is used again; the directory tree is not read. */
+    suspend fun summaryStats(minIntervalMillis: Long = TOTAL_REFRESH_INTERVAL_MILLIS): AppStorageStats {
+        recent?.let { (at, stats) -> if (elapsedMillis() - at in 0 until minIntervalMillis) return stats }
+        return calculate()
     }
+
+    /** The total for a summary view. A recent result is used again; the directory tree is not read. */
+    suspend fun totalBytes(minIntervalMillis: Long = TOTAL_REFRESH_INTERVAL_MILLIS): Long =
+        summaryStats(minIntervalMillis).totalBytes
 
     suspend fun calculate(): AppStorageStats = withContext(Dispatchers.IO) {
         val readerRoot = File(appContext.filesDir, ReaderResourceStore.ROOT_DIRECTORY)
@@ -41,6 +55,17 @@ class AppStorageManager(
             ReaderResourceStore.VARIANT_DIRECTORY
         ).sizeRecursively()
         val fontBytes = File(readerRoot, ReaderResourceStore.FONT_DIRECTORY).sizeRecursively()
+        val importedBooksBytes = File(appContext.filesDir, "imported_books").sizeRecursively()
+        val articleTextBytes = File(appContext.filesDir, "imported_text").sizeRecursively()
+        val syncCacheBytes = appContext.filesDir.listFiles().orEmpty()
+            .filter {
+                it.name == "syncv2" ||
+                    it.name == "library-binary-v2" ||
+                    it.name == "cloud-safety" ||
+                    it.name == "cloud-cache" ||
+                    it.name.startsWith("cloud-cache-")
+            }
+            .sumOf { it.sizeRecursively() }
         val cacheBytes = appContext.cacheDir.sizeRecursively() +
             appContext.externalCacheDirs.filterNotNull().sumOf { it.sizeRecursively() }
         val databaseBytes = File(appContext.applicationInfo.dataDir, "databases").sizeRecursively()
@@ -49,7 +74,8 @@ class AppStorageManager(
             appContext.applicationInfo.dataDir,
             "shared_prefs"
         ).sizeRecursively()
-        val knownFiles = originalBackgroundBytes + watchBackgroundBytes + fontBytes
+        val knownFiles = originalBackgroundBytes + watchBackgroundBytes + fontBytes +
+            importedBooksBytes + articleTextBytes + syncCacheBytes
         val otherBytes = (filesBytes - knownFiles).coerceAtLeast(0L) + sharedPreferencesBytes
         AppStorageStats(
             totalBytes = filesBytes + cacheBytes + databaseBytes + sharedPreferencesBytes,
@@ -58,7 +84,10 @@ class AppStorageManager(
             fontBytes = fontBytes,
             cacheBytes = cacheBytes,
             databaseBytes = databaseBytes,
-            otherBytes = otherBytes
+            otherBytes = otherBytes,
+            importedBooksBytes = importedBooksBytes,
+            articleTextBytes = articleTextBytes,
+            syncCacheBytes = syncCacheBytes
         ).also { recent = elapsedMillis() to it }
     }
 
@@ -95,6 +124,29 @@ class AppStorageManager(
         TransferTemporaryFiles.clean(appContext).also { if (it > 0L) recent = null }
     }
 
+    internal suspend fun compactDatabase(
+        database: androidx.sqlite.db.SupportSQLiteDatabase,
+        cleanRetiredCloudCache: suspend () -> Long = { 0L },
+        prepareBeforeCompact: suspend () -> Unit = {}
+    ): Long = withContext(Dispatchers.IO) {
+        val retiredBytes = runCatching { cleanRetiredCloudCache() }.getOrDefault(0L)
+        val dbDir = File(appContext.applicationInfo.dataDir, "databases")
+        val textDir = File(appContext.filesDir, "imported_text")
+        val before = dbDir.sizeRecursively() + textDir.sizeRecursively()
+        prepareBeforeCompact()
+        val mainDb = appContext.getDatabasePath("watchrss-phone.db")
+        val requiredFreeBytes = mainDb.length() * 2L + COMPACT_HEADROOM_BYTES
+        check(dbDir.usableSpace >= requiredFreeBytes) {
+            "可用存储空间不足，暂无法整理数据库"
+        }
+        database.query("PRAGMA wal_checkpoint(TRUNCATE)").use { it.moveToFirst() }
+        database.execSQL("VACUUM")
+        database.query("PRAGMA wal_checkpoint(TRUNCATE)").use { it.moveToFirst() }
+        recent = null
+        val after = dbDir.sizeRecursively() + textDir.sizeRecursively()
+        (before - after).coerceAtLeast(0L) + retiredBytes
+    }
+
     private fun File.sizeRecursively(): Long = when {
         !exists() -> 0L
         isFile -> length()
@@ -109,6 +161,8 @@ class AppStorageManager(
 
     companion object {
         const val CLEANUP_REMINDER_BYTES = 900L * 1024L * 1024L
+        const val CLEANUP_REMINDER_MIN_CLEANABLE_BYTES = 100L * 1024L * 1024L
+        const val COMPACT_HEADROOM_BYTES = 100L * 1024L * 1024L
         const val TOTAL_REFRESH_INTERVAL_MILLIS = 5L * 60L * 1000L
     }
 }

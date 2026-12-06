@@ -3040,6 +3040,44 @@ class PhoneCompanionRepositoryTest {
             articles.forEach { upsert(it) }
         }
 
+        override suspend fun getRssRetentionCandidates(
+            markerPrefix: String
+        ): List<com.lightningstudio.watchrss.phone.data.db.RssRetentionCandidate> {
+            return items
+                .filter {
+                    !it.deleted &&
+                        !it.rssSourceUrl.isNullOrBlank() &&
+                        !it.independentSaved &&
+                        !it.favoriteSaved &&
+                        !it.watchLaterSaved &&
+                        !ImportedContentIds.isImportedContentUrl(it.url) &&
+                        !ImportedContentIds.isImportedContentUrl(it.rssSourceUrl)
+                }
+                .sortedWith(
+                    compareByDescending<PhoneArticleEntity> { it.updatedAt.takeIf { ts -> ts > 0L } ?: it.importedAt }
+                        .thenByDescending { it.importedAt }
+                        .thenByDescending { it.articleId }
+                )
+                .map { article ->
+                    val inlineBytes = article.articleId.toByteArray().size.toLong() +
+                        article.url.toByteArray().size +
+                        article.title.toByteArray().size +
+                        article.siteName.toByteArray().size +
+                        article.excerpt.toByteArray().size +
+                        article.contentText.toByteArray().size +
+                        (article.contentHtml?.toByteArray()?.size ?: 0) +
+                        (article.imageUrl?.toByteArray()?.size ?: 0) +
+                        article.syncChunkHashesJson.toByteArray().size +
+                        256L
+                    com.lightningstudio.watchrss.phone.data.db.RssRetentionCandidate(
+                        articleId = article.articleId,
+                        contentTextMarker = article.contentText.takeIf { it.startsWith(markerPrefix) },
+                        contentHtmlMarker = article.contentHtml?.takeIf { it.startsWith(markerPrefix) },
+                        inlineBytes = inlineBytes
+                    )
+                }
+        }
+
         override suspend fun deleteByRssSourceUrl(rssSourceUrl: String) {
             items = items.filterNot { it.rssSourceUrl == rssSourceUrl }
         }

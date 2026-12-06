@@ -1368,7 +1368,7 @@ internal fun ReaderSettingsHost(
                         scope.launch {
                             runCatching {
                                 container.appStorageManager.clearCache {
-                                    if (BuildConfig.SYNC_V2 && container.accountRepository.hasUsableSession) {
+                                    if (container.accountRepository.hasUsableSession) {
                                         container.cloudSyncService.cleanRetiredLegacyCache()
                                     } else 0L
                                 }
@@ -1381,6 +1381,24 @@ internal fun ReaderSettingsHost(
                                 }
                             }.onFailure {
                                 message = it.message ?: "缓存清理失败"
+                            }
+                            storageBusy = false
+                        }
+                    },
+                    onCompactDatabase = {
+                        storageBusy = true
+                        scope.launch {
+                            runCatching {
+                                container.compactStorageDatabase()
+                            }.onSuccess { cleared ->
+                                storageStats = container.appStorageManager.calculate()
+                                message = if (cleared > 0L) {
+                                    "已整理数据库，释放 ${formatBytes(cleared)}"
+                                } else {
+                                    "数据库已处于紧凑状态"
+                                }
+                            }.onFailure {
+                                message = it.message ?: "数据库整理失败"
                             }
                             storageBusy = false
                         }
@@ -4070,6 +4088,7 @@ private fun StorageSettings(
     modifier: Modifier,
     onRefresh: () -> Unit,
     onClearCache: () -> Unit,
+    onCompactDatabase: () -> Unit,
     onClearWatchCopies: () -> Unit
 ) {
     SettingsColumn(modifier) {
@@ -4086,7 +4105,7 @@ private fun StorageSettings(
                     Text("已使用", style = MaterialTheme.typography.titleMedium)
                     Text(formatBytes(stats.totalBytes), style = MaterialTheme.typography.headlineMedium)
                     Text(
-                        "达到 900 MB 后，首页会提醒清理。原始照片和视频不会因清理缓存而删除。",
+                        "总占用达到 900 MB 且可清理空间达到 100 MB 时，首页会提醒清理。原始照片和视频不会因清理缓存而删除。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -4097,12 +4116,25 @@ private fun StorageSettings(
             StorageBreakdownRow("字体", stats.fontBytes)
             StorageBreakdownRow("缓存", stats.cacheBytes)
             StorageBreakdownRow("数据库", stats.databaseBytes)
-            StorageBreakdownRow("文章、备忘录和其他数据", stats.otherBytes)
+            StorageBreakdownRow("书籍文件", stats.importedBooksBytes)
+            StorageBreakdownRow("文章正文文件", stats.articleTextBytes)
+            StorageBreakdownRow("同步缓存与快照", stats.syncCacheBytes)
+            StorageBreakdownRow("备忘录和其他数据", stats.otherBytes)
             Button(
                 onClick = onClearCache,
-                enabled = !busy && stats.cacheBytes > 0L,
+                enabled = !busy && (stats.cacheBytes > 0L || stats.syncCacheBytes > 0L),
                 modifier = Modifier.fillMaxWidth()
             ) { Text("清理缓存") }
+            OutlinedButton(
+                onClick = onCompactDatabase,
+                enabled = !busy && stats.databaseBytes > 0L,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("整理数据库空间") }
+            Text(
+                "RSS 文章默认保留最近 200 MB，超出后自动清理较早缓存；收藏、稍后阅读、书籍、备忘录与独立导入文章不受影响。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             OutlinedButton(
                 onClick = onClearWatchCopies,
                 enabled = !busy && stats.watchBackgroundBytes > 0L,

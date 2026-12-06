@@ -17,11 +17,10 @@ class SyncV3GoldenVectorsTest {
     @get:Rule val scratch = TemporaryFolder()
     private val vectors = JSONObject(requireNotNull(javaClass.getResourceAsStream("/syncv3/golden-vectors-v3.json"))
         .bufferedReader().use { it.readText() }).also { assertEquals(3, it.getInt("protocolVersion")) }
-        .getJSONArray("vectors").objects().also { assertEquals(20, it.size) }
+        .getJSONArray("vectors").objects().also { assertEquals(27, it.size) }
 
     private fun vector(id: Int): Pair<JSONObject, JSONObject> {
-        val v = vectors[id - 1]
-        assertEquals("TV-%02d".format(id), v.getString("id"))
+        val v = vectors.single { it.getString("id") == "TV-%02d".format(id) }
         return v.getJSONObject("input") to v.getJSONObject("expected")
     }
 
@@ -73,6 +72,64 @@ class SyncV3GoldenVectorsTest {
 
     @Test fun TV02() = opVector(2)
     @Test fun TV09() = opVector(9)
+
+    @Test fun TV21_unknownValuesSurviveFixedEnvelopeRoundTrip() {
+        opVector(21)
+        val (input, expected) = vector(21)
+        val envelope = input.copyJson().put("salt", input.getString("saltB64u")).put("nonce", input.getString("nonceB64u"))
+            .put("ciphertext", expected.getString("ciphertextB64u"))
+        val (key, aad, nonce) = ops.secrets(envelope)
+        val remote = ops.open(envelope)
+        val rebuilt = SyncV3Payload.overlay("folder", remote, remote, null, input.getString("hlc"))
+        assertArrayEquals(expected.b64("ciphertextB64u"), SyncV2Codec.encrypt(key, nonce, aad, jsonBytes(rebuilt)))
+    }
+
+    @Test fun TV22_sevenEditOverlays() {
+        val (input, expected) = vector(22)
+        for ((index, case) in input.getJSONArray("cases").objects().withIndex()) {
+            val rebuilt = SyncV3Payload.overlay(case.getString("entityType"), case.getJSONObject("next"),
+                case.getJSONObject("remote"), null, "1735689600000-0000-phone")
+            assertEquals(expected.getJSONArray("canonical").getString(index), SyncV2Codec.canonical(rebuilt))
+        }
+    }
+
+    @Test fun TV23_unknownValuesMergeIndependentlyOfKnownFieldWinner() {
+        val (input, expected) = vector(23)
+        for ((index, case) in input.getJSONArray("cases").objects().withIndex()) {
+            val type = case.getString("entityType")
+            val resolved = SyncV3Merge.resolve(type, case.getJSONObject("local"), case.getJSONObject("remote"),
+                case.getString("localHlc"), case.getString("remoteHlc"), input.getString("copyId"))
+            val wanted = expected.getJSONArray("payloads").getJSONObject(index)
+            val actual = resolved.copy ?: resolved.original
+            // The phone spells the default deletion flag explicitly for metadata.
+            if (!wanted.has("deleted") && actual.has("deleted")) assertEquals(false, actual.remove("deleted"))
+            same(wanted, actual)
+            if (resolved.copy != null) {
+                assertTrue(resolved.original.getBoolean("deleted"))
+                assertFalse(resolved.original.has("x"))
+            }
+        }
+    }
+
+    @Test fun TV24_tombstonesKeepOnlyIdentityAndDeletionMetadata() {
+        val (input, expected) = vector(24)
+        val base = input.getJSONObject("payload")
+        val actual = SyncV3Payload.overlay(input.getString("entityType"), base, base, base, input.getString("hlc"))
+        assertEquals(expected.getString("canonical"), SyncV2Codec.canonical(actual))
+        assertTrue(jsonBytes(actual).size <= 496)
+    }
+
+    @Test fun TV28_oversizeOverlayFailsWithoutTruncation() {
+        val (input, expected) = vector(28)
+        val hlc = "1735689600000-0000-phone"
+        val type = input.getString("entityType")
+        val merged = SyncV3Payload.overlay(type, input.getJSONObject("next"), input.getJSONObject("remote"), null, hlc)
+        assertEquals(expected.getInt("plainBytes"), jsonBytes(merged).size)
+        assertEquals(expected.getString("sha256"), v3Cid(jsonBytes(merged)))
+        assertEquals("client_state_limit", assertThrows(SyncV3Error::class.java) {
+            ops.seal(type, "fd", 1, hlc, merged)
+        }.code)
+    }
 
     private data class Pack(val data: SyncV3BlobPacker.Packed, val objects: Map<String, ByteArray>) {
         fun chunk(index: Int): ByteArray {

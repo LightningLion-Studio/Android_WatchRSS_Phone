@@ -4,6 +4,8 @@ import android.database.Cursor
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct
+import kotlinx.coroutines.CancellationException
+import org.json.JSONException
 import org.json.JSONObject
 
 /** Account-scoped wire state and the existing Room business tables share a write transaction. */
@@ -14,14 +16,19 @@ internal class SyncV3RoomStore(
     device: String,
     private val check: () -> Unit,
     private val diagnostic: (String) -> Unit = {},
+    private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val appVersion: String = "",
     private val readBlob: (String) -> ByteArray? = { null }
 ) : SyncV3Store {
     private val db get() = room.openHelper.writableDatabase
     private val model = SyncV3RoomModel(room, keys, device)
     private val markdown = mutableMapOf<String, String>()
     private val assets = mutableMapOf<String, SyncV3RoomModel.DownloadedAsset>()
+    internal val hlcClock: SyncV3HlcClock
 
     init {
+        var initialLastHlc = ""
+        var initialOffset = 0L
         transaction {
             db.execSQL("""CREATE TABLE IF NOT EXISTS syncv3_rebase (
                 scope TEXT NOT NULL, type TEXT NOT NULL, id TEXT NOT NULL, droppedToken TEXT,
@@ -31,7 +38,79 @@ internal class SyncV3RoomStore(
                 scope TEXT NOT NULL, type TEXT NOT NULL, id TEXT NOT NULL, revision TEXT NOT NULL,
                 hlc TEXT NOT NULL, payload TEXT NOT NULL, deleted INTEGER NOT NULL,
                 baseline TEXT, conflict INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(scope,type,id))""")
+            db.execSQL("""CREATE TABLE IF NOT EXISTS sync3_quarantine (
+                scope TEXT NOT NULL, entityType TEXT NOT NULL, entityId TEXT NOT NULL, revision TEXT NOT NULL,
+                reason TEXT NOT NULL, keyVersion INTEGER NOT NULL DEFAULT 0, updatedAt INTEGER NOT NULL,
+                PRIMARY KEY(scope,entityType,entityId))""")
+            db.execSQL("""CREATE TABLE IF NOT EXISTS sync3_publish_quarantine (
+                scope TEXT NOT NULL, entityType TEXT NOT NULL, entityId TEXT NOT NULL, localToken TEXT NOT NULL,
+                reason TEXT NOT NULL, keyVersion INTEGER NOT NULL DEFAULT 0, updatedAt INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 1, nextRetryAt INTEGER NOT NULL DEFAULT 0,
+                appVersion TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(scope,entityType,entityId))""")
+            ensureColumn("sync3_publish_quarantine", "attempts", "INTEGER NOT NULL DEFAULT 1")
+            ensureColumn("sync3_publish_quarantine", "nextRetryAt", "INTEGER NOT NULL DEFAULT 0")
+            ensureColumn("sync3_publish_quarantine", "appVersion", "TEXT NOT NULL DEFAULT ''")
+            db.execSQL("""CREATE TABLE IF NOT EXISTS syncv3_meta (
+                scope TEXT PRIMARY KEY, lastHlc TEXT NOT NULL DEFAULT '',
+                serverClockOffsetMs INTEGER NOT NULL DEFAULT 0, keyRingVersion INTEGER NOT NULL DEFAULT 0,
+                needsBootstrap INTEGER NOT NULL DEFAULT 0)""")
+            ensureColumn("syncv3_meta", "needsBootstrap", "INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("""CREATE TABLE IF NOT EXISTS syncv3_pending_body (
+                scope TEXT NOT NULL, noteId TEXT NOT NULL, contentSha256 TEXT NOT NULL,
+                PRIMARY KEY(scope,noteId))""")
+            db.execSQL("""CREATE TABLE IF NOT EXISTS syncv3_pending_hlc (
+                scope TEXT NOT NULL, type TEXT NOT NULL, id TEXT NOT NULL,
+                localToken TEXT NOT NULL, hlc TEXT NOT NULL,
+                PRIMARY KEY(scope,type,id))""")
+            if (appVersion.isNotEmpty()) {
+                db.execSQL(
+                    "DELETE FROM sync3_publish_quarantine WHERE scope=? AND appVersion!=?",
+                    arrayOf(scope, appVersion)
+                )
+            }
+            db.query(
+                "SELECT lastHlc,serverClockOffsetMs FROM syncv3_meta WHERE scope=?",
+                arrayOf(scope)
+            ).use { rows ->
+                if (rows.moveToFirst()) {
+                    initialLastHlc = rows.getString(0)
+                    initialOffset = rows.getLong(1)
+                }
+            }
         }
+        hlcClock = SyncV3HlcClock(
+            device = device,
+            initialLastHlc = initialLastHlc,
+            initialServerClockOffsetMs = initialOffset,
+            nowMillis = nowMillis
+        ) { lastHlc, offsetMs ->
+            persistHlcMeta(lastHlc, offsetMs)
+        }
+    }
+
+    private fun ensureColumn(table: String, column: String, definition: String) {
+        val exists = db.query("PRAGMA table_info($table)").use { rows ->
+            var found = false
+            while (rows.moveToNext()) {
+                if (rows.getString(1) == column) {
+                    found = true
+                    break
+                }
+            }
+            found
+        }
+        if (!exists) {
+            db.execSQL("ALTER TABLE $table ADD COLUMN $column $definition")
+        }
+    }
+
+    private fun persistHlcMeta(lastHlc: String, offsetMs: Long) {
+        db.execSQL(
+            """INSERT INTO syncv3_meta(scope,lastHlc,serverClockOffsetMs,keyRingVersion,needsBootstrap) VALUES(?,?,?,0,0)
+               ON CONFLICT(scope) DO UPDATE SET lastHlc=excluded.lastHlc, serverClockOffsetMs=excluded.serverClockOffsetMs""",
+            arrayOf<Any>(scope, lastHlc, offsetMs)
+        )
     }
 
     private fun <T> transaction(work: () -> T): T {
@@ -67,9 +146,248 @@ internal class SyncV3RoomStore(
         }
     }
 
+    private fun savedOne(key: SyncV3EntityKey): Saved? = db.query(
+        "SELECT revision,hlc,payload,deleted,baseline,conflict FROM syncv3_entity WHERE scope=? AND type=? AND id=?",
+        arrayOf(scope, key.type, key.id)
+    ).use { rows ->
+        if (!rows.moveToFirst()) return null
+        Saved(
+            SyncV3Entity(key, rows.getString(0), rows.getString(1), JSONObject(rows.getString(2)), rows.getInt(3) != 0),
+            rows.getString(4),
+            rows.getInt(5) != 0
+        )
+    }
+
+    private fun savedContext(entity: SyncV3Entity): Pair<Saved?, Map<SyncV3EntityKey, SyncV3Entity>> {
+        val own = savedOne(entity.key)
+        val map = linkedMapOf<SyncV3EntityKey, SyncV3Entity>()
+        if (own != null) map[entity.key] = own.entity
+        when (entity.key.type) {
+            "book" -> if (!entity.deleted) {
+                savedOne(SyncV3EntityKey("book_progress", entity.key.id))?.let { map[it.entity.key] = it.entity }
+            }
+            "book_progress" -> {
+                savedOne(SyncV3EntityKey("book", entity.key.id))?.let { map[it.entity.key] = it.entity }
+            }
+            "channel" -> if (!entity.deleted) {
+                savedOne(SyncV3EntityKey("channel_cursor", entity.key.id))?.let { map[it.entity.key] = it.entity }
+            }
+            "channel_cursor" -> {
+                savedOne(SyncV3EntityKey("channel", entity.key.id))?.let { map[it.entity.key] = it.entity }
+            }
+            "bookmark" -> {
+                val channelId = entity.payload.stringOrNull("channelId") ?: own?.entity?.payload?.stringOrNull("channelId")
+                if (channelId != null) {
+                    savedOne(SyncV3EntityKey("channel", channelId))?.let { map[it.entity.key] = it.entity }
+                }
+            }
+            "note" -> {
+                val folderId = entity.payload.stringOrNull("folderId") ?: own?.entity?.payload?.stringOrNull("folderId")
+                if (folderId != null) {
+                    savedOne(SyncV3EntityKey("folder", folderId))?.let { map[it.entity.key] = it.entity }
+                }
+            }
+        }
+        return own to map
+    }
+
     fun entities(): List<SyncV3Entity> = transaction { saved().values.map { it.entity } }
     fun migrationIntents(head: SyncV2PhoneProduct.V3FenceHead? = null): List<SyncV3Intent> =
         transaction { model.capture(emptyMap(), fence = head) }
+
+    override fun observeRemoteHlc(remoteHlc: String) {
+        transaction { hlcClock.observeRemote(remoteHlc) }
+    }
+
+    override fun observeServerTime(serverTimeMs: Long) {
+        transaction {
+            hlcClock.observeServerTime(serverTimeMs)
+            val staleKeys = db.query(
+                "SELECT type,id,hlc FROM syncv3_pending_hlc WHERE scope=?",
+                arrayOf(scope)
+            ).use { rows ->
+                buildList {
+                    while (rows.moveToNext()) {
+                        val hlc = rows.getString(2)
+                        if (hlcClock.isExcessivelyFuture(hlc)) {
+                            add(SyncV3EntityKey(rows.getString(0), rows.getString(1)))
+                        }
+                    }
+                }
+            }
+            for (key in staleKeys) {
+                clearPendingHlc(key)
+            }
+        }
+    }
+
+    override fun nextHlc(): String = transaction { hlcClock.next() }
+
+    fun setServerClockOffsetMs(offsetMs: Long) {
+        transaction { hlcClock.setServerClockOffsetMs(offsetMs) }
+    }
+
+    override fun needsBootstrap(): Boolean = transaction {
+        db.query("SELECT needsBootstrap FROM syncv3_meta WHERE scope=?", arrayOf(scope)).use {
+            it.moveToFirst() && it.getInt(0) != 0
+        }
+    }
+
+    override fun quarantinePull(key: SyncV3EntityKey, revision: String, reason: String, keyVersion: Long) = transaction {
+        db.execSQL(
+            "INSERT OR REPLACE INTO sync3_quarantine VALUES(?,?,?,?,?,?,?)",
+            arrayOf<Any>(scope, key.type, key.id, revision, reason, keyVersion, nowMillis())
+        )
+    }
+
+    override fun clearPullQuarantine(key: SyncV3EntityKey) = transaction {
+        db.execSQL(
+            "DELETE FROM sync3_quarantine WHERE scope=? AND entityType=? AND entityId=?",
+            arrayOf(scope, key.type, key.id)
+        )
+    }
+
+    override fun pullQuarantined(): List<SyncV3Store.QuarantineRecord> = transaction {
+        db.query(
+            "SELECT entityType,entityId,revision,reason,keyVersion,updatedAt FROM sync3_quarantine WHERE scope=?",
+            arrayOf(scope)
+        ).use { rows ->
+            buildList {
+                while (rows.moveToNext()) {
+                    add(
+                        SyncV3Store.QuarantineRecord(
+                            key = SyncV3EntityKey(rows.getString(0), rows.getString(1)),
+                            revision = rows.getString(2),
+                            reason = rows.getString(3),
+                            keyVersion = rows.getLong(4),
+                            updatedAt = rows.getLong(5)
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    override fun releasePullQuarantineOnKeyRingChange(activeKeyVersion: Long, hasKey: (Long) -> Boolean): Boolean =
+        transaction {
+            var prevKeyVersion = 0L
+            var currentNeedsBootstrap = false
+            db.query("SELECT keyRingVersion,needsBootstrap FROM syncv3_meta WHERE scope=?", arrayOf(scope)).use {
+                if (it.moveToFirst()) {
+                    prevKeyVersion = it.getLong(0)
+                    currentNeedsBootstrap = it.getInt(1) != 0
+                }
+            }
+            val keyVersionChanged = prevKeyVersion != 0L && prevKeyVersion != activeKeyVersion
+            val pullRecords = db.query(
+                "SELECT entityType,entityId,keyVersion,reason FROM sync3_quarantine WHERE scope=?",
+                arrayOf(scope)
+            ).use { rows ->
+                buildList {
+                    while (rows.moveToNext()) {
+                        add(Triple(SyncV3EntityKey(rows.getString(0), rows.getString(1)), rows.getLong(2), rows.getString(3)))
+                    }
+                }
+            }
+            var hasReleasablePull = false
+            for ((_, kv, reason) in pullRecords) {
+                val keyRelated = reason == "client_key_unavailable"
+                if (keyVersionChanged || (keyRelated && ((kv > 0L && hasKey(kv)) || (kv == 0L && hasKey(activeKeyVersion))))) {
+                    hasReleasablePull = true
+                    break
+                }
+            }
+            val nextNeedsBootstrap = currentNeedsBootstrap || hasReleasablePull
+            if (prevKeyVersion != activeKeyVersion || nextNeedsBootstrap != currentNeedsBootstrap) {
+                db.execSQL(
+                    """INSERT INTO syncv3_meta(scope,lastHlc,serverClockOffsetMs,keyRingVersion,needsBootstrap) VALUES(?,?,?,?,?)
+                       ON CONFLICT(scope) DO UPDATE SET keyRingVersion=excluded.keyRingVersion, needsBootstrap=excluded.needsBootstrap""",
+                    arrayOf<Any>(scope, hlcClock.lastHlc(), hlcClock.serverClockOffsetMs, activeKeyVersion, if (nextNeedsBootstrap) 1 else 0)
+                )
+            }
+            if (keyVersionChanged) {
+                db.execSQL(
+                    "DELETE FROM sync3_publish_quarantine WHERE scope=? AND reason='client_key_unavailable'",
+                    arrayOf(scope)
+                )
+            } else {
+                val pubRecords = db.query(
+                    "SELECT entityType,entityId,keyVersion FROM sync3_publish_quarantine WHERE scope=? AND reason='client_key_unavailable'",
+                    arrayOf(scope)
+                ).use { rows ->
+                    buildList {
+                        while (rows.moveToNext()) {
+                            add(SyncV3EntityKey(rows.getString(0), rows.getString(1)) to rows.getLong(2))
+                        }
+                    }
+                }
+                for ((key, kv) in pubRecords) {
+                    if ((kv > 0L && hasKey(kv)) || hasKey(activeKeyVersion)) {
+                        db.execSQL(
+                            "DELETE FROM sync3_publish_quarantine WHERE scope=? AND entityType=? AND entityId=?",
+                            arrayOf(scope, key.type, key.id)
+                        )
+                    }
+                }
+            }
+            nextNeedsBootstrap
+        }
+
+    override fun shelvePublish(intent: SyncV3Intent, reason: String, keyVersion: Long) = transaction {
+        val key = intent.entity.key
+        val token = intent.localToken ?: v3Cid(jsonBytes(intent.entity.payload))
+        val now = nowMillis()
+        var attempts = 1
+        db.query(
+            "SELECT localToken,attempts FROM sync3_publish_quarantine WHERE scope=? AND entityType=? AND entityId=?",
+            arrayOf(scope, key.type, key.id)
+        ).use { rows ->
+            if (rows.moveToFirst() && rows.getString(0) == token) {
+                attempts = rows.getInt(1) + 1
+            }
+        }
+        val backoffMs = minOf(MAX_SHELVE_BACKOFF_MS, BASE_SHELVE_BACKOFF_MS shl (attempts - 1).coerceAtMost(10))
+        val nextRetryAt = now + backoffMs
+        db.execSQL(
+            "INSERT OR REPLACE INTO sync3_publish_quarantine(scope,entityType,entityId,localToken,reason,keyVersion,updatedAt,attempts,nextRetryAt,appVersion) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            arrayOf<Any>(scope, key.type, key.id, token, reason, keyVersion, now, attempts, nextRetryAt, appVersion)
+        )
+    }
+
+    fun shelvedPublishKeys(): Map<SyncV3EntityKey, String> = transaction {
+        db.query(
+            "SELECT entityType,entityId,reason FROM sync3_publish_quarantine WHERE scope=?",
+            arrayOf(scope)
+        ).use { rows ->
+            buildMap {
+                while (rows.moveToNext()) {
+                    put(SyncV3EntityKey(rows.getString(0), rows.getString(1)), rows.getString(2))
+                }
+            }
+        }
+    }
+
+    private data class ShelvedPublish(val localToken: String, val nextRetryAt: Long)
+
+    private fun publishQuarantineEntries(): Map<SyncV3EntityKey, ShelvedPublish> = db.query(
+        "SELECT entityType,entityId,localToken,nextRetryAt FROM sync3_publish_quarantine WHERE scope=?",
+        arrayOf(scope)
+    ).use { rows ->
+        buildMap {
+            while (rows.moveToNext()) {
+                put(
+                    SyncV3EntityKey(rows.getString(0), rows.getString(1)),
+                    ShelvedPublish(rows.getString(2), rows.getLong(3))
+                )
+            }
+        }
+    }
+
+    private fun clearPublishQuarantine(key: SyncV3EntityKey) =
+        db.execSQL(
+            "DELETE FROM sync3_publish_quarantine WHERE scope=? AND entityType=? AND entityId=?",
+            arrayOf(scope, key.type, key.id)
+        )
 
     private fun rebases(): Map<SyncV3EntityKey, String?> = db.query(
         "SELECT type,id,droppedToken FROM syncv3_rebase WHERE scope=?", arrayOf(scope)
@@ -83,16 +401,7 @@ internal class SyncV3RoomStore(
         // Keep the local edit witness while removing every locator authorized by the old library.
         val old = saved()
         val prior = model.capture(old.mapValues { it.value.entity }).associateBy { it.entity.key }
-        val scrubbed = old.mapValues { (_, saved) ->
-            val p = saved.entity.payload.copyJson()
-            for (field in listOf("legacyBody", "legacyCarrierIds", "coverCid", "bodyManifestCid", "catalogCid",
-                "privateHistoryHeadCid", "contentCid")) p.remove(field)
-            for (attachment in p.optJSONArray("attachments")?.objects().orEmpty()) {
-                attachment.remove("legacyCarrierId")
-                attachment.remove("manifestCid")
-            }
-            saved.entity.copy(version = "0", payload = p)
-        }
+        val scrubbed = old.mapValues { (_, saved) -> scrubRemoteLocators(saved.entity) }
         val local = model.capture(scrubbed).associateBy { it.entity.key }
         for ((key, oldRow) in old) {
             val pending = dirty(prior[key], oldRow)
@@ -102,22 +411,195 @@ internal class SyncV3RoomStore(
             }
         }
         db.execSQL("DELETE FROM syncv3_cursor WHERE scope=?", arrayOf(scope))
+        db.execSQL("DELETE FROM syncv3_pending_body WHERE scope=?", arrayOf(scope))
+        db.execSQL("DELETE FROM syncv3_pending_hlc WHERE scope=?", arrayOf(scope))
+    }
+
+    private fun scrubRemoteLocators(entity: SyncV3Entity): SyncV3Entity {
+        val p = entity.payload.copyJson()
+        for (field in listOf("legacyBody", "legacyCarrierIds", "coverCid", "bodyManifestCid", "catalogCid",
+            "privateHistoryHeadCid", "contentCid")) p.remove(field)
+        for (attachment in p.optJSONArray("attachments")?.objects().orEmpty()) {
+            attachment.remove("legacyCarrierId")
+            attachment.remove("manifestCid")
+        }
+        return entity.copy(version = "0", payload = p)
     }
 
     override fun adopt(
         library: String, after: String, entities: List<SyncV3Entity>, union: Boolean, writable: Boolean
-    ) = applyPage(library, after, entities, snapshot = !union, writable = writable)
+    ): Boolean = adopt(
+        library = library,
+        after = after,
+        entities = entities,
+        union = union,
+        writable = writable,
+        presentKeys = entities.mapTo(hashSetOf()) { it.key },
+        rollback = false
+    )
+
+    override fun adopt(
+        library: String,
+        after: String,
+        entities: List<SyncV3Entity>,
+        union: Boolean,
+        writable: Boolean,
+        presentKeys: Set<SyncV3EntityKey>,
+        rollback: Boolean
+    ) = applyPage(
+        library = library,
+        after = after,
+        entities = entities,
+        snapshot = !union,
+        writable = writable,
+        presentKeys = presentKeys,
+        rollback = rollback,
+        isAdopt = true
+    )
 
     override fun apply(library: String, after: String, entities: List<SyncV3Entity>) {
-        applyPage(library, after, entities, snapshot = false, writable = true)
+        applyPage(
+            library = library,
+            after = after,
+            entities = entities,
+            snapshot = false,
+            writable = true,
+            presentKeys = emptySet(),
+            rollback = false,
+            isAdopt = false
+        )
+    }
+
+    private fun isNotePendingHydrationInternal(noteId: String): Boolean =
+        db.query("SELECT 1 FROM syncv3_pending_body WHERE scope=? AND noteId=? LIMIT 1", arrayOf(scope, noteId)).use {
+            it.moveToFirst()
+        }
+
+    override fun isNotePendingHydration(noteId: String): Boolean = transaction {
+        isNotePendingHydrationInternal(noteId)
+    }
+
+    private fun needsNoteHydration(entity: SyncV3Entity): Boolean {
+        if (entity.key.type != "note" || entity.deleted) return false
+        val p = entity.payload
+        val hash = p.stringOrNull("contentSha256") ?: return false
+        val expectsNonEmptyBody = p.optLong("contentBytes", -1L) != 0L && hash != EMPTY_SHA256
+        val bodyMissing = expectsNonEmptyBody && hash !in markdown && p.stringOrNull("contentCid") != null &&
+            db.v3Rows("SELECT markdown,contentHash FROM notes WHERE noteId=?", entity.key.id)
+                .singleOrNull()?.let { it.stringOrNull("contentHash") == hash && it.optString("markdown").isNotEmpty() } != true
+        if (bodyMissing) return true
+        for (attachment in p.optJSONArray("attachments")?.objects().orEmpty()) {
+            val cid = attachment.stringOrNull("manifestCid") ?: continue
+            if (cid !in assets) return true
+        }
+        return false
+    }
+
+    private fun isNoteHydratedOnDisk(entity: SyncV3Entity): Boolean {
+        if (entity.key.type != "note" || entity.deleted) return true
+        val p = entity.payload
+        val hash = p.stringOrNull("contentSha256") ?: return true
+        val expectsNonEmptyBody = p.optLong("contentBytes", -1L) != 0L && hash != EMPTY_SHA256
+        if (expectsNonEmptyBody && p.stringOrNull("contentCid") != null) {
+            val row = db.v3Rows(
+                "SELECT markdown,baseMarkdown,contentHash,baseContentHash FROM notes WHERE noteId=?",
+                entity.key.id
+            ).singleOrNull() ?: return false
+            val bodySaved = (row.stringOrNull("contentHash") == hash && row.optString("markdown").isNotEmpty()) ||
+                (row.stringOrNull("baseContentHash") == hash && row.optString("baseMarkdown").isNotEmpty())
+            if (!bodySaved) return false
+        }
+        for (attachment in p.optJSONArray("attachments")?.objects().orEmpty()) {
+            val cid = attachment.stringOrNull("manifestCid") ?: continue
+            if (cid in assets) continue
+            val key = attachment.stringOrNull("assetId") ?: return false
+            val savedAsset = db.query(
+                "SELECT 1 FROM note_assets WHERE storageKey=? AND deleted=0 LIMIT 1",
+                arrayOf(key)
+            ).use { it.moveToFirst() }
+            if (!savedAsset) return false
+        }
+        return true
+    }
+
+    override fun pendingHydrationNote(noteId: String): SyncV3Entity? = transaction {
+        db.query(
+            """SELECT e.revision,e.hlc,e.payload,e.deleted
+               FROM syncv3_pending_body p
+               JOIN syncv3_entity e ON p.scope=e.scope AND e.type='note' AND p.noteId=e.id
+               WHERE p.scope=? AND p.noteId=? AND e.deleted=0
+               LIMIT 1""",
+            arrayOf(scope, noteId)
+        ).use { rows ->
+            if (!rows.moveToFirst()) return@transaction null
+            SyncV3Entity(
+                SyncV3EntityKey("note", noteId),
+                rows.getString(0),
+                rows.getString(1),
+                JSONObject(rows.getString(2)),
+                rows.getInt(3) != 0
+            )
+        }
+    }
+
+    override fun pendingHydrationNotes(): List<SyncV3Entity> = transaction {
+        db.query(
+            """SELECT e.id,e.revision,e.hlc,e.payload,e.deleted
+               FROM syncv3_pending_body p
+               JOIN syncv3_entity e ON p.scope=e.scope AND e.type='note' AND p.noteId=e.id
+               WHERE p.scope=? AND e.deleted=0""",
+            arrayOf(scope)
+        ).use { rows ->
+            buildList {
+                while (rows.moveToNext()) {
+                    add(
+                        SyncV3Entity(
+                            SyncV3EntityKey("note", rows.getString(0)),
+                            rows.getString(1),
+                            rows.getString(2),
+                            JSONObject(rows.getString(3)),
+                            rows.getInt(4) != 0
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    override fun applyHydratedNote(entity: SyncV3Entity) = transaction {
+        val (own, context) = savedContext(entity)
+        val current = own?.entity ?: entity
+        if (current.deleted || current.key != entity.key) {
+            db.execSQL("DELETE FROM syncv3_pending_body WHERE scope=? AND noteId=?", arrayOf(scope, entity.key.id))
+            return@transaction
+        }
+        val capturedBefore = model.capture(context, current.key).singleOrNull()
+        if (!dirty(capturedBefore, own)) {
+            model.apply(current, context, markdown, assets)
+            val baseline = model.capture(context + (current.key to current), current.key).singleOrNull()
+            save(current, baseline?.localToken)
+        } else {
+            // Preserve local metadata edits (title/pinned/folder) while safely persisting the remote body.
+            model.applyHydratedBody(current, markdown, assets)
+        }
+        if (isNoteHydratedOnDisk(current)) {
+            db.execSQL("DELETE FROM syncv3_pending_body WHERE scope=? AND noteId=?", arrayOf(scope, current.key.id))
+        }
     }
 
     private fun applyPage(
-        library: String, after: String, entities: List<SyncV3Entity>, snapshot: Boolean, writable: Boolean
+        library: String,
+        after: String,
+        entities: List<SyncV3Entity>,
+        snapshot: Boolean,
+        writable: Boolean,
+        presentKeys: Set<SyncV3EntityKey>,
+        rollback: Boolean,
+        isAdopt: Boolean
     ): Boolean = transaction {
         val active = adoptionRecord()
         if (active != null && active.library != library) throw SyncV3Error("library_changed")
-        if (entities.isEmpty() && !snapshot) {
+        if (entities.isEmpty() && !snapshot && !rollback && !isAdopt) {
             writeCursor(library, after)
             return@transaction true
         }
@@ -127,8 +609,20 @@ internal class SyncV3RoomStore(
         val local = model.capture(before.mapValues { it.value.entity }).associateBy { it.entity.key }
         val changed = mutableSetOf<SyncV3EntityKey>()
         val effective = before.mapValuesTo(linkedMapOf()) { it.value.entity }
+        val quarantinedKeys = db.query(
+            "SELECT entityType,entityId FROM sync3_quarantine WHERE scope=?",
+            arrayOf(scope)
+        ).use { rows ->
+            buildSet {
+                while (rows.moveToNext()) add(SyncV3EntityKey(rows.getString(0), rows.getString(1)))
+            }
+        }
+        val present = buildSet {
+            addAll(presentKeys)
+            entities.forEach { add(it.key) }
+            addAll(quarantinedKeys)
+        }
         if (snapshot) {
-            val present = entities.mapTo(hashSetOf()) { it.key }
             for ((key, old) in before) {
                 if (key !in present && !dirty(local[key], old)) {
                     model.remove(old.entity, effective)
@@ -136,13 +630,43 @@ internal class SyncV3RoomStore(
                     // new tombstone on the next round.
                     effective[key] = old.entity.copy(version = "0", deleted = true)
                     changed.add(key)
+                    if (key.type == "note") {
+                        db.execSQL("DELETE FROM syncv3_pending_body WHERE scope=? AND noteId=?", arrayOf(scope, key.id))
+                    }
+                    clearPendingHlc(key)
+                }
+            }
+        } else if (rollback) {
+            // Sequence rollback must never destructively delete local data created after the backup point.
+            // Keep local-only rows intact and reset their revision to 0 so they re-upload cleanly.
+            val serverPresent = presentKeys + entities.map { it.key }
+            for ((key, old) in before) {
+                if (key !in serverPresent && !old.entity.deleted) {
+                    val reset = if (key.type == "note" && isNotePendingHydrationInternal(key.id)) {
+                        old.entity.copy(version = "0")
+                    } else {
+                        scrubRemoteLocators(old.entity)
+                    }
+                    effective[key] = reset
+                    save(reset, null, old.conflict)
+                    clearPendingHlc(key)
                 }
             }
         }
         for (entity in entities.sortedBy { it.key.order }) {
             val key = entity.key
             val prior = before[key]
-            if (!snapshot && effective[key]?.let { revision(entity) <= revision(it) } == true) continue
+            if (rollback && prior != null && !prior.entity.deleted && revision(prior.entity) > revision(entity)) {
+                // Local entity has post-backup changes at a higher revision than the rolled-back server.
+                // Preserve local business state and rebase expected version to server's revision for re-upload.
+                val payload = SyncV3Payload.overlay(key.type, prior.entity.payload, entity.payload, prior.entity.payload, prior.entity.hlc)
+                val rebased = prior.entity.copy(version = entity.version, payload = payload)
+                effective[key] = rebased
+                save(rebased, null, prior.conflict)
+                clearPendingHlc(key)
+                continue
+            }
+            if (!snapshot && !rollback && effective[key]?.let { revision(entity) <= revision(it) } == true) continue
             if (model.ownerDeleted(entity, effective)) continue
             val candidate = local[key]
             val localHash = if (initial && key.type == "note") model.unsyncedNoteHash(key.id) else null
@@ -164,7 +688,8 @@ internal class SyncV3RoomStore(
                 val body = model.noteMarkdown(key.id)
                 val hash = v3Cid(body.toByteArray(Charsets.UTF_8))
                 rememberNote(hash, body)
-                val copy = candidate.entity.payload.copyJson().put("noteId", copyId)
+                val copy = SyncV3Payload.overlay("note", candidate.entity.payload, remote, candidate.entity.payload, candidate.entity.hlc)
+                    .put("noteId", copyId)
                     .put("contentSha256", hash).put("contentCid", JSONObject.NULL).put("conflictOfNoteId", key.id)
                 saveConflictCopy(candidate.entity.copy(key = copyKey, version = "0", payload = copy), effective)
                 // A copy whose old locators were removed must follow the same recovery rules.
@@ -179,11 +704,41 @@ internal class SyncV3RoomStore(
             // Retain the old CAS base. The server will return the newer version when
             // the dirty intent submits, so state registers and concurrent notes can merge.
             if (preserve) continue
-            model.apply(entity, effective, markdown, assets)
+            try {
+                model.apply(entity, effective, markdown, assets)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: SyncV3Error) {
+                if (error.code == "library_changed") throw error
+                quarantineApplyFailure(key, entity.version, error.code)
+                continue
+            } catch (error: JSONException) {
+                quarantineApplyFailure(key, entity.version, error.javaClass.simpleName)
+                continue
+            } catch (error: IllegalArgumentException) {
+                quarantineApplyFailure(key, entity.version, error.javaClass.simpleName)
+                continue
+            }
+            hlcClock.observeRemote(entity.hlc)
+            db.execSQL(
+                "DELETE FROM sync3_quarantine WHERE scope=? AND entityType=? AND entityId=?",
+                arrayOf(scope, key.type, key.id)
+            )
             clearRebase(key)
+            clearPendingHlc(key)
             changed.add(key)
             effective[key] = entity
             save(entity, null)
+            if (key.type == "note") {
+                if (!entity.deleted && needsNoteHydration(entity)) {
+                    db.execSQL(
+                        "INSERT OR REPLACE INTO syncv3_pending_body VALUES(?,?,?)",
+                        arrayOf(scope, key.id, entity.payload.optString("contentSha256"))
+                    )
+                } else {
+                    db.execSQL("DELETE FROM syncv3_pending_body WHERE scope=? AND noteId=?", arrayOf(scope, key.id))
+                }
+            }
             if (entity.deleted) {
                 for (child in effective.values.filter { it.key != key && model.ownedBy(it, entity) }) {
                     if (child.key.type == "note") {
@@ -206,15 +761,68 @@ internal class SyncV3RoomStore(
         // A deferred snapshot still owns the locators projected from it.
         // Keep its library identity without advancing the updates checkpoint.
         writeCursor(library, if (deferred) "" else after)
+        if (isAdopt && !deferred) {
+            db.execSQL(
+                """INSERT INTO syncv3_meta(scope,lastHlc,serverClockOffsetMs,keyRingVersion,needsBootstrap) VALUES(?,?,?,0,0)
+                   ON CONFLICT(scope) DO UPDATE SET needsBootstrap=0""",
+                arrayOf<Any>(scope, hlcClock.lastHlc(), hlcClock.serverClockOffsetMs)
+            )
+            if (snapshot && presentKeys.isNotEmpty()) {
+                for (qKey in quarantinedKeys) {
+                    if (qKey !in presentKeys) {
+                        db.execSQL(
+                            "DELETE FROM sync3_quarantine WHERE scope=? AND entityType=? AND entityId=?",
+                            arrayOf(scope, qKey.type, qKey.id)
+                        )
+                    }
+                }
+            }
+        }
         !deferred
+    }
+
+    private fun quarantineApplyFailure(key: SyncV3EntityKey, version: String, reason: String) {
+        db.execSQL(
+            "INSERT OR REPLACE INTO sync3_quarantine VALUES(?,?,?,?,?,?,?)",
+            arrayOf<Any>(scope, key.type, key.id, version, reason, 0L, nowMillis())
+        )
+        diagnostic("sync_v3_pull_quarantined:${key.type}:$reason")
     }
 
     private fun writeCursor(library: String, after: String) =
         db.execSQL("INSERT OR REPLACE INTO syncv3_cursor VALUES(?,?,?)", arrayOf(scope, library, after))
 
+    private fun pendingHlcs(): Map<SyncV3EntityKey, Pair<String, String>> = db.query(
+        "SELECT type,id,localToken,hlc FROM syncv3_pending_hlc WHERE scope=?",
+        arrayOf(scope)
+    ).use { rows ->
+        buildMap {
+            while (rows.moveToNext()) {
+                put(SyncV3EntityKey(rows.getString(0), rows.getString(1)), rows.getString(2) to rows.getString(3))
+            }
+        }
+    }
+
+    private fun savePendingHlc(key: SyncV3EntityKey, localToken: String, hlc: String) {
+        db.execSQL(
+            "INSERT OR REPLACE INTO syncv3_pending_hlc(scope,type,id,localToken,hlc) VALUES(?,?,?,?,?)",
+            arrayOf(scope, key.type, key.id, localToken, hlc)
+        )
+    }
+
+    private fun clearPendingHlc(key: SyncV3EntityKey) {
+        db.execSQL(
+            "DELETE FROM syncv3_pending_hlc WHERE scope=? AND type=? AND id=?",
+            arrayOf(scope, key.type, key.id)
+        )
+    }
+
     override fun pending(): List<SyncV3Intent> = transaction {
         val known = saved()
         val recovering = rebases()
+        val shelved = publishQuarantineEntries()
+        val savedHlcs = pendingHlcs()
+        val now = nowMillis()
         val captured = model.capture(known.mapValues { it.value.entity })
         val suppressedBooks = captured.asSequence()
             .filter { it.entity.key.type == "book" && it.localToken == recovering[it.entity.key] }
@@ -223,9 +831,35 @@ internal class SyncV3RoomStore(
             .toSet()
         captured.mapNotNull { intent ->
             val key = intent.entity.key
-            if (key.type == "book_progress" && key.id in suppressedBooks) null
+            val shelvedEntry = shelved[key]
+            if (shelvedEntry != null && shelvedEntry.localToken == intent.localToken && now < shelvedEntry.nextRetryAt) null
+            else if (key.type == "book_progress" && key.id in suppressedBooks) null
             else if (!dirty(intent, known[key]) || intent.localToken == recovering[key]) null
-            else intent.copy(rebasing = key in recovering)
+            else {
+                if (shelvedEntry != null && shelvedEntry.localToken != intent.localToken) {
+                    clearPublishQuarantine(key)
+                }
+                val token = intent.localToken
+                val fixedHlc = if (token != null) {
+                    val existing = savedHlcs[key]
+                    if (existing != null && existing.first == token) {
+                        existing.second
+                    } else {
+                        hlcClock.next().also { savePendingHlc(key, token, it) }
+                    }
+                } else {
+                    hlcClock.next()
+                }
+                val updatedPayload = if (key.type == "bookmark" && !intent.entity.deleted) {
+                    intent.entity.payload.copyJson().put("updatedHlc", fixedHlc)
+                } else {
+                    intent.entity.payload
+                }
+                intent.copy(
+                    entity = intent.entity.copy(hlc = fixedHlc, payload = updatedPayload),
+                    rebasing = key in recovering
+                )
+            }
         }
     }
 
@@ -233,12 +867,13 @@ internal class SyncV3RoomStore(
         if ((!intent.rebasing && intent.entity.key.type != "book") || intent.localToken == null) return
         val dropped = transaction {
             val key = intent.entity.key
-            val known = saved().mapValues { it.value.entity }
-            if (model.capture(known, key).singleOrNull()?.localToken != intent.localToken) {
+            val (_, context) = savedContext(intent.entity)
+            if (model.capture(context, key).singleOrNull()?.localToken != intent.localToken) {
                 return@transaction false
             }
             db.execSQL("INSERT OR REPLACE INTO syncv3_rebase VALUES(?,?,?,?)",
                 arrayOf(scope, key.type, key.id, intent.localToken))
+            clearPendingHlc(key)
             true
         }
         if (dropped) {
@@ -252,29 +887,34 @@ internal class SyncV3RoomStore(
             !(saved?.entity?.deleted == true && candidate.entity.key.type in OWNERS)
 
     override fun acknowledge(original: SyncV3Intent, uploaded: SyncV3Entity) = transaction {
-        val rows = saved()
-        val current = rows.mapValues { it.value.entity }
+        val (own, current) = savedContext(uploaded)
         val captured = model.capture(current, uploaded.key).singleOrNull()
         // WorkManager submits a CAS against the wire state. It may run after a local rename.
         val matches = if (original.localToken != null) captured?.localToken == original.localToken
-            else !dirty(captured, rows[uploaded.key])
+            else !dirty(captured, own)
         if (matches || uploaded.deleted && uploaded.key.type in OWNERS) {
             model.apply(uploaded, current, markdown, assets)
             val baseline = model.capture(current + (uploaded.key to uploaded), uploaded.key).singleOrNull()
             save(uploaded, baseline?.localToken)
             clearRebase(uploaded.key)
+            clearPublishQuarantine(uploaded.key)
+            clearPendingHlc(uploaded.key)
         } else {
             // Acknowledge the uploaded version without covering a later edit.
-            save(uploaded, rows[uploaded.key]?.baseline)
+            save(uploaded, own?.baseline)
         }
-        if (uploaded.deleted) current.values.filter {
-            it.key.type != "note" && model.ownedBy(it, uploaded)
-        }.forEach { delete(it.key) }
+        if (uploaded.deleted) {
+            when (uploaded.key.type) {
+                "book" -> delete(SyncV3EntityKey("book_progress", uploaded.key.id))
+                "channel" -> delete(SyncV3EntityKey("channel_cursor", uploaded.key.id))
+                "note" -> db.execSQL("DELETE FROM syncv3_pending_body WHERE scope=? AND noteId=?", arrayOf(scope, uploaded.key.id))
+            }
+        }
     }
 
     override fun saveConflictCopy(intent: SyncV3Intent) = transaction {
-        val current = saved().mapValues { it.value.entity }
-        saveConflictCopy(intent.entity, current)
+        val (_, context) = savedContext(intent.entity)
+        saveConflictCopy(intent.entity, context)
     }
 
     private fun saveConflictCopy(entity: SyncV3Entity, current: Map<SyncV3EntityKey, SyncV3Entity>) {
@@ -285,8 +925,8 @@ internal class SyncV3RoomStore(
     }
 
     fun isCurrent(intent: SyncV3Intent): Boolean = transaction {
-        val known = saved().mapValues { it.value.entity }
-        model.capture(known, intent.entity.key).singleOrNull()?.localToken == intent.localToken
+        val (_, context) = savedContext(intent.entity)
+        model.capture(context, intent.entity.key).singleOrNull()?.localToken == intent.localToken
     }
 
     fun hasNote(hash: String) = hash in markdown
@@ -297,7 +937,27 @@ internal class SyncV3RoomStore(
     fun rememberNote(hash: String, value: String) { markdown[hash] = value }
     override fun blob(cid: String): ByteArray? = readBlob(cid)
     override fun itemTimes(channelId: String): Map<String, Long> = transaction {
-        model.itemTimes(saved().values.map { it.entity }, channelId)
+        val channel = savedOne(SyncV3EntityKey("channel", channelId))?.entity
+        val known = buildList {
+            if (channel != null) add(channel)
+            db.query(
+                "SELECT type,id,revision,hlc,payload,deleted FROM syncv3_entity WHERE scope=? AND type='bookmark'",
+                arrayOf(scope)
+            ).use { rows ->
+                while (rows.moveToNext()) {
+                    add(
+                        SyncV3Entity(
+                            SyncV3EntityKey(rows.getString(0), rows.getString(1)),
+                            rows.getString(2),
+                            rows.getString(3),
+                            JSONObject(rows.getString(4)),
+                            rows.getInt(5) != 0
+                        )
+                    )
+                }
+            }
+        }
+        model.itemTimes(known, channelId)
     }
 
     private fun clearRebase(key: SyncV3EntityKey) =
@@ -305,6 +965,8 @@ internal class SyncV3RoomStore(
 
     private fun delete(key: SyncV3EntityKey) {
         clearRebase(key)
+        clearPublishQuarantine(key)
+        clearPendingHlc(key)
         db.execSQL("DELETE FROM syncv3_entity WHERE scope=? AND type=? AND id=?", arrayOf(scope, key.type, key.id))
     }
 
@@ -318,6 +980,21 @@ internal class SyncV3RoomStore(
 
     companion object {
         private val OWNERS = setOf("book", "channel", "folder")
+        private const val EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        internal const val BASE_SHELVE_BACKOFF_MS = 60_000L
+        internal const val MAX_SHELVE_BACKOFF_MS = 24L * 60L * 60L * 1000L
+    }
+}
+
+internal fun pendingSyncV3NoteIds(db: SupportSQLiteDatabase): Set<String> {
+    val exists = db.query(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='syncv3_pending_body' LIMIT 1"
+    ).use { it.moveToFirst() }
+    if (!exists) return emptySet()
+    return db.query("SELECT DISTINCT noteId FROM syncv3_pending_body").use { rows ->
+        buildSet {
+            while (rows.moveToNext()) add(rows.getString(0))
+        }
     }
 }
 

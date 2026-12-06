@@ -425,6 +425,47 @@ class PhoneCompanionRepository(
         store.prune(retainedMarkers)
     }
 
+    /**
+     * Keep only the newest [maxBytes] of ordinary RSS articles locally.
+     * Favorites, watch-later, independent saved articles, imported content, book chapters,
+     * and provenance-protected records are never evicted.
+     */
+    suspend fun pruneRssArticlesToByteLimit(
+        maxBytes: Long = DEFAULT_RSS_ARTICLE_RETENTION_BYTES
+    ): Int = withContext(Dispatchers.IO) {
+        require(maxBytes >= 0L) { "RSS 保留空间上限不能为负数" }
+        val candidates = articleDao.getRssRetentionCandidates()
+        if (candidates.isEmpty()) return@withContext 0
+        var retainedBytes = 0L
+        var exceeded = false
+        val evictIds = mutableListOf<String>()
+        candidates.forEach { candidate ->
+            if (exceeded) {
+                evictIds += candidate.articleId
+                return@forEach
+            }
+            val externalBytes = buildSet {
+                candidate.contentTextMarker?.let(::add)
+                candidate.contentHtmlMarker?.let(::add)
+            }.sumOf { marker ->
+                articleContentStore?.textChunkHandle(marker)?.byteLength ?: 0L
+            }
+            val entryBytes = (candidate.inlineBytes + externalBytes).coerceAtLeast(1L)
+            if (retainedBytes + entryBytes <= maxBytes) {
+                retainedBytes += entryBytes
+            } else {
+                exceeded = true
+                evictIds += candidate.articleId
+            }
+        }
+        if (evictIds.isEmpty()) return@withContext 0
+        evictIds.chunked(RSS_RETENTION_DELETE_BATCH_SIZE).forEach { batch ->
+            articleDao.deleteByIds(batch)
+        }
+        pruneUnreferencedArticleContent()
+        evictIds.size
+    }
+
     internal suspend fun hasReadableImportedArticleBody(articleId: String): Boolean =
         withContext(Dispatchers.IO) {
             val row = articleDao.getById(articleId) ?: return@withContext false
@@ -2269,6 +2310,9 @@ class PhoneCompanionRepository(
                     }
                 }
             }
+            if (!ImportedContentIds.isImportedContentUrl(imported.url)) {
+                pruneRssArticlesToByteLimit()
+            }
         }
         return PhoneRssSourceImportResult(source, articles.size, skippedArticleCount)
     }
@@ -3342,6 +3386,8 @@ class PhoneCompanionRepository(
         private const val SYNC_KIND_ARTICLE = "article"
         private const val SYNC_KIND_RSS_SOURCE = "rssSource"
         private const val SYNC_ID_QUERY_BATCH_SIZE = 800
+        const val DEFAULT_RSS_ARTICLE_RETENTION_BYTES = 200L * 1024L * 1024L
+        private const val RSS_RETENTION_DELETE_BATCH_SIZE = 450
         private const val MAX_INLINE_CONTENT_CHARS = 100_000
         private const val MAX_REPAIRED_TITLE_CHARS = 80
         private const val MIN_HTML_TOC_LINKS = 3

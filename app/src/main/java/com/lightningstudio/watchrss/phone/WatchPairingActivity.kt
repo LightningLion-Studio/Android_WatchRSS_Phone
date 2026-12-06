@@ -191,12 +191,18 @@ private fun WatchPairingScreen(viewModel: WatchPairingViewModel, onClose: () -> 
                 is WatchPairingState.Done -> {
                     Lead(when {
                         current.cloudReady -> "手表已绑定，云同步已可用"
+                        current.bound && current.cloudError == null -> "手表已绑定"
                         current.bound -> "手表已绑定，云同步授权未完成"
                         else -> "绑定未完成"
                     })
-                    if (current.cloudReady) Muted("手表已登录当前账号，并已保存云密钥。")
+                    when {
+                        current.cloudReady -> Muted("手表已登录当前账号，并已保存云密钥。")
+                        current.bound && current.cloudError == null -> Muted("手表已登录当前账号，可以开始蓝牙同步。")
+                    }
                     current.cloudError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                    current.finishError?.let { Muted("$it 账号和云密钥已保存，无需重新绑定。") }
+                    current.finishError?.let {
+                        Muted(if (current.cloudReady) "$it 账号和云密钥已保存，无需重新绑定。" else "$it 账号已保存，无需重新绑定。")
+                    }
                     if (current.canRetry) Button(onClick = { viewModel.retry() }, modifier = Modifier.fillMaxWidth()) { Text("重试云同步授权") }
                     (if (current.canRetry) OutlinedButton(onClick = onClose, modifier = Modifier.fillMaxWidth()) { Text("完成") }
                         else Button(onClick = onClose, modifier = Modifier.fillMaxWidth()) { Text("完成") })

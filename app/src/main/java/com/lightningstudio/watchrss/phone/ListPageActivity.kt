@@ -58,6 +58,7 @@ import com.lightningstudio.watchrss.phone.data.db.PhoneRssSourceEntity
 import com.lightningstudio.watchrss.phone.data.importer.LocalFileImportTarget
 import com.lightningstudio.watchrss.phone.data.importer.classifyLocalFileImport
 import com.lightningstudio.watchrss.phone.data.note.NoteImportExportService
+import com.lightningstudio.watchrss.phone.offline.OfflineItemKey
 import com.lightningstudio.watchrss.phone.ui.DeleteConflictDialog
 import com.lightningstudio.watchrss.phone.ui.SharedImportDialog
 import com.lightningstudio.watchrss.phone.ui.SupportContactBlockingAlert
@@ -113,7 +114,8 @@ class ListPageActivity : ComponentActivity() {
             container.usageTelemetry,
             container.backupService,
             container.tipManager,
-            container::requestCloudSyncAfterLocalChange
+            container::requestCloudSyncAfterLocalChange,
+            container.offlineDownloadManager
         )
     }
     private val noteImportService by lazy {
@@ -227,6 +229,8 @@ class ListPageActivity : ComponentActivity() {
                     },
                     onDismissMessage = viewModel::clearMessage,
                     onDismissSupportAlert = viewModel::dismissSupportAlert,
+                    onDownloadSourceOffline = viewModel::downloadSourceOffline,
+                    onDownloadArticleOffline = viewModel::downloadArticleOffline,
                 )
 
                 // 全局对话框（与 MainActivity 共享同一套状态）
@@ -443,7 +447,9 @@ fun ListPageScreen(
     onImportArticle: () -> Unit,
     onImportFile: () -> Unit,
     onDismissMessage: () -> Unit,
-    onDismissSupportAlert: () -> Unit
+    onDismissSupportAlert: () -> Unit,
+    onDownloadSourceOffline: (String) -> Unit = {},
+    onDownloadArticleOffline: (String) -> Unit = {}
 ) {
     val currentTab = pageType.toMainTab()
 
@@ -566,7 +572,9 @@ fun ListPageScreen(
                             onOpenSource = onOpenSource,
                             onMoveToTop = onMoveRssSourceToTop,
                             onTogglePinned = onToggleRssSourcePinned,
-                            onDelete = onDeleteRssSource
+                            onDelete = onDeleteRssSource,
+                            offlineDownloadStates = uiState.offlineDownloadStates,
+                            onDownloadSourceOffline = onDownloadSourceOffline
                         )
                     }
                 }
@@ -601,7 +609,9 @@ fun ListPageScreen(
                                     onToggleFavorite = onToggleFavorite,
                                     onToggleWatchLater = onToggleWatchLater,
                                     onDeleteArticle = onDeleteArticle,
-                                    canDeleteArticle = canDeleteArticle(article)
+                                    canDeleteArticle = canDeleteArticle(article),
+                                    offlineState = uiState.offlineDownloadStates[OfflineItemKey.article(article.articleId)],
+                                    onDownloadOffline = { onDownloadArticleOffline(article.articleId) }
                                 )
                             }
                         }

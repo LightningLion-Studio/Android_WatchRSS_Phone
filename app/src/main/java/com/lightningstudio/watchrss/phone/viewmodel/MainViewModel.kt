@@ -55,6 +55,9 @@ import kotlinx.coroutines.flow.first
 import com.lightningstudio.watchrss.phone.data.db.PhoneLlmTokenUsageDailyPojo
 import com.lightningstudio.watchrss.phone.data.db.PhoneLlmTokenUsageRepository
 import com.lightningstudio.watchrss.phone.data.db.PhoneLlmTokenUsageStatisticsPojo
+import com.lightningstudio.watchrss.phone.offline.OfflineDownloadEvent
+import com.lightningstudio.watchrss.phone.offline.OfflineDownloadManager
+import com.lightningstudio.watchrss.phone.offline.OfflineDownloadState
 import com.lightningstudio.watchrss.phone.tips.TipEvents
 import com.lightningstudio.watchrss.phone.tips.TipManager
 import com.lightningstudio.watchrss.phone.ui.SupportContactAlertUi
@@ -87,7 +90,8 @@ data class MainUiState(
     val txtUpdatePrompt: TxtUpdatePromptUi? = null,
     val llmTokenUsageStats: PhoneLlmTokenUsageStatisticsPojo? = null,
     val llmTokenUsageDaily: List<PhoneLlmTokenUsageDailyPojo> = emptyList(),
-    val supportAlert: SupportContactAlertUi? = null
+    val supportAlert: SupportContactAlertUi? = null,
+    val offlineDownloadStates: Map<String, OfflineDownloadState> = emptyMap()
 )
 
 data class MainSyncProgressUi(
@@ -201,7 +205,8 @@ class MainViewModel(
     private val usageTelemetry: PhoneUsageTelemetry,
     private val backupService: WatchRssBackupService,
     private val tipManager: TipManager,
-    private val onLocalContentChanged: () -> Unit = {}
+    private val onLocalContentChanged: () -> Unit = {},
+    private val offlineDownloadManager: OfflineDownloadManager? = null
 ) : ViewModel() {
     private var pendingLocalContentInspection: PhoneLocalContentImportInspection? = null
     private val _toastEvent = MutableSharedFlow<String>(extraBufferCapacity = 1)
@@ -224,6 +229,8 @@ class MainViewModel(
     private var smoothedSyncProgressTarget: MainSyncProgressUi? = null
     private var verificationTransitionJob: Job? = null
     private var verificationProgressTarget: MainSyncProgressUi? = null
+
+    private val emptyOfflineStates = MutableStateFlow<Map<String, OfflineDownloadState>>(emptyMap())
 
     val uiState: StateFlow<MainUiState> = combine(
         combine(
@@ -254,8 +261,9 @@ class MainViewModel(
         },
         llmTokenUsageRepository.observeStatistics(),
         llmTokenUsageRepository.observeDaily(),
+        offlineDownloadManager?.states ?: emptyOfflineStates,
         sessionState
-    ) { lists, llmStats, llmDaily, state ->
+    ) { lists, llmStats, llmDaily, offlineStates, state ->
         state.copy(
             rssSources = lists.rssSources,
             rssArticles = lists.rssArticles,
@@ -264,7 +272,8 @@ class MainViewModel(
             favorites = lists.favorites,
             watchLater = lists.watchLater,
             llmTokenUsageStats = llmStats,
-            llmTokenUsageDaily = llmDaily
+            llmTokenUsageDaily = llmDaily,
+            offlineDownloadStates = offlineStates
         )
     }.stateIn(
         viewModelScope,
@@ -277,6 +286,27 @@ class MainViewModel(
             runCatching { repository.repairImportedContentSourceStates() }
             runCatching { repository.repairImportedContentTitles() }
         }
+        offlineDownloadManager?.let { manager ->
+            viewModelScope.launch {
+                manager.events.collect { event ->
+                    when (event) {
+                        is OfflineDownloadEvent.Failed -> _toastEvent.tryEmit(event.message)
+                    }
+                }
+            }
+        }
+    }
+
+    fun downloadBookOffline(bookId: String) {
+        offlineDownloadManager?.downloadBookOffline(bookId)
+    }
+
+    fun downloadSourceOffline(sourceUrl: String) {
+        offlineDownloadManager?.downloadSourceOffline(sourceUrl)
+    }
+
+    fun downloadArticleOffline(articleId: String) {
+        offlineDownloadManager?.downloadArticleOffline(articleId)
     }
 
     fun updateUrlInput(value: String) {

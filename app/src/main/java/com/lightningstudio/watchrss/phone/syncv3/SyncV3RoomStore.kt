@@ -192,6 +192,29 @@ internal class SyncV3RoomStore(
     }
 
     fun entities(): List<SyncV3Entity> = transaction { saved().values.map { it.entity } }
+    fun entity(key: SyncV3EntityKey): SyncV3Entity? = transaction { savedOne(key)?.entity }
+    fun bookmarkByArticleId(articleId: String): SyncV3Entity? = transaction {
+        db.query(
+            "SELECT id,revision,hlc,payload,deleted FROM syncv3_entity WHERE scope=? AND type='bookmark' AND deleted=0",
+            arrayOf(scope)
+        ).use { rows ->
+            while (rows.moveToNext()) {
+                val payload = JSONObject(rows.getString(3))
+                val match = payload.stringOrNull("articleId") == articleId ||
+                    payload.stringOrNull("itemId") == articleId
+                if (match) {
+                    return@transaction SyncV3Entity(
+                        SyncV3EntityKey("bookmark", rows.getString(0)),
+                        rows.getString(1),
+                        rows.getString(2),
+                        payload,
+                        rows.getInt(4) != 0
+                    )
+                }
+            }
+            null
+        }
+    }
     fun migrationIntents(head: SyncV2PhoneProduct.V3FenceHead? = null): List<SyncV3Intent> =
         transaction { model.capture(emptyMap(), fence = head) }
 

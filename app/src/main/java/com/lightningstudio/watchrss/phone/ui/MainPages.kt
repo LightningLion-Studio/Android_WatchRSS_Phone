@@ -59,6 +59,8 @@ import kotlinx.coroutines.launch
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
 import com.lightningstudio.watchrss.phone.data.db.PhoneRssSourceEntity
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
+import com.lightningstudio.watchrss.phone.offline.OfflineDownloadState
+import com.lightningstudio.watchrss.phone.offline.OfflineItemKey
 import com.lightningstudio.watchrss.phone.ui.theme.AppCard
 import com.lightningstudio.watchrss.phone.ui.theme.AppPrimaryCard
 import com.lightningstudio.watchrss.phone.ui.theme.AppListCard
@@ -332,7 +334,9 @@ fun ChannelsPage(
     onOpenSource: (PhoneRssSourceEntity) -> Unit,
     onMoveToTop: (PhoneRssSourceEntity) -> Unit,
     onTogglePinned: (PhoneRssSourceEntity) -> Unit,
-    onDelete: (PhoneRssSourceEntity) -> Unit
+    onDelete: (PhoneRssSourceEntity) -> Unit,
+    offlineDownloadStates: Map<String, OfflineDownloadState> = emptyMap(),
+    onDownloadSourceOffline: (String) -> Unit = {}
 ) {
     if (sources.isEmpty()) {
         Text(
@@ -350,7 +354,9 @@ fun ChannelsPage(
             onClick = { onOpenSource(source) },
             onMoveToTop = { onMoveToTop(source) },
             onTogglePinned = { onTogglePinned(source) },
-            onDelete = { onDelete(source) }
+            onDelete = { onDelete(source) },
+            offlineState = offlineDownloadStates[OfflineItemKey.source(source.url)],
+            onDownloadOffline = { onDownloadSourceOffline(source.url) }
         )
     }
 }
@@ -363,7 +369,9 @@ fun SourceRow(
     onClick: () -> Unit,
     onMoveToTop: () -> Unit,
     onTogglePinned: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    offlineState: OfflineDownloadState? = null,
+    onDownloadOffline: () -> Unit = {}
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val backgroundBrush = if (source.isPinned) appPinnedListCardGradient() else null
@@ -381,12 +389,23 @@ fun SourceRow(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = source.title.ifBlank { source.url },
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = source.title.ifBlank { source.url },
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OfflineDownloadButton(
+                        state = offlineState,
+                        onDownloadClick = onDownloadOffline
+                    )
+                }
                 source.description.takeIf { it.isNotBlank() }?.let {
                     Text(
                         text = it,
@@ -449,7 +468,9 @@ fun ArticleRow(
     onToggleFavorite: (PhoneArticleEntity) -> Unit,
     onToggleWatchLater: (PhoneArticleEntity) -> Unit,
     onDeleteArticle: (PhoneArticleEntity) -> Unit,
-    canDeleteArticle: Boolean
+    canDeleteArticle: Boolean,
+    offlineState: OfflineDownloadState? = null,
+    onDownloadOffline: () -> Unit = {}
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     Box(modifier = Modifier.fillMaxWidth()) {
@@ -469,12 +490,23 @@ fun ArticleRow(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = article.title.ifBlank { article.url },
-                    style = MaterialTheme.typography.bodyLarge,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = article.title.ifBlank { article.url },
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OfflineDownloadButton(
+                        state = offlineState,
+                        onDownloadClick = onDownloadOffline
+                    )
+                }
                 val sourceLabel = article.rssSourceTitle?.takeIf { it.isNotBlank() } ?: article.siteName
                 if (sourceLabel.isNotBlank()) {
                     Text(

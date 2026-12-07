@@ -108,7 +108,9 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -158,6 +160,8 @@ import com.lightningstudio.watchrss.phone.data.backup.BackupImportMode
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
 import com.lightningstudio.watchrss.phone.data.db.PhoneRssSourceEntity
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
+import com.lightningstudio.watchrss.phone.offline.OfflineDownloadState
+import com.lightningstudio.watchrss.phone.offline.OfflineItemKey
 import com.lightningstudio.watchrss.phone.data.repo.PhoneImportedTextReader
 import com.lightningstudio.watchrss.phone.data.storage.AppStorageManager
 import com.lightningstudio.watchrss.phone.platform.OnlineNovelLinkDetector
@@ -234,6 +238,14 @@ private fun pinnedMainContentChannelContainerColor(): Color {
         progress = if (isDark) 0.06f else 0.04f
     )
 }
+
+private data class OfflineDownloadUiBridge(
+    val states: Map<String, OfflineDownloadState> = emptyMap(),
+    val onDownloadSourceOffline: (String) -> Unit = {},
+    val onDownloadArticleOffline: (String) -> Unit = {}
+)
+
+private val LocalOfflineDownloadUi = compositionLocalOf { OfflineDownloadUiBridge() }
 
 private data class ReaderLeftPaneReturnState(
     val channelKey: String,
@@ -375,6 +387,8 @@ fun MainScreen(
     onShowManualConflictOptions: () -> Unit,
     onDismissMessage: () -> Unit,
     onDismissSupportAlert: () -> Unit,
+    onDownloadSourceOffline: (String) -> Unit = {},
+    onDownloadArticleOffline: (String) -> Unit = {},
     tipSuppression: TipSuppressionState? = null,
     supportDestination: String? = null,
     onSupportDestinationConsumed: () -> Unit = {}
@@ -761,6 +775,19 @@ fun MainScreen(
         }
     }
 
+    val offlineUiBridge = remember(
+        uiState.offlineDownloadStates,
+        onDownloadSourceOffline,
+        onDownloadArticleOffline
+    ) {
+        OfflineDownloadUiBridge(
+            states = uiState.offlineDownloadStates,
+            onDownloadSourceOffline = onDownloadSourceOffline,
+            onDownloadArticleOffline = onDownloadArticleOffline
+        )
+    }
+
+    CompositionLocalProvider(LocalOfflineDownloadUi provides offlineUiBridge) {
     AdaptiveWindowScope(modifier = Modifier.fillMaxSize()) { windowInfo ->
         SideEffect {
             isMediumOrExpandedLayout = windowInfo.isMediumOrExpanded
@@ -2158,6 +2185,7 @@ fun MainScreen(
                 }
             }
         }
+    }
     }
     }
 
@@ -3700,7 +3728,8 @@ private fun buildContentChannels(
     )
     val sourceChannels = uiState.rssSources.map { source ->
         val isImportedTextSource = ImportedContentIds.isImportedTextSourceUrl(source.url)
-        val isImportedEpubSource = ImportedContentIds.isImportedEpubSourceUrl(source.url)
+        val isImportedEpubSource = ImportedContentIds.isImportedEpubSourceUrl(source.url) ||
+            source.url.startsWith("watchrss://book/")
         val isImportedSource = isImportedTextSource || isImportedEpubSource
         val articles = if (isImportedTextSource) {
             uiState.importedContentArticles
@@ -4514,6 +4543,8 @@ private fun MorphingMainScreenArticleRow(
                 modifier = Modifier.padding(lerpMainDp(14.dp, 16.dp, paneProgress)),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val offlineUi = LocalOfflineDownloadUi.current
+                val offlineState = offlineUi.states[OfflineItemKey.article(article.articleId)]
                 Row(verticalAlignment = Alignment.Top) {
                     Text(
                         text = article.title.ifBlank { article.url },
@@ -4523,6 +4554,10 @@ private fun MorphingMainScreenArticleRow(
                         maxLines = ARTICLE_CARD_TITLE_LINES,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
+                    )
+                    OfflineDownloadButton(
+                        state = offlineState,
+                        onDownloadClick = { offlineUi.onDownloadArticleOffline(article.articleId) }
                     )
                     Box(
                         modifier = Modifier
@@ -4782,18 +4817,27 @@ private fun MainScreenArticleListRow(
         colors = cardColors,
         shape = MaterialTheme.shapes.medium
     ) {
+        val offlineUi = LocalOfflineDownloadUi.current
+        val offlineState = offlineUi.states[OfflineItemKey.article(article.articleId)]
         Column(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = article.title.ifBlank { article.url },
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                minLines = ARTICLE_CARD_TITLE_LINES,
-                maxLines = ARTICLE_CARD_TITLE_LINES,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(verticalAlignment = Alignment.Top) {
+                Text(
+                    text = article.title.ifBlank { article.url },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    minLines = ARTICLE_CARD_TITLE_LINES,
+                    maxLines = ARTICLE_CARD_TITLE_LINES,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                OfflineDownloadButton(
+                    state = offlineState,
+                    onDownloadClick = { offlineUi.onDownloadArticleOffline(article.articleId) }
+                )
+            }
             val sourceLabel = article.rssSourceTitle?.takeIf { it.isNotBlank() } ?: article.siteName
             if (sourceLabel.isNotBlank()) {
                 Text(
@@ -5046,19 +5090,63 @@ private fun ChannelPage(
                 onRefresh = onRefreshSource,
                 modifier = Modifier.fillMaxSize(),
             ) {
+                val offlineUi = LocalOfflineDownloadUi.current
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = mainContentPadding(contentPadding, windowInfo),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     if (channel == null || channel.articles.isEmpty()) {
-                        item {
-                            EmptyStateCard(
-                                icon = { MainContentChannelLeadingIcon(channel?.icon ?: MainContentChannelIcon.ARTICLE) },
-                                title = channel?.emptyTitle ?: "暂无文章",
-                                text = channel?.emptyText ?: "频道不存在",
-                                modifier = Modifier.testTag("channel_empty")
-                            )
+                        val channelSourceUrl = channel?.source?.url
+                        val channelOfflineState = channelSourceUrl?.let { offlineUi.states[OfflineItemKey.source(it)] }
+                        if (channelSourceUrl != null && channelOfflineState != null) {
+                            item {
+                                ElevatedCard(
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(16.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Text(
+                                                text = when (channelOfflineState) {
+                                                    OfflineDownloadState.CloudOnly -> "内容仅在云端"
+                                                    OfflineDownloadState.Queued -> "等待离线下载"
+                                                    is OfflineDownloadState.Downloading ->
+                                                        "正在离线下载 ${(channelOfflineState.progress.coerceIn(0f, 1f) * 100).toInt()}%"
+                                                },
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "点击右侧图标下载全部章节到本地离线阅读",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        OfflineDownloadButton(
+                                            state = channelOfflineState,
+                                            onDownloadClick = { offlineUi.onDownloadSourceOffline(channelSourceUrl) }
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            item {
+                                EmptyStateCard(
+                                    icon = { MainContentChannelLeadingIcon(channel?.icon ?: MainContentChannelIcon.ARTICLE) },
+                                    title = channel?.emptyTitle ?: "暂无文章",
+                                    text = channel?.emptyText ?: "频道不存在",
+                                    modifier = Modifier.testTag("channel_empty")
+                                )
+                            }
                         }
                     } else {
                         items(channel.articles, key = { it.articleId }) { article ->
@@ -5416,6 +5504,10 @@ private fun MainContentChannelRow(
         defaultCardColors
     }
 
+    val offlineUi = LocalOfflineDownloadUi.current
+    val sourceUrl = channel.source?.url
+    val offlineState = sourceUrl?.let { offlineUi.states[OfflineItemKey.source(it)] }
+
     ElevatedCard(
         onClick = onClick,
         modifier = modifier
@@ -5446,6 +5538,16 @@ private fun MainContentChannelRow(
             },
             leadingContent = {
                 MainContentChannelLeadingIcon(channel.icon)
+            },
+            trailingContent = if (sourceUrl != null && offlineState != null) {
+                {
+                    OfflineDownloadButton(
+                        state = offlineState,
+                        onDownloadClick = { offlineUi.onDownloadSourceOffline(sourceUrl) }
+                    )
+                }
+            } else {
+                null
             }
         )
     }
@@ -5539,7 +5641,13 @@ private fun MainScreenSourceRow(
                     MainContentChannelLeadingIcon(icon)
                 },
                 trailingContent = {
+                    val offlineUi = LocalOfflineDownloadUi.current
+                    val offlineState = offlineUi.states[OfflineItemKey.source(source.url)]
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        OfflineDownloadButton(
+                            state = offlineState,
+                            onDownloadClick = { offlineUi.onDownloadSourceOffline(source.url) }
+                        )
                         IconButton(
                             onClick = { menuExpanded = true },
                             modifier = Modifier.testTag("source_menu")
@@ -5616,6 +5724,8 @@ private fun MainScreenArticleRow(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val offlineUi = LocalOfflineDownloadUi.current
+                val offlineState = offlineUi.states[OfflineItemKey.article(article.articleId)]
                 Row(verticalAlignment = Alignment.Top) {
                     Text(
                         text = article.title.ifBlank { article.url },
@@ -5625,6 +5735,10 @@ private fun MainScreenArticleRow(
                         maxLines = ARTICLE_CARD_TITLE_LINES,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
+                    )
+                    OfflineDownloadButton(
+                        state = offlineState,
+                        onDownloadClick = { offlineUi.onDownloadArticleOffline(article.articleId) }
                     )
                     if (mainScreenCanDeleteArticle) {
                         Box {

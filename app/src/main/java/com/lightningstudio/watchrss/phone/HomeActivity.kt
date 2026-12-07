@@ -91,7 +91,8 @@ class HomeActivity : ComponentActivity() {
             container.usageTelemetry,
             container.backupService,
             container.tipManager,
-            container::requestCloudSyncAfterLocalChange
+            container::requestCloudSyncAfterLocalChange,
+            container.offlineDownloadManager
         )
     }
 
@@ -306,6 +307,8 @@ class HomeActivity : ComponentActivity() {
                     onDismissMessage = viewModel::clearMessage,
                     onDismissSupportAlert = viewModel::dismissSupportAlert,
                     onImportFile = ::selectLocalFile,
+                    onDownloadSourceOffline = viewModel::downloadSourceOffline,
+                    onDownloadArticleOffline = viewModel::downloadArticleOffline,
                     tipSuppression = tipSuppression
                 )
                     }

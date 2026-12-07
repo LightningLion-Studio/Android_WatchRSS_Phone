@@ -1583,7 +1583,9 @@ class PhoneCloudSyncService(
         update(CloudSyncPhase.NEEDS_RECOVERY, "本机已重新登记，请使用恢复词或设备授权")
     }
 
-    private val readingPriority = CloudReadingPriority()
+    internal val priorityGate = com.lightningstudio.watchrss.phone.offline.DownloadPriorityGate()
+    internal var onSyncV3CatalogSynced: () -> Unit = {}
+    private val readingPriority = CloudReadingPriority(priorityGate)
     private val readingManifests = object : LinkedHashMap<String, CloudSnapshotManifest>(4, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CloudSnapshotManifest>?) = size > 4
     }
@@ -1600,12 +1602,42 @@ class PhoneCloudSyncService(
                 article.contentText.isNotBlank() && !article.contentText.contains('\n') && article.contentText.length > 280 &&
                 !com.lightningstudio.watchrss.phone.data.local.isArticleContentMarker(article.contentText)
             if (com.lightningstudio.watchrss.phone.BuildConfig.DEBUG) android.util.Log.d("WatchRssBody", "open textChars=${article.contentText.length} html=${!article.contentHtml.isNullOrBlank()} legacyFlat=$legacyFlatEpub deleted=${article.deleted}")
-            if (article.deleted || !com.lightningstudio.watchrss.phone.data.model.ImportedContentIds.isImportedContentUrl(article.url)) {
+            if (article.deleted) return@withContext article
+            val isImported = com.lightningstudio.watchrss.phone.data.model.ImportedContentIds.isImportedContentUrl(article.url)
+            if (!legacyFlatEpub && repository.hasReadableLocalArticleBody(articleId)) return@withContext article
+            if (!isImported) {
+                // Cloud-only bookmark / article whose body hasn't been persisted locally yet: fetch at Priority 1.
+                val session = accountRepository.session.value
+                if (session != null && session.isUsableForAuthentication && syncV3Activated(session)) {
+                    priorityGate.withCatalogOrForeground {
+                        runCatching {
+                            downloadSyncV3ArticleOffline(articleId, beforeChunk = {}, onProgress = {})
+                        }
+                    }
+                    return@withContext repository.getArticle(articleId) ?: article
+                }
                 return@withContext article
             }
-            if (!legacyFlatEpub && repository.hasReadableImportedArticleBody(articleId)) return@withContext article
             if (usesSyncV2) {
-                restoreCurrentLibrary()
+                val session = accountRepository.session.value
+                if (session != null && session.isUsableForAuthentication && syncV3Activated(session)) {
+                    priorityGate.withCatalogOrForeground {
+                        val parentBookId = repository.bookIdForArticle(articleId)
+                        if (parentBookId != null) {
+                            downloadSyncV3BookOffline(parentBookId, beforeChunk = {}, onProgress = {})
+                        } else {
+                            downloadSyncV3ArticleOffline(articleId, beforeChunk = {}, onProgress = {})
+                        }
+                    }
+                    val restored = repository.getArticle(articleId) ?: throw MissingCloudBodyException()
+                    if (!restored.deleted && !repository.hasReadableImportedArticleBody(articleId)) {
+                        throw MissingCloudBodyException()
+                    }
+                    return@withContext restored
+                }
+                priorityGate.withCatalogOrForeground {
+                    restoreCurrentLibrary()
+                }
                 val restored = repository.getArticle(articleId) ?: throw MissingCloudBodyException()
                 if (!restored.deleted && !repository.hasReadableImportedArticleBody(articleId)) {
                     throw MissingCloudBodyException()
@@ -2154,11 +2186,13 @@ class PhoneCloudSyncService(
                     checkApprovalOwner(session)
                     if (!syncV3Activated(session)) keyManager.syncV2Write(session.userId, "sync-v3-active", "1")
                     product.release()
-                    val adopted = openSyncV3(session, ready).use { runtime ->
-                        val roundStatus = if (restoreCurrent) JSONObject(status.toString()).put("writable", false) else status
-                        runtime.round(roundStatus).also { complete ->
-                            if (complete && roundStatus.getBoolean("writable") && runtime.hasRepack()) {
-                                SyncV3RepackWorker.schedule(appContext)
+                    val adopted = priorityGate.withCatalogOrForeground {
+                        openSyncV3(session, ready).use { runtime ->
+                            val roundStatus = if (restoreCurrent) JSONObject(status.toString()).put("writable", false) else status
+                            runtime.round(roundStatus).also { complete ->
+                                if (complete && roundStatus.getBoolean("writable") && runtime.hasRepack()) {
+                                    SyncV3RepackWorker.schedule(appContext)
+                                }
                             }
                         }
                     }
@@ -2170,6 +2204,7 @@ class PhoneCloudSyncService(
                     _formatStatus.value = _formatStatus.value.copy(upgradeRequired = false)
                     update(CloudSyncPhase.COMPLETE, if (restoreCurrent) "当前云端资料库已恢复" else "云同步完成", ready.member,
                         completedAt = maxOf(System.currentTimeMillis(), _state.value.lastCompletedAt + 1))
+                    onSyncV3CatalogSynced()
                 }
             },
             migrate = migrate@{ status ->
@@ -2228,6 +2263,86 @@ class PhoneCloudSyncService(
                 paused.value || cloudResetPaused(session) || libraryOwnerConflict(session.userId)) return@withContext null
             openSyncV3(session, bootstrap).use { block(it) }
         }
+
+    internal fun activeSyncV3Scope(): String? {
+        val session = accountRepository.session.value ?: return null
+        if (!session.isUsableForAuthentication || cloudResetPaused(session) || libraryOwnerConflict(session.userId)) {
+            return null
+        }
+        return client.scopeId(session)
+    }
+
+    internal fun allowBackgroundOfflinePrefetch(): Boolean {
+        val session = accountRepository.session.value ?: return false
+        if (!session.isUsableForAuthentication || accountRepository.cloudSessionChanging ||
+            paused.value || cloudResetPaused(session) || bluetoothFence.active ||
+            libraryOwnerConflict(session.userId) || !syncV3Activated(session) ||
+            !hasTrustedCloudKey(session)
+        ) {
+            return false
+        }
+        return networkGate.allowsPrivateBodies(CloudNetworkPolicy.WIFI_BODIES_ANY_STATE, manual = false)
+    }
+
+    internal suspend fun downloadSyncV3BookOffline(
+        bookId: String,
+        beforeChunk: suspend () -> Unit,
+        onProgress: (Float) -> Unit
+    ) = withContext(Dispatchers.IO + operationGeneration.asContextElement(accountGeneration)) {
+        require(networkGate.isConnected()) { "当前没有可用网络" }
+        val session = requireSession()
+        if (paused.value || cloudResetPaused(session) || libraryOwnerConflict(session.userId)) {
+            throw IllegalStateException("当前云同步暂不可用")
+        }
+        val bootstrap = trustedBootstrap ?: validatedBootstrap(session)
+        val ready = prepareCloudSyncKeys(session, bootstrap)
+        val downloaded = openSyncV3(session, ready).use { runtime ->
+            runtime.downloadBookOffline(bookId, beforeChunk = beforeChunk, onProgress = onProgress)
+        }
+        if (!downloaded) {
+            throw MissingCloudBodyException()
+        }
+    }
+
+    internal suspend fun downloadSyncV3ArticleOffline(
+        articleId: String,
+        beforeChunk: suspend () -> Unit,
+        onProgress: (Float) -> Unit
+    ) = withContext(Dispatchers.IO + operationGeneration.asContextElement(accountGeneration)) {
+        require(networkGate.isConnected()) { "当前没有可用网络" }
+        val parentBookId = repository.bookIdForArticle(articleId)
+        if (parentBookId != null) {
+            downloadSyncV3BookOffline(parentBookId, beforeChunk = beforeChunk, onProgress = onProgress)
+            return@withContext
+        }
+        val session = accountRepository.session.value
+        val canUseSyncV3 = session != null && session.isUsableForAuthentication &&
+            !paused.value && !cloudResetPaused(session) && !libraryOwnerConflict(session.userId) &&
+            syncV3Activated(session)
+        if (canUseSyncV3 && session != null) {
+            val bootstrap = trustedBootstrap ?: validatedBootstrap(session)
+            val ready = prepareCloudSyncKeys(session, bootstrap)
+            val downloaded = openSyncV3(session, ready).use { runtime ->
+                runtime.downloadArticleBodyOffline(articleId, beforeChunk = beforeChunk, onProgress = onProgress)
+            }
+            if (downloaded != null) {
+                val saved = repository.saveOfflineArticleBody(
+                    articleId = articleId,
+                    contentText = downloaded.contentText,
+                    contentHtml = downloaded.contentHtml,
+                    excerpt = downloaded.excerpt
+                )
+                if (saved) return@withContext
+            }
+        }
+        beforeChunk()
+        onProgress(0.25f)
+        val fetchedFromWeb = repository.downloadWebArticleBodyOffline(articleId)
+        if (!fetchedFromWeb) {
+            throw MissingCloudBodyException()
+        }
+        onProgress(1f)
+    }
 
     private suspend fun syncV2Pass(
         session: PhoneAccountSession,

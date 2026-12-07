@@ -7,6 +7,7 @@ import com.lightningstudio.watchrss.phone.data.backup.WatchRssBackupService
 import com.lightningstudio.watchrss.phone.data.db.PhoneLlmTokenUsageRepository
 import com.lightningstudio.watchrss.phone.data.repo.PhoneCompanionRepository
 import com.lightningstudio.watchrss.phone.data.telemetry.PhoneUsageTelemetry
+import com.lightningstudio.watchrss.phone.offline.OfflineDownloadManager
 import com.lightningstudio.watchrss.phone.tips.TipManager
 
 class MainViewModelFactory(
@@ -16,7 +17,8 @@ class MainViewModelFactory(
     private val usageTelemetry: PhoneUsageTelemetry,
     private val backupService: WatchRssBackupService,
     private val tipManager: TipManager,
-    private val onLocalContentChanged: () -> Unit = {}
+    private val onLocalContentChanged: () -> Unit = {},
+    private val offlineDownloadManager: OfflineDownloadManager? = null
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -28,7 +30,8 @@ class MainViewModelFactory(
                 usageTelemetry,
                 backupService,
                 tipManager,
-                onLocalContentChanged
+                onLocalContentChanged,
+                offlineDownloadManager
             ) as T
         }
         throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")

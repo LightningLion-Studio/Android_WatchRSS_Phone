@@ -417,7 +417,41 @@ class PhoneCompanionContainer(context: Context) {
                     appContext,
                     prefsName = "watchrss_cloud_rss_inventory$storageSuffix"
                 )
+        ).also { service ->
+            service.onSyncV3CatalogSynced = {
+                offlineDownloadManager.refreshOfflineStates()
+                offlineDownloadManager.scheduleBackgroundFullLibraryPrefetch()
+            }
+        }
+    }
+
+    val offlineDownloadManager: com.lightningstudio.watchrss.phone.offline.OfflineDownloadManager by lazy {
+        val detector = com.lightningstudio.watchrss.phone.offline.OfflineCompletenessDetector(
+            database = database,
+            booksDirectory = java.io.File(appContext.filesDir, "imported_books"),
+            articleContentStore = articleContentStore,
+            activeScope = cloudSyncService::activeSyncV3Scope
         )
+        com.lightningstudio.watchrss.phone.offline.OfflineDownloadManager(
+            priorityGate = cloudSyncService.priorityGate,
+            detector = detector::scan,
+            downloadBook = cloudSyncService::downloadSyncV3BookOffline,
+            downloadArticle = cloudSyncService::downloadSyncV3ArticleOffline,
+            canRunBackgroundPrefetch = cloudSyncService::allowBackgroundOfflinePrefetch,
+            scope = appScope
+        ).also { manager ->
+            appScope.launch(Dispatchers.IO) {
+                kotlinx.coroutines.flow.merge(
+                    repository.observeRssSources().map { Unit },
+                    repository.observeIndependentArticles().map { Unit },
+                    repository.observeImportedContentArticles().map { Unit },
+                    accountRepository.session.map { Unit }
+                ).collect {
+                    manager.refreshOfflineStates()
+                }
+            }
+            manager.refreshOfflineStates()
+        }
     }
 
     internal val cloudHeadPoller = PhoneCloudHeadPoller(android.os.SystemClock::elapsedRealtime)
@@ -444,7 +478,9 @@ class PhoneCompanionContainer(context: Context) {
 
     fun setCloudSyncPaused(paused: Boolean, expectedUserId: String) {
         cloudSyncService.setSyncPaused(paused, expectedUserId = expectedUserId)
-        if (!paused && accountRepository.hasUsableSession) {
+        if (paused) {
+            offlineDownloadManager.cancelBackgroundPrefetch()
+        } else if (accountRepository.hasUsableSession) {
             appScope.launch { runCatching { cloudSyncService.syncNow(expectedUserId = expectedUserId) } }
         }
     }

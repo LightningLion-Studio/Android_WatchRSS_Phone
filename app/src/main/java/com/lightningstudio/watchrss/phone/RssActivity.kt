@@ -51,6 +51,7 @@ import com.lightningstudio.watchrss.phone.data.db.PhoneRssSourceEntity
 import com.lightningstudio.watchrss.phone.data.importer.LocalFileImportTarget
 import com.lightningstudio.watchrss.phone.data.importer.classifyLocalFileImport
 import com.lightningstudio.watchrss.phone.data.note.NoteImportExportService
+import com.lightningstudio.watchrss.phone.offline.OfflineItemKey
 import com.lightningstudio.watchrss.phone.platform.PlatformLinkRouter
 import com.lightningstudio.watchrss.phone.ui.AddArticleDialog
 import com.lightningstudio.watchrss.phone.ui.AddRssSourceDialog
@@ -94,7 +95,8 @@ class RssActivity : ComponentActivity() {
             container.usageTelemetry,
             container.backupService,
             container.tipManager,
-            container::requestCloudSyncAfterLocalChange
+            container::requestCloudSyncAfterLocalChange,
+            container.offlineDownloadManager
         )
     }
     private val noteImportService by lazy {
@@ -204,6 +206,8 @@ class RssActivity : ComponentActivity() {
                     },
                     onDismissMessage = viewModel::clearMessage,
                     onDismissSupportAlert = viewModel::dismissSupportAlert,
+                    onDownloadSourceOffline = viewModel::downloadSourceOffline,
+                    onDownloadArticleOffline = viewModel::downloadArticleOffline,
                 )
                 uiState.txtChapterPrompt?.let { prompt ->
                     TxtChapterImportDialog(
@@ -315,7 +319,9 @@ fun RssScreen(
     onImportArticle: () -> Unit,
     onImportFile: () -> Unit,
     onDismissMessage: () -> Unit,
-    onDismissSupportAlert: () -> Unit
+    onDismissSupportAlert: () -> Unit,
+    onDownloadSourceOffline: (String) -> Unit = {},
+    onDownloadArticleOffline: (String) -> Unit = {}
 ) {
     val backgroundColor = MaterialTheme.colorScheme.background
     val backdrop = rememberLayerBackdrop {
@@ -426,7 +432,9 @@ fun RssScreen(
                             onOpenSource = onOpenSource,
                             onMoveToTop = onMoveRssSourceToTop,
                             onTogglePinned = onToggleRssSourcePinned,
-                            onDelete = onDeleteRssSource
+                            onDelete = onDeleteRssSource,
+                            offlineDownloadStates = uiState.offlineDownloadStates,
+                            onDownloadSourceOffline = onDownloadSourceOffline
                         )
                     }
                 }
@@ -452,7 +460,9 @@ fun RssScreen(
                                     onToggleFavorite = onToggleFavorite,
                                     onToggleWatchLater = onToggleWatchLater,
                                     onDeleteArticle = onDeleteArticle,
-                                    canDeleteArticle = canDeleteArticle(article)
+                                    canDeleteArticle = canDeleteArticle(article),
+                                    offlineState = uiState.offlineDownloadStates[OfflineItemKey.article(article.articleId)],
+                                    onDownloadOffline = { onDownloadArticleOffline(article.articleId) }
                                 )
                             }
                         }

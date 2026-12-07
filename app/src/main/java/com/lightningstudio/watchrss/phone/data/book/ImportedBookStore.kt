@@ -858,8 +858,8 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
     }
 
     /** Validate the package before publishing its original reference and chapter mappings. */
-    suspend fun receivePackage(id: String, input: File, checkOwner: () -> Unit = {}): Int =
-        receivePackage(id, input, null, {}, checkOwner)
+    suspend fun receivePackage(id: String, input: File, checkOwner: () -> Unit = {}, forceRepair: Boolean = false): Int =
+        receivePackage(id, input, null, {}, checkOwner, forceRepair = forceRepair)
 
     internal suspend fun receiveVerifiedPackage(id: String, input: File, revision: BookPackageFiles.Revision,
         admitCommit: () -> Unit = {}, commitOwner: (suspend (suspend () -> Int) -> Int)? = null,
@@ -869,20 +869,22 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
 
     private suspend fun receivePackage(id: String, input: File, expected: BookPackageFiles.Revision?,
         admitCommit: () -> Unit, checkOwner: () -> Unit,
-        commitOwner: (suspend (suspend () -> Int) -> Int)? = null): Int = withContext(Dispatchers.IO) {
+        commitOwner: (suspend (suspend () -> Int) -> Int)? = null,
+        forceRepair: Boolean = false): Int = withContext(Dispatchers.IO) {
         checkOwner()
         val staged = temporary("received-")
         try {
             input.copyTo(staged, true)
             val original = BookPackageFiles.Revision(sha(staged), staged.length())
             if (expected != null && expected != original) throw InvalidBookPackageException("package_digest_changed")
-            applyStagedPackage(id, staged, original, expected != null, admitCommit, checkOwner, commitOwner)
+            applyStagedPackage(id, staged, original, expected != null, admitCommit, checkOwner, commitOwner, forceRepair)
         } finally { staged.delete() }
     }
 
     private suspend fun applyStagedPackage(id: String, staged: File, original: BookPackageFiles.Revision,
         bluetooth: Boolean, admitCommit: () -> Unit, checkOwner: () -> Unit,
-        commitOwner: (suspend (suspend () -> Int) -> Int)?): Int {
+        commitOwner: (suspend (suspend () -> Int) -> Int)?,
+        forceRepair: Boolean = false): Int {
         var header:JSONObject?=null;val hashes=mutableListOf<String>()
         val fingerprint=validateBookPackage {
             require(id.matches(Regex("[0-9a-f]{64}")))
@@ -909,7 +911,7 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
         }
         val existing=dao.get(id);if(existing!=null)validateBookPackage {require(JSONObject(existing.stateJson).getString("fingerprint")==fingerprint && JSONObject(existing.stateJson).getInt("chapterCount")==hashes.size)}
         checkOwner()
-        if(existing!=null && availablePackage(existing) != null) {
+        if(!forceRepair && existing!=null && availablePackage(existing) != null) {
             val mappings=dao.chapters(id);val present=articles.getAllIds().toHashSet()
             if(mappings.size==hashes.size && mappings.all{it.articleId in present}) {
                 return db.withTransaction {

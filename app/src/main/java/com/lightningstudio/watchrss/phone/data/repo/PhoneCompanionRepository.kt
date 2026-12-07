@@ -472,6 +472,82 @@ class PhoneCompanionRepository(
             hasReadableArticleBody(row.url, row.contentText, row.contentHtml, articleContentStore)
         }
 
+    internal suspend fun hasReadableLocalArticleBody(articleId: String): Boolean =
+        hasReadableImportedArticleBody(articleId)
+
+    internal suspend fun bookIdForArticle(articleId: String): String? = withContext(Dispatchers.IO) {
+        val row = articleDao.getBodyMetadataById(articleId)
+        books?.bookForArticle(articleId, row?.url)?.bookId
+    }
+
+    internal suspend fun saveOfflineArticleBody(
+        articleId: String,
+        contentText: String,
+        contentHtml: String?,
+        excerpt: String? = null,
+        siteName: String? = null,
+        imageUrl: String? = null,
+        contentHash: String? = null,
+        checkOwner: () -> Unit = {}
+    ): Boolean = withContext(Dispatchers.IO) {
+        checkOwner()
+        val existing = articleDao.getById(articleId) ?: return@withContext false
+        if (existing.deleted) return@withContext false
+        val normalizedText = contentText.trim()
+        val normalizedHtml = contentHtml?.takeIf { it.isNotBlank() }
+        if (normalizedText.isBlank() && normalizedHtml.isNullOrBlank()) return@withContext false
+        val nextExcerpt = existing.excerpt.ifBlank {
+            excerpt?.takeIf { it.isNotBlank() } ?: normalizedText.take(280)
+        }
+        val nextHash = contentHash?.takeIf { it.isNotBlank() }
+            ?: existing.contentHash.ifBlank {
+                com.lightningstudio.watchrss.phone.cloud.CloudSnapshotCodec.sha256(
+                    (normalizedHtml ?: normalizedText).toByteArray(Charsets.UTF_8)
+                )
+            }
+        val updated = existing.copy(
+            siteName = existing.siteName.ifBlank { siteName.orEmpty() },
+            excerpt = nextExcerpt,
+            contentText = normalizedText,
+            contentHtml = normalizedHtml,
+            imageUrl = existing.imageUrl ?: imageUrl,
+            contentHash = nextHash,
+            syncBodyHash = "",
+            syncBodyByteCount = 0L,
+            syncChunkSize = 0,
+            syncChunkHashesJson = "",
+            syncMetadataHash = ""
+        ).externalizeLargeLocalContent()
+        checkOwner()
+        articleDao.upsert(updated)
+        true
+    }
+
+    internal suspend fun downloadWebArticleBodyOffline(
+        articleId: String,
+        checkOwner: () -> Unit = {}
+    ): Boolean = withContext(Dispatchers.IO) {
+        checkOwner()
+        val existing = articleDao.getBodyMetadataById(articleId) ?: return@withContext false
+        if (existing.deleted) return@withContext false
+        val url = existing.url.trim()
+        if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
+            return@withContext false
+        }
+        if (ImportedContentIds.isImportedContentUrl(url)) return@withContext false
+        val imported = webArticleImporter(url)
+        saveOfflineArticleBody(
+            articleId = articleId,
+            contentText = imported.contentText,
+            contentHtml = imported.contentHtml,
+            excerpt = imported.excerpt,
+            siteName = imported.siteName,
+            imageUrl = imported.imageUrl,
+            contentHash = imported.contentHash,
+            checkOwner = checkOwner
+        )
+    }
+
     suspend fun getImportedTextReader(articleId: String): PhoneImportedTextReader? =
         withContext(Dispatchers.IO) {
             val store = articleContentStore ?: return@withContext null

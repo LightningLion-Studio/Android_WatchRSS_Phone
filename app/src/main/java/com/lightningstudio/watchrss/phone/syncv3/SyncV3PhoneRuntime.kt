@@ -352,17 +352,27 @@ internal class SyncV3PhoneRuntime(
         return candidates.size <= 2 && !hasRepack()
     }
 
-    private suspend fun downloadLegacy(book: SyncV3Entity, target: File, onUnmetered: () -> Boolean) {
+    private suspend fun downloadLegacy(
+        book: SyncV3Entity,
+        target: File,
+        onUnmetered: () -> Boolean,
+        beforeChunk: suspend () -> Unit = {},
+        onProgress: (Float) -> Unit = {}
+    ) {
         val carrier = book.payload.getJSONObject("legacyBody").getString("carrierId")
         val descriptor = http.legacy(carrier)
         if (descriptor.getString("carrierId") != carrier) throw SyncV3Error("client_chunk_corrupt")
         val root = roots[descriptor.getInt("keyVersion")] ?: throw SyncV3Error("client_key_unavailable")
         val objects = listOf(descriptor.getJSONObject("manifest")) + descriptor.getJSONArray("chunks").objects()
-        for (entry in objects) {
+        val total = objects.size.coerceAtLeast(1)
+        for ((index, entry) in objects.withIndex()) {
+            currentCoroutineContext().ensureActive()
             check()
+            beforeChunk()
             if (!onUnmetered()) throw SyncV3Error("client_network_metered")
             val sha = entry.getString("sha256")
             if (localBlob(sha) == null) stage(sha, http.legacyObject(carrier, sha, entry.getInt("sizeBytes")))
+            onProgress(((index + 1).toFloat() / total.toFloat()) * 0.9f)
         }
         target.outputStream().buffered().use { output ->
             val context = currentCoroutineContext()
@@ -371,6 +381,225 @@ internal class SyncV3PhoneRuntime(
                 check()
                 localBlob(sha)?.readBytes() ?: throw SyncV3Error("client_blob_unavailable")
             }
+        }
+    }
+
+    data class DownloadedArticleBody(
+        val contentText: String,
+        val contentHtml: String?,
+        val excerpt: String? = null
+    )
+
+    /**
+     * Downloads ALL chunks of a Sync v3 book into local persistent storage (`ImportedBookStore` +
+     * chapter rows in `phone_articles`) so it is 100% offline-available.
+     * Calls [beforeChunk] before every network segment/chunk so higher-priority work can preempt cleanly.
+     */
+    suspend fun downloadBookOffline(
+        bookId: String,
+        beforeChunk: suspend () -> Unit = {},
+        onProgress: (Float) -> Unit = {}
+    ): Boolean {
+        val bookStore = books ?: throw SyncV3Error("client_blob_unavailable")
+        val entity = store.entity(SyncV3EntityKey("book", bookId))
+            ?.takeIf { !it.deleted }
+            ?: return false
+        val expectedHash = entity.payload.stringOrNull("sourceHash")
+        val local = bookStore.packageForSync(bookId)
+        if (local != null && (expectedHash.isNullOrBlank() || local.second == expectedHash)) {
+            beforeChunk()
+            onProgress(0.85f)
+            bookStore.receivePackage(bookId, local.first, check, forceRepair = true)
+            onProgress(1f)
+            return true
+        }
+
+        val bodyManifestCid = entity.payload.stringOrNull("bodyManifestCid")
+        val hasLegacy = entity.payload.optJSONObject("legacyBody") != null
+        if (bodyManifestCid == null && !hasLegacy) return false
+
+        val library = store.cursor()?.library ?: throw SyncV3Error("client_state_unavailable")
+        beforeChunk()
+        val status = http.status()
+        if (syncV3Track(status) != SyncV3Track.V3 || status.stringOrNull("libraryId") != library) {
+            throw SyncV3Error("library_changed")
+        }
+        http.observeStatus(status)
+
+        val staged = File.createTempFile("book-offline-", ".jsonl", spool)
+        try {
+            if (bodyManifestCid != null) {
+                downloadManifestBlobToFile(
+                    library = library,
+                    manifestCid = bodyManifestCid,
+                    expectedKinds = setOf(SyncV3BlobKind.BOOK_BODY),
+                    expectedPlainHash = expectedHash,
+                    target = staged,
+                    beforeChunk = beforeChunk,
+                    onProgress = { ratio -> onProgress(ratio * 0.9f) }
+                )
+            } else {
+                downloadLegacy(
+                    book = entity,
+                    target = staged,
+                    onUnmetered = { true },
+                    beforeChunk = beforeChunk,
+                    onProgress = onProgress
+                )
+            }
+            currentCoroutineContext().ensureActive()
+            check()
+            onProgress(0.92f)
+            bookStore.receivePackage(bookId, staged, check, forceRepair = true)
+            onProgress(1f)
+            return true
+        } finally {
+            staged.delete()
+        }
+    }
+
+    /**
+     * Downloads a Sync v3 bookmark's `bodyManifestCid` blob if present, returning its decoded body.
+     * Returns `null` if the article has no Sync v3 `bodyManifestCid` (caller may fall back to URL fetch).
+     */
+    suspend fun downloadArticleBodyOffline(
+        articleId: String,
+        beforeChunk: suspend () -> Unit = {},
+        onProgress: (Float) -> Unit = {}
+    ): DownloadedArticleBody? {
+        val bookmark = store.bookmarkByArticleId(articleId) ?: return null
+        val bodyManifestCid = bookmark.payload.stringOrNull("bodyManifestCid") ?: return null
+        val library = store.cursor()?.library ?: throw SyncV3Error("client_state_unavailable")
+        beforeChunk()
+        val status = http.status()
+        if (syncV3Track(status) != SyncV3Track.V3 || status.stringOrNull("libraryId") != library) {
+            throw SyncV3Error("library_changed")
+        }
+        http.observeStatus(status)
+
+        val staged = File.createTempFile("article-offline-", ".body", spool)
+        try {
+            downloadManifestBlobToFile(
+                library = library,
+                manifestCid = bodyManifestCid,
+                expectedKinds = setOf(SyncV3BlobKind.RSS_BODY, SyncV3BlobKind.BOOK_BODY),
+                expectedPlainHash = null,
+                target = staged,
+                beforeChunk = beforeChunk,
+                onProgress = { ratio -> onProgress(ratio * 0.95f) }
+            )
+            if (staged.length() > MAX_NOTE_BLOB) throw SyncV3Error("client_state_limit")
+            val decoded = staged.readText(Charsets.UTF_8)
+            val parsed = parseArticleBlobPayload(decoded)
+            onProgress(1f)
+            return parsed
+        } finally {
+            staged.delete()
+        }
+    }
+
+    private suspend fun downloadManifestBlobToFile(
+        library: String,
+        manifestCid: String,
+        expectedKinds: Set<SyncV3BlobKind>,
+        expectedPlainHash: String?,
+        target: File,
+        beforeChunk: suspend () -> Unit,
+        onProgress: (Float) -> Unit
+    ) {
+        beforeChunk()
+        val manifestWire = localBlob(manifestCid)?.readBytes()
+            ?: cache.read(manifestCid)
+            ?: http.readBlob(library, manifestCid).also { wire ->
+                stage(manifestCid, wire)
+                cache.retain(File(spool, manifestCid))
+            }
+        val manifest = reader.manifest(library, manifestCid)
+        if (manifest.header.kind !in expectedKinds) throw SyncV3Error("client_chunk_corrupt")
+        val segments = manifest.value.getJSONArray("segments").objects()
+        val segmentCids = segments.map { it.getString("cid") }
+        reader.prefetch(library, segmentCids)
+
+        val totalChunks = manifest.count.coerceAtLeast(1)
+        val expectedSha = manifest.value.getString("plainSha256")
+        if (!expectedPlainHash.isNullOrBlank() && expectedSha != expectedPlainHash) {
+            throw SyncV3Error("client_chunk_corrupt")
+        }
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        var writtenChunks = 0
+        target.outputStream().buffered().use { out ->
+            for (segment in segments) {
+                currentCoroutineContext().ensureActive()
+                check()
+                beforeChunk()
+                val segCid = segment.getString("cid")
+                val expectedWireBytes = segment.getInt("wireBytes")
+                val segWire = localBlob(segCid)?.readBytes()?.takeIf { it.size == expectedWireBytes && v3Cid(it) == segCid }
+                    ?: cache.read(segCid)?.takeIf { it.size == expectedWireBytes }
+                    ?: http.readBlob(library, segCid).also { downloaded ->
+                        if (downloaded.size != expectedWireBytes || v3Cid(downloaded) != segCid) {
+                            http.reportCorruptBestEffort(library, segCid)
+                            throw SyncV3Error("client_chunk_corrupt")
+                        }
+                        stage(segCid, downloaded)
+                        cache.retain(File(spool, segCid))
+                    }
+                val startChunk = segment.getInt("chunkStart")
+                val countInSeg = segment.getInt("chunkCount")
+                val totalPlainBytes = manifest.value.getLong("plainTotalBytes")
+                val compressed = manifest.value.getBoolean("compressed")
+                for (offset in 0 until countInSeg) {
+                    val chunkIndex = startChunk + offset
+                    val range = SyncV3BlobPacker.range(manifest.value, chunkIndex)
+                    if (range.cid != segCid || range.end >= segWire.size) {
+                        throw SyncV3Error("client_chunk_corrupt")
+                    }
+                    val chunkWire = segWire.copyOfRange(range.start, range.end + 1)
+                    val actual = SyncV3BlobCodec.parseHeader(chunkWire)
+                    val expectedSize = minOf(V3_BLOCK.toLong(), totalPlainBytes - chunkIndex.toLong() * V3_BLOCK).toInt()
+                    if (actual.index != chunkIndex.toLong() || actual.kind != manifest.header.kind ||
+                        actual.version != manifest.header.version || !actual.id.contentEquals(manifest.header.id) ||
+                        actual.total != totalPlainBytes || actual.plainLength != expectedSize ||
+                        actual.gzip != compressed || actual.last != (chunkIndex == manifest.count - 1) ||
+                        actual.encodedLength + V3_RECORD_OVERHEAD != chunkWire.size
+                    ) {
+                        throw SyncV3Error("client_chunk_corrupt")
+                    }
+                    val plain = blobs.open(chunkWire)
+                    digest.update(plain)
+                    out.write(plain)
+                    writtenChunks++
+                }
+                onProgress((writtenChunks.toFloat() / totalChunks.toFloat()).coerceIn(0f, 1f))
+            }
+            out.flush()
+        }
+        // Keep manifestWire referenced so static checks don't warn on unused local
+        if (manifestWire.isEmpty()) throw SyncV3Error("client_chunk_corrupt")
+        if (SyncV2Codec.hex(digest.digest()) != expectedSha) {
+            throw SyncV3Error("client_chunk_corrupt")
+        }
+    }
+
+    private fun parseArticleBlobPayload(raw: String): DownloadedArticleBody {
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("{")) {
+            val json = runCatching { JSONObject(trimmed) }.getOrNull()
+            if (json != null && (json.has("contentText") || json.has("contentHtml") || json.has("text") || json.has("html"))) {
+                val html = json.stringOrNull("contentHtml") ?: json.stringOrNull("html")
+                val text = (json.stringOrNull("contentText") ?: json.stringOrNull("text")).orEmpty().ifBlank {
+                    html?.let { org.jsoup.Jsoup.parse(it).text().trim() }.orEmpty()
+                }
+                val excerpt = json.stringOrNull("excerpt")
+                return DownloadedArticleBody(contentText = text, contentHtml = html, excerpt = excerpt)
+            }
+        }
+        val looksLikeHtml = trimmed.startsWith("<") && trimmed.contains(">")
+        return if (looksLikeHtml) {
+            val plain = org.jsoup.Jsoup.parse(raw).text().trim().ifBlank { trimmed }
+            DownloadedArticleBody(contentText = plain, contentHtml = raw)
+        } else {
+            DownloadedArticleBody(contentText = raw, contentHtml = null)
         }
     }
 

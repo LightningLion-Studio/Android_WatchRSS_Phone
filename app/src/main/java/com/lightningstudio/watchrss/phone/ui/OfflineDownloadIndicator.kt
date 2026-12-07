@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -26,10 +27,11 @@ import androidx.compose.ui.unit.dp
 import com.lightningstudio.watchrss.phone.offline.OfflineDownloadState
 
 /**
- * Displays the offline-availability indicator on book, source, and article cards:
- * - `null` (100% persisted locally): hidden completely.
+ * Displays the cloud sync / offline-availability indicator on book, source, and article cards:
+ * - `null` (100% persisted locally and not uploading): hidden completely.
  * - [OfflineDownloadState.CloudOnly]: clickable cloud icon button (starts offline download without opening card).
  * - [OfflineDownloadState.Queued] / [OfflineDownloadState.Downloading]: circular progress ring wrapping a download icon.
+ * - [OfflineDownloadState.Uploading]: circular progress ring wrapping an upload icon.
  */
 @Composable
 fun OfflineDownloadButton(
@@ -118,6 +120,60 @@ fun OfflineDownloadButton(
                 )
                 Icon(
                     imageVector = Icons.Rounded.ArrowDownward,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+        }
+
+        is OfflineDownloadState.Uploading -> {
+            val clamped = state.progress.coerceIn(0f, 1f)
+            val animatedProgress by animateFloatAsState(
+                targetValue = clamped.coerceAtLeast(0.05f),
+                animationSpec = tween(durationMillis = 160),
+                label = "syncUploadProgress"
+            )
+            val percent = (clamped * 100).toInt()
+            val interactionSource = remember { MutableInteractionSource() }
+            Box(
+                modifier = modifier
+                    .size(40.dp)
+                    .clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        onClick = {}
+                    )
+                    .semantics {
+                        contentDescription = if (clamped > 0f) {
+                            "正在上传到云端 $percent%"
+                        } else {
+                            "正在上传到云端"
+                        }
+                    }
+                    .testTag("offline_upload_progress_indicator"),
+                contentAlignment = Alignment.Center
+            ) {
+                if (clamped > 0f) {
+                    CircularProgressIndicator(
+                        progress = { animatedProgress },
+                        modifier = Modifier.size(28.dp),
+                        strokeWidth = 2.5.dp,
+                        strokeCap = StrokeCap.Round,
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant
+                    )
+                } else {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(28.dp),
+                        strokeWidth = 2.5.dp,
+                        strokeCap = StrokeCap.Round,
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Rounded.ArrowUpward,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(14.dp)

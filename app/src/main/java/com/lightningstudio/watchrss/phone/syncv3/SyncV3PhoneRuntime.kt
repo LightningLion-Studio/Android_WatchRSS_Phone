@@ -4,7 +4,9 @@ import com.lightningstudio.watchrss.phone.BuildConfig
 import com.lightningstudio.watchrss.phone.connection.bluetooth.NoteAssetSyncPayload
 import com.lightningstudio.watchrss.phone.data.book.ImportedBookStore
 import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
+import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
 import com.lightningstudio.watchrss.phone.data.note.NoteAssetFiles
+import com.lightningstudio.watchrss.phone.offline.OfflineItemKey
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2Codec
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2BodyCodec
@@ -31,7 +33,8 @@ internal class SyncV3PhoneRuntime(
     private val check: () -> Unit,
     private val diagnostic: (String) -> Unit = {},
     appVersion: String = BuildConfig.VERSION_NAME,
-    private val canContinue: () -> Boolean = { true }
+    private val canContinue: () -> Boolean = { true },
+    private val uploadProgress: SyncV3UploadProgressTracker? = null
 ) : AutoCloseable {
     init { check(scratch.isDirectory || scratch.mkdirs() || scratch.isDirectory) }
     private val spool = java.nio.file.Files.createTempDirectory(scratch.toPath(), "round-").toFile()
@@ -53,8 +56,50 @@ internal class SyncV3PhoneRuntime(
         prepareOutgoing = ::prepareOutgoing,
         hydrateNote = ::hydrateIncomingNote,
         diagnostic = diagnostic,
-        canContinue = canContinue
+        canContinue = canContinue,
+        uploadProgress = uploadProgress,
+        resolveUploadCardKeys = ::resolveUploadCardKeys
     )
+
+    private fun resolveUploadCardKeys(intent: SyncV3Intent): Set<String> {
+        if (intent.entity.deleted) return emptySet()
+        val keys = defaultSyncV3UploadCardKeys(intent).toMutableSet()
+        if (intent.entity.key.type != "book") return keys
+        val bookId = intent.entity.payload.stringOrNull("bookId")?.takeIf(String::isNotBlank)
+            ?: intent.entity.key.id
+        if (bookId.isBlank()) return keys
+        val sourceUrls = linkedSetOf<String>()
+        intent.entity.payload.stringOrNull("sourceUrl")?.takeIf(String::isNotBlank)?.let(sourceUrls::add)
+        runCatching {
+            val db = database.openHelper.readableDatabase
+            db.query("SELECT sourceUrl FROM imported_books WHERE bookId=? LIMIT 1", arrayOf(bookId)).use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                    cursor.getString(0)?.takeIf(String::isNotBlank)?.let { url ->
+                        sourceUrls.add(url)
+                        keys.add(OfflineItemKey.source(url))
+                    }
+                }
+            }
+            db.query("SELECT articleId FROM imported_book_chapters WHERE bookId=?", arrayOf(bookId)).use { cursor ->
+                while (cursor.moveToNext()) {
+                    cursor.getString(0)?.takeIf(String::isNotBlank)?.let { articleId ->
+                        keys.add(OfflineItemKey.article(articleId))
+                    }
+                }
+            }
+            for (url in sourceUrls) {
+                if (!ImportedContentIds.isImportedTextArticleUrl(url)) continue
+                db.query("SELECT articleId FROM phone_articles WHERE url=? AND deleted=0", arrayOf(url)).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        cursor.getString(0)?.takeIf(String::isNotBlank)?.let { articleId ->
+                            keys.add(OfflineItemKey.article(articleId))
+                        }
+                    }
+                }
+            }
+        }
+        return keys
+    }
 
     private fun localBlob(cid: String): File? {
         SyncV2Codec.unhex(cid, 32)
@@ -334,7 +379,14 @@ internal class SyncV3PhoneRuntime(
             store.invalidateLibrary()
         }
         if (store.cursor()?.library != library) return true
-        val repacker = SyncV3Repack(http, blobs, spool, onUnmetered)
+        val repacker = SyncV3Repack(
+            http = http,
+            blobs = blobs,
+            scratch = spool,
+            onWifi = onUnmetered,
+            uploadProgress = uploadProgress,
+            resolveCardKeys = { entity -> resolveUploadCardKeys(SyncV3Intent(entity, entity.version)) }
+        )
         val candidates = store.entities().filter { it.key.type == "book" && !it.deleted &&
             it.payload.optJSONObject("legacyBody") != null && it.payload.isNull("bodyManifestCid") }
         for (book in candidates.take(2)) {

@@ -440,6 +440,7 @@ class PhoneCompanionContainer(context: Context) {
             canRunBackgroundPrefetch = cloudSyncService::allowBackgroundOfflinePrefetch,
             scope = appScope
         ).also { manager ->
+            manager.bindUploadStates(cloudSyncService.uploadStates, appScope)
             appScope.launch(Dispatchers.IO) {
                 kotlinx.coroutines.flow.merge(
                     repository.observeRssSources().map { Unit },

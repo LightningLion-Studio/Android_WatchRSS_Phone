@@ -18,6 +18,9 @@ sealed class OfflineDownloadState {
 
     /** Actively downloading chunks / body to local storage. [progress] is in 0f..1f. */
     data class Downloading(val progress: Float) : OfflineDownloadState()
+
+    /** Actively uploading local chunks / body to Sync v3 cloud. [progress] is in 0f..1f. */
+    data class Uploading(val progress: Float) : OfflineDownloadState()
 }
 
 /**

@@ -1584,6 +1584,9 @@ class PhoneCloudSyncService(
     }
 
     internal val priorityGate = com.lightningstudio.watchrss.phone.offline.DownloadPriorityGate()
+    internal val uploadProgressTracker = com.lightningstudio.watchrss.phone.syncv3.SyncV3UploadProgressTracker()
+    val uploadStates: StateFlow<Map<String, com.lightningstudio.watchrss.phone.offline.OfflineDownloadState.Uploading>>
+        get() = uploadProgressTracker.states
     internal var onSyncV3CatalogSynced: () -> Unit = {}
     private val readingPriority = CloudReadingPriority(priorityGate)
     private val readingManifests = object : LinkedHashMap<String, CloudSnapshotManifest>(4, .75f, true) {
@@ -2151,7 +2154,7 @@ class PhoneCloudSyncService(
         return SyncV3PhoneRuntime(client.syncV3(session), requireNotNull(syncV2Database).invoke(), client.scopeId(session),
             session.userId.lowercase(java.util.Locale.ROOT), deviceId, keys.mapValues { it.value.copyOf() },
             java.io.File(appContext.cacheDir, "sync-v3-rounds"), appContext.filesDir, repository.books, check, ::traceSync,
-            canContinue = canContinue)
+            canContinue = canContinue, uploadProgress = uploadProgressTracker)
     }
 
     private suspend fun syncCurrentTrack(
@@ -2192,13 +2195,17 @@ class PhoneCloudSyncService(
                     if (!syncV3Activated(session)) keyManager.syncV2Write(session.userId, "sync-v3-active", "1")
                     product.release()
                     val adopted = priorityGate.withCatalogOrForeground {
-                        openSyncV3(session, ready, canContinue = { manual || !bluetoothFence.active }).use { runtime ->
-                            val roundStatus = if (restoreCurrent) JSONObject(status.toString()).put("writable", false) else status
-                            runtime.round(roundStatus).also { complete ->
-                                if (complete && roundStatus.getBoolean("writable") && runtime.hasRepack()) {
-                                    SyncV3RepackWorker.schedule(appContext)
+                        try {
+                            openSyncV3(session, ready, canContinue = { manual || !bluetoothFence.active }).use { runtime ->
+                                val roundStatus = if (restoreCurrent) JSONObject(status.toString()).put("writable", false) else status
+                                runtime.round(roundStatus).also { complete ->
+                                    if (complete && roundStatus.getBoolean("writable") && runtime.hasRepack()) {
+                                        SyncV3RepackWorker.schedule(appContext)
+                                    }
                                 }
                             }
+                        } finally {
+                            uploadProgressTracker.clearAll()
                         }
                     }
                     if (!adopted) {
@@ -2254,8 +2261,12 @@ class PhoneCloudSyncService(
             if (syncV3Track(status) != SyncV3Track.V3) return@run true
             val bootstrap = prepareCloudSyncKeys(session, validatedBootstrap(session))
             if (cloudResetPaused(session)) return@run true
-            openSyncV3(session, bootstrap, canContinue = { !bluetoothFence.active }).use { runtime ->
-                runtime.repack(status) { networkGate.allowsPrivateBodies(CloudNetworkPolicy.WIFI_BODIES_ANY_STATE, manual = false) && !bluetoothFence.active }
+            try {
+                openSyncV3(session, bootstrap, canContinue = { !bluetoothFence.active }).use { runtime ->
+                    runtime.repack(status) { networkGate.allowsPrivateBodies(CloudNetworkPolicy.WIFI_BODIES_ANY_STATE, manual = false) && !bluetoothFence.active }
+                }
+            } finally {
+                uploadProgressTracker.clearAll()
             }
         }
     }

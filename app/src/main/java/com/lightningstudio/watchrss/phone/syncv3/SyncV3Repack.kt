@@ -11,6 +11,10 @@ internal class SyncV3Repack(
     private val http: SyncV3Http,
     private val blobs: SyncV3BlobCodec,
     private val scratch: File,
+    private val uploadProgress: SyncV3UploadProgressTracker? = null,
+    private val resolveCardKeys: (SyncV3Entity) -> Set<String> = { entity ->
+        defaultSyncV3UploadCardKeys(SyncV3Intent(entity, entity.version))
+    },
     private val onWifi: () -> Boolean
 ) {
     private val slots = Semaphore(4)
@@ -26,17 +30,26 @@ internal class SyncV3Repack(
         withContext(Dispatchers.IO) {
             check(scratch.isDirectory || scratch.mkdirs() || scratch.isDirectory)
             val spool = java.nio.file.Files.createTempDirectory(scratch.toPath(), "repack-").toFile()
+            val itemId = syncV3UploadItemId(current.key)
+            val cardKeys = if (uploadProgress != null) resolveCardKeys(current) else emptySet()
             try {
+                if (cardKeys.isNotEmpty()) {
+                    uploadProgress?.beginItem(itemId, cardKeys, emptySet())
+                }
                 val payload = current.payload
                 val packed = SyncV3Books.repack(source, spool, payload.getString("sourceHash"),
                     payload.getInt("chapterCount"), blobs, version) { cid, bytes -> File(spool, cid).writeBytes(bytes) }
                 val cids = SyncV3BlobPacker.references(packed.body, packed.catalog,
                     cover = payload.opt("coverCid") as? String)
+                if (cardKeys.isNotEmpty()) {
+                    uploadProgress?.beginItem(itemId, cardKeys, cids.toSet())
+                }
                 val uploaded = http.uploadBlobs(
                     library = library,
                     cids = cids,
                     readBlob = { cid -> File(spool, cid).takeIf(File::isFile)?.readBytes() },
-                    canContinue = { foreground || onWifi() }
+                    canContinue = { foreground || onWifi() },
+                    onBlobCompleted = { cid -> uploadProgress?.onCidCompleted(cid) }
                 )
                 if (!uploaded || (!foreground && !onWifi())) return@withContext false
                 val updated = payload.copyJson().put("bodyManifestCid", packed.body.cid)
@@ -46,6 +59,7 @@ internal class SyncV3Repack(
                 spool.listFiles()?.forEach(remember)
                 true
             } finally {
+                uploadProgress?.clearItem(itemId)
                 spool.deleteRecursively()
             }
         }

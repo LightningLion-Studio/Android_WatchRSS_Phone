@@ -96,7 +96,9 @@ internal class SyncV3Engine(
     private val prepareOutgoing: suspend (String, Long, SyncV3Intent) -> SyncV3Intent = { _, _, intent -> intent },
     private val hydrateNote: (suspend (String, SyncV3Entity) -> Boolean)? = null,
     private val diagnostic: (String) -> Unit = {},
-    private val canContinue: () -> Boolean = { true }
+    private val canContinue: () -> Boolean = { true },
+    private val uploadProgress: SyncV3UploadProgressTracker? = null,
+    private val resolveUploadCardKeys: (SyncV3Intent) -> Set<String> = ::defaultSyncV3UploadCardKeys
 ) {
     private val skippedTypeCounts = mutableMapOf<String, Int>()
     fun skippedUnknownTypes(): Map<String, Int> = skippedTypeCounts.toMap()
@@ -306,6 +308,17 @@ internal class SyncV3Engine(
         }
     }
 
+    private fun trackUploadIntent(intent: SyncV3Intent, includeEmptyRefs: Boolean = false): String? {
+        val tracker = uploadProgress ?: return null
+        if (intent.entity.deleted) return null
+        if (!includeEmptyRefs && intent.references.isEmpty()) return null
+        val cardKeys = resolveUploadCardKeys(intent)
+        if (cardKeys.isEmpty()) return null
+        val itemId = syncV3UploadItemId(intent.entity.key)
+        tracker.beginItem(itemId, cardKeys, intent.references.toSet())
+        return itemId
+    }
+
     private suspend fun publishPending(library: String, keyVersion: Long) {
         val intents = store.pending().sortedWith(
             compareBy<SyncV3Intent> { it.entity.key.order }
@@ -316,6 +329,7 @@ internal class SyncV3Engine(
         val batch = mutableListOf<Pair<SyncV3Intent, JSONObject>>()
         var batchBytes = 10 // {"ops":[]}
         var batchPlane: String? = null
+        val roundTrackedIds = linkedSetOf<String>()
 
         suspend fun flushBatch() {
             if (batch.isEmpty()) return
@@ -328,62 +342,85 @@ internal class SyncV3Engine(
             if (metaQuotaHit) skipQuotaMeta = true
         }
 
-        for (intent in intents) {
-            val plane = SyncV3OpCodec.plane(intent.entity.key.type)
-            if (skipQuotaMeta && !isQuotaExempt(intent)) continue
-            if (intent.entity.key.type == "book_progress" && intent.entity.key.id in skippedBooks) {
-                continue
-            }
-            if (batchPlane != null && batchPlane != plane) {
-                flushBatch()
+        try {
+            for (intent in intents) {
+                val plane = SyncV3OpCodec.plane(intent.entity.key.type)
                 if (skipQuotaMeta && !isQuotaExempt(intent)) continue
-            }
-            val prepared = try {
-                prepareOutgoing(library, keyVersion, intent)
-            } catch (_: SyncV3MissingLocalBody) {
-                if (intent.entity.key.type == "book") skippedBooks.add(intent.entity.key.id)
-                store.dropMissingLocalBody(intent)
-                continue
-            } catch (error: Exception) {
-                observeClockSkew(error)
-                if (isQuotaExceeded(error)) {
-                    if (!isQuotaExempt(intent)) skipQuotaMeta = true
-                    diagnostic("sync_v3_publish_quota_skipped:${intent.entity.key.type}")
+                if (intent.entity.key.type == "book_progress" && intent.entity.key.id in skippedBooks) {
                     continue
                 }
-                if (isBatchRetryable(error)) throw error
-                if (isDeterministicPoisonPill(error)) {
+                if (batchPlane != null && batchPlane != plane) {
+                    flushBatch()
+                    if (skipQuotaMeta && !isQuotaExempt(intent)) continue
+                }
+                val needsBookRepack = !intent.entity.deleted &&
+                    intent.entity.key.type == "book" &&
+                    intent.entity.payload.isNull("legacyBody") &&
+                    intent.entity.payload.isNull("bodyManifestCid")
+                val preparingId = if (needsBookRepack) {
+                    trackUploadIntent(intent, includeEmptyRefs = true)?.also(roundTrackedIds::add)
+                } else {
+                    null
+                }
+                val prepared = try {
+                    prepareOutgoing(library, keyVersion, intent)
+                } catch (_: SyncV3MissingLocalBody) {
+                    preparingId?.let { uploadProgress?.clearItem(it) }
                     if (intent.entity.key.type == "book") skippedBooks.add(intent.entity.key.id)
-                    shelve(intent, error, keyVersion)
+                    store.dropMissingLocalBody(intent)
                     continue
+                } catch (error: Exception) {
+                    preparingId?.let { uploadProgress?.clearItem(it) }
+                    observeClockSkew(error)
+                    if (isQuotaExceeded(error)) {
+                        if (!isQuotaExempt(intent)) skipQuotaMeta = true
+                        diagnostic("sync_v3_publish_quota_skipped:${intent.entity.key.type}")
+                        continue
+                    }
+                    if (isBatchRetryable(error)) throw error
+                    if (isDeterministicPoisonPill(error)) {
+                        if (intent.entity.key.type == "book") skippedBooks.add(intent.entity.key.id)
+                        shelve(intent, error, keyVersion)
+                        continue
+                    }
+                    throw error
                 }
-                throw error
-            }
-            val op = try {
-                prepared.write(codec, keyVersion)
-            } catch (error: Exception) {
-                if (isDeterministicPoisonPill(error)) {
+                val op = try {
+                    prepared.write(codec, keyVersion)
+                } catch (error: Exception) {
+                    preparingId?.let { uploadProgress?.clearItem(it) }
+                    if (isDeterministicPoisonPill(error)) {
+                        if (intent.entity.key.type == "book") skippedBooks.add(intent.entity.key.id)
+                        shelve(intent, error, keyVersion)
+                        continue
+                    }
+                    throw error
+                }
+                val opBytes = jsonBytes(op).size
+                if (10 + opBytes > V3_OP_BATCH_BYTES) {
+                    preparingId?.let { uploadProgress?.clearItem(it) }
                     if (intent.entity.key.type == "book") skippedBooks.add(intent.entity.key.id)
-                    shelve(intent, error, keyVersion)
+                    shelve(intent, SyncV3Error("payload_too_large"), keyVersion)
                     continue
                 }
-                throw error
+                if (batch.size == V3_OP_BATCH_COUNT || (batch.isNotEmpty() && batchBytes + opBytes + 1 > V3_OP_BATCH_BYTES)) {
+                    flushBatch()
+                    if (skipQuotaMeta && !isQuotaExempt(intent)) {
+                        preparingId?.let { uploadProgress?.clearItem(it) }
+                        continue
+                    }
+                }
+                if (preparingId != null && prepared.references.isEmpty()) {
+                    uploadProgress?.clearItem(preparingId)
+                }
+                batchPlane = plane
+                batchBytes += opBytes + if (batch.isEmpty()) 0 else 1
+                batch.add(prepared to op)
             }
-            val opBytes = jsonBytes(op).size
-            if (10 + opBytes > V3_OP_BATCH_BYTES) {
-                if (intent.entity.key.type == "book") skippedBooks.add(intent.entity.key.id)
-                shelve(intent, SyncV3Error("payload_too_large"), keyVersion)
-                continue
-            }
-            if (batch.size == V3_OP_BATCH_COUNT || (batch.isNotEmpty() && batchBytes + opBytes + 1 > V3_OP_BATCH_BYTES)) {
-                flushBatch()
-                if (skipQuotaMeta && !isQuotaExempt(intent)) continue
-            }
-            batchPlane = plane
-            batchBytes += opBytes + if (batch.isEmpty()) 0 else 1
-            batch.add(prepared to op)
+            flushBatch()
+        } finally {
+            uploadProgress?.clearItems(roundTrackedIds)
         }
-        flushBatch()
     }
 
     private suspend fun submitBatch(
@@ -393,127 +430,146 @@ internal class SyncV3Engine(
         plane: String,
         skippedBooks: MutableSet<String>
     ): Boolean {
-        val refs = batch.flatMap { if (it.first.entity.deleted) emptyList() else it.first.references }.distinct()
-        if (refs.isNotEmpty()) {
-            try {
-                refreshBlobs(library, refs)
-            } catch (error: Exception) {
+        val batchTrackedIds = linkedMapOf<SyncV3EntityKey, String>()
+        for ((intent, _) in batch) {
+            trackUploadIntent(intent)?.let { batchTrackedIds[intent.entity.key] = it }
+        }
+        try {
+            val refs = batch.flatMap { if (it.first.entity.deleted) emptyList() else it.first.references }.distinct()
+            if (refs.isNotEmpty()) {
+                try {
+                    refreshBlobs(library, refs)
+                } catch (error: Exception) {
+                    observeClockSkew(error)
+                    if (isQuotaExceeded(error)) {
+                        uploadProgress?.clearItems(batchTrackedIds.values)
+                        batchTrackedIds.clear()
+                        val exempt = batch.map { it.first }.filter(::isQuotaExempt)
+                        if (exempt.isNotEmpty()) {
+                            submitFallbackIndividually(library, keyVersion, exempt, plane, skippedBooks)
+                        }
+                        if (batch.any { !isQuotaExempt(it.first) }) {
+                            diagnostic("sync_v3_publish_quota_skipped:meta_blobs")
+                            return true
+                        }
+                        return false
+                    }
+                    if (isBatchRetryable(error)) throw error
+                    if (batch.size > 1) {
+                        uploadProgress?.clearItems(batchTrackedIds.values)
+                        batchTrackedIds.clear()
+                        return submitFallbackIndividually(library, keyVersion, batch.map { it.first }, plane, skippedBooks)
+                    }
+                    val single = batch.single().first
+                    if (isDeterministicPoisonPill(error)) {
+                        if (single.entity.key.type == "book") skippedBooks.add(single.entity.key.id)
+                        shelve(single, error, keyVersion)
+                        return false
+                    }
+                    throw error
+                }
+            }
+            val ops = batch.map { it.second }
+            val response = try {
+                http.ops(library, ops)
+            } catch (error: SyncV3HttpError) {
                 observeClockSkew(error)
-                if (isQuotaExceeded(error)) {
+                if (error.code == "blob_missing" && error.reason != "legacy_carrier") {
+                    val missing = error.details?.optJSONArray("missingCids")?.strings().orEmpty()
+                    if (missing.any { it !in refs }) throw SyncV3Error("client_response_invalid")
+                    refreshBlobs(library, refs, missing.toSet())
+                    http.ops(library, ops)
+                } else if (isQuotaExceeded(error)) {
+                    uploadProgress?.clearItems(batchTrackedIds.values)
+                    batchTrackedIds.clear()
                     val exempt = batch.map { it.first }.filter(::isQuotaExempt)
-                    if (exempt.isNotEmpty()) {
+                    if (exempt.isNotEmpty() && batch.size > 1) {
                         submitFallbackIndividually(library, keyVersion, exempt, plane, skippedBooks)
                     }
                     if (batch.any { !isQuotaExempt(it.first) }) {
-                        diagnostic("sync_v3_publish_quota_skipped:meta_blobs")
+                        diagnostic("sync_v3_publish_quota_skipped:meta_ops")
                         return true
                     }
+                    diagnostic("sync_v3_publish_quota_skipped:${batch.first().first.entity.key.type}")
                     return false
-                }
-                if (isBatchRetryable(error)) throw error
-                if (batch.size > 1) {
-                    return submitFallbackIndividually(library, keyVersion, batch.map { it.first }, plane, skippedBooks)
-                }
-                val single = batch.single().first
-                if (isDeterministicPoisonPill(error)) {
+                } else if (isBatchRetryable(error)) {
+                    throw error
+                } else if (isDeterministicPoisonPill(error)) {
+                    if (batch.size > 1) {
+                        uploadProgress?.clearItems(batchTrackedIds.values)
+                        batchTrackedIds.clear()
+                        return submitFallbackIndividually(library, keyVersion, batch.map { it.first }, plane, skippedBooks)
+                    }
+                    val single = batch.single().first
                     if (single.entity.key.type == "book") skippedBooks.add(single.entity.key.id)
                     shelve(single, error, keyVersion)
                     return false
+                } else {
+                    throw error
                 }
-                throw error
             }
-        }
-        val ops = batch.map { it.second }
-        val response = try {
-            http.ops(library, ops)
-        } catch (error: SyncV3HttpError) {
-            observeClockSkew(error)
-            if (error.code == "blob_missing" && error.reason != "legacy_carrier") {
-                val missing = error.details?.optJSONArray("missingCids")?.strings().orEmpty()
-                if (missing.any { it !in refs }) throw SyncV3Error("client_response_invalid")
-                refreshBlobs(library, refs, missing.toSet())
-                http.ops(library, ops)
-            } else if (isQuotaExceeded(error)) {
-                val exempt = batch.map { it.first }.filter(::isQuotaExempt)
-                if (exempt.isNotEmpty() && batch.size > 1) {
-                    submitFallbackIndividually(library, keyVersion, exempt, plane, skippedBooks)
-                }
-                if (batch.any { !isQuotaExempt(it.first) }) {
-                    diagnostic("sync_v3_publish_quota_skipped:meta_ops")
-                    return true
-                }
-                diagnostic("sync_v3_publish_quota_skipped:${batch.first().first.entity.key.type}")
-                return false
-            } else if (isBatchRetryable(error)) {
-                throw error
-            } else if (isDeterministicPoisonPill(error)) {
-                if (batch.size > 1) {
-                    return submitFallbackIndividually(library, keyVersion, batch.map { it.first }, plane, skippedBooks)
-                }
-                val single = batch.single().first
-                if (single.entity.key.type == "book") skippedBooks.add(single.entity.key.id)
-                shelve(single, error, keyVersion)
-                return false
-            } else {
-                throw error
-            }
-        }
-        val results = response.getJSONArray("results").objects()
-        if (results.size != batch.size) throw SyncV3Error("client_response_invalid")
-        var metaQuotaHit = false
-        for ((pair, result) in batch.zip(results)) {
-            val (original, op) = pair
-            if (result.getString("opId") != op.getString("opId")) throw SyncV3Error("client_response_invalid")
-            when (result.getString("status")) {
-                "applied", "duplicate_applied" -> {
-                    store.acknowledge(original, original.entity.copy(version = result.getString("newVersion")))
-                }
-                "conflict" -> {
-                    try {
-                        val next = resolveConflict(library, original, result) ?: continue
-                        submit(library, keyVersion, next, original)
-                    } catch (error: Exception) {
-                        observeClockSkew(error)
-                        if (isQuotaExceeded(error)) {
+            val results = response.getJSONArray("results").objects()
+            if (results.size != batch.size) throw SyncV3Error("client_response_invalid")
+            var metaQuotaHit = false
+            for ((pair, result) in batch.zip(results)) {
+                val (original, op) = pair
+                if (result.getString("opId") != op.getString("opId")) throw SyncV3Error("client_response_invalid")
+                when (result.getString("status")) {
+                    "applied", "duplicate_applied" -> {
+                        store.acknowledge(original, original.entity.copy(version = result.getString("newVersion")))
+                        batchTrackedIds.remove(original.entity.key)?.let { uploadProgress?.clearItem(it) }
+                    }
+                    "conflict" -> {
+                        batchTrackedIds.remove(original.entity.key)?.let { uploadProgress?.clearItem(it) }
+                        try {
+                            val next = resolveConflict(library, original, result) ?: continue
+                            submit(library, keyVersion, next, original)
+                        } catch (error: Exception) {
+                            observeClockSkew(error)
+                            if (isQuotaExceeded(error)) {
+                                if (!isQuotaExempt(original)) {
+                                    diagnostic("sync_v3_publish_quota_skipped:${original.entity.key.type}")
+                                    metaQuotaHit = true
+                                }
+                                continue
+                            }
+                            if (isBatchRetryable(error)) throw error
+                            if (isDeterministicPoisonPill(error)) {
+                                if (original.entity.key.type == "book") skippedBooks.add(original.entity.key.id)
+                                shelve(original, error, keyVersion)
+                                continue
+                            }
+                            throw error
+                        }
+                    }
+                    "error" -> {
+                        batchTrackedIds.remove(original.entity.key)?.let { uploadProgress?.clearItem(it) }
+                        val code = result.optString("code").ifEmpty { "invalid_request" }
+                        val statusCode = result.optInt("statusCode", 400)
+                        val err = SyncV3HttpError(statusCode, code, result.optJSONObject("details"), null)
+                        observeClockSkew(err)
+                        if (isQuotaExceeded(err)) {
                             if (!isQuotaExempt(original)) {
                                 diagnostic("sync_v3_publish_quota_skipped:${original.entity.key.type}")
                                 metaQuotaHit = true
                             }
                             continue
                         }
-                        if (isBatchRetryable(error)) throw error
-                        if (isDeterministicPoisonPill(error)) {
+                        if (isBatchRetryable(err)) throw err
+                        if (isDeterministicPoisonPill(err)) {
                             if (original.entity.key.type == "book") skippedBooks.add(original.entity.key.id)
-                            shelve(original, error, keyVersion)
+                            shelve(original, err, keyVersion)
                             continue
                         }
-                        throw error
+                        throw err
                     }
+                    else -> throw SyncV3Error("client_response_invalid")
                 }
-                "error" -> {
-                    val code = result.optString("code").ifEmpty { "invalid_request" }
-                    val statusCode = result.optInt("statusCode", 400)
-                    val err = SyncV3HttpError(statusCode, code, result.optJSONObject("details"), null)
-                    observeClockSkew(err)
-                    if (isQuotaExceeded(err)) {
-                        if (!isQuotaExempt(original)) {
-                            diagnostic("sync_v3_publish_quota_skipped:${original.entity.key.type}")
-                            metaQuotaHit = true
-                        }
-                        continue
-                    }
-                    if (isBatchRetryable(err)) throw err
-                    if (isDeterministicPoisonPill(err)) {
-                        if (original.entity.key.type == "book") skippedBooks.add(original.entity.key.id)
-                        shelve(original, err, keyVersion)
-                        continue
-                    }
-                    throw err
-                }
-                else -> throw SyncV3Error("client_response_invalid")
             }
+            return metaQuotaHit
+        } finally {
+            uploadProgress?.clearItems(batchTrackedIds.values)
         }
-        return metaQuotaHit
     }
 
     private suspend fun submitFallbackIndividually(
@@ -560,41 +616,51 @@ internal class SyncV3Engine(
         original: SyncV3Intent
     ) {
         var intent = initial
-        repeat(4) {
-            refreshBlobs(library, intent.references)
-            val op = intent.write(codec, keyVersion)
-            val response = try {
-                http.ops(library, listOf(op))
-            } catch (error: SyncV3HttpError) {
-                observeClockSkew(error)
-                if (error.code != "blob_missing" || error.reason == "legacy_carrier") throw error
-                val missing = error.details?.optJSONArray("missingCids")?.strings().orEmpty()
-                if (missing.any { it !in intent.references }) throw SyncV3Error("client_response_invalid")
-                refreshBlobs(library, intent.references, missing.toSet())
-                http.ops(library, listOf(op))
+        var activeTrackedId: String? = null
+        try {
+            repeat(4) {
+                val nextTrackedId = trackUploadIntent(intent)
+                if (activeTrackedId != null && activeTrackedId != nextTrackedId) {
+                    uploadProgress?.clearItem(activeTrackedId!!)
+                }
+                activeTrackedId = nextTrackedId
+                refreshBlobs(library, intent.references)
+                val op = intent.write(codec, keyVersion)
+                val response = try {
+                    http.ops(library, listOf(op))
+                } catch (error: SyncV3HttpError) {
+                    observeClockSkew(error)
+                    if (error.code != "blob_missing" || error.reason == "legacy_carrier") throw error
+                    val missing = error.details?.optJSONArray("missingCids")?.strings().orEmpty()
+                    if (missing.any { it !in intent.references }) throw SyncV3Error("client_response_invalid")
+                    refreshBlobs(library, intent.references, missing.toSet())
+                    http.ops(library, listOf(op))
+                }
+                val result = response.getJSONArray("results").objects().single()
+                if (result.getString("opId") != op.getString("opId")) throw SyncV3Error("client_response_invalid")
+                when (result.getString("status")) {
+                    "applied", "duplicate_applied" -> {
+                        store.acknowledge(original, intent.entity.copy(version = result.getString("newVersion")))
+                        return
+                    }
+                    "conflict" -> {
+                        val resolved = resolveConflict(library, original, result, intent.entity.payload) ?: return
+                        intent = resolved
+                    }
+                    "error" -> {
+                        val code = result.optString("code").ifEmpty { "invalid_request" }
+                        val statusCode = result.optInt("statusCode", 400)
+                        val err = SyncV3HttpError(statusCode, code, result.optJSONObject("details"), null)
+                        observeClockSkew(err)
+                        throw err
+                    }
+                    else -> throw SyncV3Error("client_response_invalid")
+                }
             }
-            val result = response.getJSONArray("results").objects().single()
-            if (result.getString("opId") != op.getString("opId")) throw SyncV3Error("client_response_invalid")
-            when (result.getString("status")) {
-                "applied", "duplicate_applied" -> {
-                    store.acknowledge(original, intent.entity.copy(version = result.getString("newVersion")))
-                    return
-                }
-                "conflict" -> {
-                    val resolved = resolveConflict(library, original, result, intent.entity.payload) ?: return
-                    intent = resolved
-                }
-                "error" -> {
-                    val code = result.optString("code").ifEmpty { "invalid_request" }
-                    val statusCode = result.optInt("statusCode", 400)
-                    val err = SyncV3HttpError(statusCode, code, result.optJSONObject("details"), null)
-                    observeClockSkew(err)
-                    throw err
-                }
-                else -> throw SyncV3Error("client_response_invalid")
-            }
+            throw SyncV3Error("client_conflict_retry")
+        } finally {
+            activeTrackedId?.let { uploadProgress?.clearItem(it) }
         }
-        throw SyncV3Error("client_conflict_retry")
     }
 
     private suspend fun resolveConflict(
@@ -708,7 +774,8 @@ internal class SyncV3Engine(
             cids = references,
             forceUpload = reportedMissing,
             readBlob = store::blob,
-            canContinue = canContinue
+            canContinue = canContinue,
+            onBlobCompleted = { cid -> uploadProgress?.onCidCompleted(cid) }
         )
         if (!uploaded) throw CancellationException("sync_v3_upload_stopped")
     }

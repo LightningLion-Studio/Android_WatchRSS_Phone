@@ -5121,12 +5121,20 @@ private fun ChannelPage(
                                                     OfflineDownloadState.Queued -> "等待离线下载"
                                                     is OfflineDownloadState.Downloading ->
                                                         "正在离线下载 ${(channelOfflineState.progress.coerceIn(0f, 1f) * 100).toInt()}%"
+                                                    is OfflineDownloadState.Uploading -> {
+                                                        val percent = (channelOfflineState.progress.coerceIn(0f, 1f) * 100).toInt()
+                                                        if (percent > 0) "正在上传到云端 $percent%" else "正在上传到云端"
+                                                    }
                                                 },
                                                 style = MaterialTheme.typography.titleMedium,
                                                 fontWeight = FontWeight.SemiBold
                                             )
                                             Text(
-                                                text = "点击右侧图标下载全部章节到本地离线阅读",
+                                                text = if (channelOfflineState is OfflineDownloadState.Uploading) {
+                                                    "正在上传全部章节到云端"
+                                                } else {
+                                                    "点击右侧图标下载全部章节到本地离线阅读"
+                                                },
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )

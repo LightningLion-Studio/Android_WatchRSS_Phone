@@ -2,6 +2,7 @@ package com.lightningstudio.watchrss.phone.offline
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -418,5 +419,82 @@ class OfflineDownloadManagerTest {
         assertEquals(1, maxConcurrent)
         assertEquals(listOf("bg:start", "user:start", "user:done"), trace)
         assertTrue(manager.states.value.isEmpty())
+    }
+
+    @Test
+    fun uploadingStateTakesPrecedenceOverCloudOnlyQueuedAndDownloadingAndClearsCleanly() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val gate = DownloadPriorityGate()
+        val cloudBookId = "book-cloud-only"
+        val downloadingBookId = "book-downloading"
+        val localOnlyBookId = "book-local-upload"
+        val localSourceUrl = "https://watchrss.local/import-txt-novel/$localOnlyBookId"
+        val remainingBooks = linkedMapOf(
+            cloudBookId to bookInfo(cloudBookId),
+            downloadingBookId to bookInfo(downloadingBookId)
+        )
+        val downloadHold = CompletableDeferred<Unit>()
+        val uploadFlow = MutableStateFlow<Map<String, OfflineDownloadState.Uploading>>(emptyMap())
+
+        val manager = OfflineDownloadManager(
+            priorityGate = gate,
+            detector = {
+                OfflineCompletenessSnapshot(
+                    incompleteBooks = remainingBooks.toMap(),
+                    sourceUrlToBookId = remainingBooks.values.flatMap { info ->
+                        info.sourceUrls.map { it to info.bookId }
+                    }.toMap()
+                )
+            },
+            downloadBook = { id, beforeChunk, onProgress ->
+                beforeChunk()
+                onProgress(0.4f)
+                downloadHold.await()
+                remainingBooks.remove(id)
+                onProgress(1f)
+            },
+            downloadArticle = { _, _, _ -> },
+            scope = this,
+            dispatcher = dispatcher
+        )
+        val bindJob = manager.bindUploadStates(uploadFlow, backgroundScope)
+
+        manager.refreshOfflineStatesNow()
+        assertEquals(OfflineDownloadState.CloudOnly, manager.states.value[OfflineItemKey.book(cloudBookId)])
+        assertEquals(OfflineDownloadState.CloudOnly, manager.states.value[OfflineItemKey.book(downloadingBookId)])
+        assertNull(manager.states.value[OfflineItemKey.book(localOnlyBookId)])
+
+        // Start downloading downloadingBookId so it is actively Downloading(0.4f)
+        manager.downloadBookOffline(downloadingBookId)
+        runCurrent()
+        assertEquals(OfflineDownloadState.Downloading(0.4f), manager.states.value[OfflineItemKey.book(downloadingBookId)])
+
+        // Emit Uploading states for CloudOnly, Downloading, and locally-complete items (including out-of-range clamp check)
+        uploadFlow.value = mapOf(
+            OfflineItemKey.book(cloudBookId) to OfflineDownloadState.Uploading(0.25f),
+            OfflineItemKey.book(downloadingBookId) to OfflineDownloadState.Uploading(0.6f),
+            OfflineItemKey.book(localOnlyBookId) to OfflineDownloadState.Uploading(1.5f),
+            OfflineItemKey.source(localSourceUrl) to OfflineDownloadState.Uploading(-0.2f)
+        )
+        runCurrent()
+
+        assertEquals(OfflineDownloadState.Uploading(0.25f), manager.states.value[OfflineItemKey.book(cloudBookId)])
+        assertEquals(OfflineDownloadState.Uploading(0.6f), manager.states.value[OfflineItemKey.book(downloadingBookId)])
+        assertEquals(OfflineDownloadState.Uploading(1f), manager.states.value[OfflineItemKey.book(localOnlyBookId)])
+        assertEquals(OfflineDownloadState.Uploading(0f), manager.states.value[OfflineItemKey.source(localSourceUrl)])
+
+        // Clear upload states -> CloudOnly and Downloading resume cleanly, local-only item hides badge
+        uploadFlow.value = emptyMap()
+        runCurrent()
+
+        assertEquals(OfflineDownloadState.CloudOnly, manager.states.value[OfflineItemKey.book(cloudBookId)])
+        assertEquals(OfflineDownloadState.Downloading(0.4f), manager.states.value[OfflineItemKey.book(downloadingBookId)])
+        assertNull(manager.states.value[OfflineItemKey.book(localOnlyBookId)])
+        assertNull(manager.states.value[OfflineItemKey.source(localSourceUrl)])
+
+        downloadHold.complete(Unit)
+        advanceUntilIdle()
+        bindJob.cancel()
+        assertNull(manager.states.value[OfflineItemKey.book(downloadingBookId)])
     }
 }

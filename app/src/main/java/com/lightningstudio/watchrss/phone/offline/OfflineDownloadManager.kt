@@ -52,6 +52,7 @@ class OfflineDownloadManager(
     private val refreshMutex = Mutex()
 
     private var latestSnapshot = OfflineCompletenessSnapshot()
+    private var latestUploadStates: Map<String, OfflineDownloadState.Uploading> = emptyMap()
     private val userQueue = ArrayDeque<Target>()
     private val userTargetKeys = linkedMapOf<Target, Set<String>>()
     private var activeUserTarget: Target? = null
@@ -68,6 +69,26 @@ class OfflineDownloadManager(
 
     private val _events = MutableSharedFlow<OfflineDownloadEvent>(extraBufferCapacity = 8)
     val events: SharedFlow<OfflineDownloadEvent> = _events.asSharedFlow()
+
+    fun updateUploadStates(uploads: Map<String, OfflineDownloadState.Uploading>) {
+        synchronized(stateLock) {
+            if (latestUploadStates == uploads) return
+            latestUploadStates = uploads
+            rebuildStatesLocked()
+        }
+    }
+
+    fun bindUploadStates(
+        source: StateFlow<Map<String, OfflineDownloadState.Uploading>>,
+        collectScope: CoroutineScope = scope
+    ): Job {
+        updateUploadStates(source.value)
+        return collectScope.launch(dispatcher) {
+            source.collect { uploads ->
+                updateUploadStates(uploads)
+            }
+        }
+    }
 
     fun refreshOfflineStates() {
         scope.launch(dispatcher) {
@@ -405,6 +426,10 @@ class OfflineDownloadManager(
             for (key in keys) {
                 next[key] = state
             }
+        }
+        // Active Sync v3 uploads take precedence over download / cloud-only indicators.
+        for ((key, uploading) in latestUploadStates) {
+            next[key] = OfflineDownloadState.Uploading(uploading.progress.coerceIn(0f, 1f))
         }
         _states.value = next
     }

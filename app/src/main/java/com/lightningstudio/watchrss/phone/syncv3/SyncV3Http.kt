@@ -538,14 +538,15 @@ internal class SyncV3Http(
         forceUpload: Set<String> = emptySet(),
         readBlob: (String) -> ByteArray?,
         canContinue: () -> Boolean = { true },
-        maxConcurrency: Int = MAX_CONCURRENT_BLOB_UPLOADS
+        maxConcurrency: Int = MAX_CONCURRENT_BLOB_UPLOADS,
+        onBlobCompleted: (String) -> Unit = {}
     ): Boolean {
         val unique = cids.distinct()
         if (unique.isEmpty()) return true
         unique.forEach { id(it, 32) }
         val concurrency = maxConcurrency.coerceIn(1, 8)
         if (!blobTransport.directUpload) {
-            return uploadBlobsViaRelay(library, unique, forceUpload, readBlob, canContinue, concurrency)
+            return uploadBlobsViaRelay(library, unique, forceUpload, readBlob, canContinue, concurrency, onBlobCompleted)
         }
         val batchSize = blobTransport.maxIntentBatch.coerceIn(1, 32)
         for (batch in unique.chunked(batchSize)) {
@@ -574,18 +575,24 @@ internal class SyncV3Http(
                     remoteOnly.add(cid)
                 }
             }
-            if (remoteOnly.isNotEmpty() && checkBlobs(library, remoteOnly).isNotEmpty()) {
-                throw SyncV3Error("client_blob_unavailable")
+            if (remoteOnly.isNotEmpty()) {
+                if (checkBlobs(library, remoteOnly).isNotEmpty()) {
+                    throw SyncV3Error("client_blob_unavailable")
+                }
+                remoteOnly.forEach(onBlobCompleted)
             }
             if (intentItems.isEmpty()) continue
             val intentResults = try {
                 uploadIntent(library, intentItems)
             } catch (error: SyncV3HttpError) {
                 if (!isDirectEndpointUnavailable(error)) throw error
-                if (!uploadBlobsViaRelay(library, localCids, forceUpload, readBlob, canContinue, concurrency)) {
+                if (!uploadBlobsViaRelay(library, localCids, forceUpload, readBlob, canContinue, concurrency, onBlobCompleted)) {
                     return false
                 }
                 continue
+            }
+            for (stored in intentResults.filterIsInstance<SyncV3UploadIntentResult.Stored>()) {
+                onBlobCompleted(stored.cid)
             }
             val toUpload = intentResults.filterIsInstance<SyncV3UploadIntentResult.Upload>()
             if (toUpload.isEmpty()) continue
@@ -608,6 +615,7 @@ internal class SyncV3Http(
                             val bytes = readBlob(item.cid) ?: throw SyncV3Error("client_blob_unavailable")
                             require(v3Cid(bytes) == item.cid && bytes.size in 80..524928)
                             if (directPutWithRetry(item.upload, bytes, canContinue)) {
+                                onBlobCompleted(item.cid)
                                 DirectPutOutcome.Uploaded(item)
                             } else if (!canContinue()) {
                                 stopped.set(true)
@@ -642,7 +650,7 @@ internal class SyncV3Http(
             }
             val distinctFallback = fallbackCids.distinct()
             if (distinctFallback.isNotEmpty()) {
-                if (!putBlobsConcurrently(library, distinctFallback, readBlob, canContinue, concurrency)) {
+                if (!putBlobsConcurrently(library, distinctFallback, readBlob, canContinue, concurrency, onBlobCompleted)) {
                     return false
                 }
             }
@@ -692,15 +700,22 @@ internal class SyncV3Http(
         forceUpload: Set<String>,
         readBlob: (String) -> ByteArray?,
         canContinue: () -> Boolean,
-        concurrency: Int
+        concurrency: Int,
+        onBlobCompleted: (String) -> Unit
     ): Boolean {
         for (batch in cids.chunked(V3_CHECK_BLOBS_BATCH_SIZE)) {
             currentCoroutineContext().ensureActive()
             if (!canContinue()) return false
             val missing = checkBlobs(library, batch)
             val toUpload = batch.filter { it in missing || it in forceUpload }
+            val toUploadSet = toUpload.toHashSet()
+            for (cid in batch) {
+                if (cid !in toUploadSet) {
+                    onBlobCompleted(cid)
+                }
+            }
             if (toUpload.isEmpty()) continue
-            if (!putBlobsConcurrently(library, toUpload, readBlob, canContinue, concurrency)) {
+            if (!putBlobsConcurrently(library, toUpload, readBlob, canContinue, concurrency, onBlobCompleted)) {
                 return false
             }
         }
@@ -712,7 +727,8 @@ internal class SyncV3Http(
         cids: List<String>,
         readBlob: (String) -> ByteArray?,
         canContinue: () -> Boolean,
-        concurrency: Int
+        concurrency: Int,
+        onBlobCompleted: (String) -> Unit
     ): Boolean {
         if (cids.isEmpty()) return true
         val stopped = AtomicBoolean(false)
@@ -732,7 +748,11 @@ internal class SyncV3Http(
                         }
                         // Acquire concurrency permit BEFORE reading blob bytes from disk/cache to bound RAM.
                         val bytes = readBlob(cid) ?: throw SyncV3Error("client_blob_unavailable")
-                        putBlobWithTransientRetry(library, cid, bytes, canContinue, stopped)
+                        val uploaded = putBlobWithTransientRetry(library, cid, bytes, canContinue, stopped)
+                        if (uploaded) {
+                            onBlobCompleted(cid)
+                        }
+                        uploaded
                     }
                 }
             }.awaitAll()

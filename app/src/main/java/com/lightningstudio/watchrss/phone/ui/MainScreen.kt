@@ -1306,11 +1306,21 @@ fun MainScreen(
                                         )
                                     },
                                     onOpenImportedContent = {
-                                        navigateToContentChannel(
-                                            CONTENT_CHANNEL_IMPORTED_TEXT,
-                                            MainPage.RSS,
-                                            MainPage.DASHBOARD
-                                        )
+                                        val hasImportedBooks = uiState.rssSources.any {
+                                            ImportedContentIds.isImportedEpubSourceUrl(it.url) || it.url.startsWith("watchrss://book/")
+                                        }
+                                        if (uiState.importedContentArticles.isEmpty() && hasImportedBooks) {
+                                            navigateToTopLevelPage(
+                                                MainPage.IMPORTS,
+                                                usePager = !windowInfo.isMediumOrExpanded
+                                            )
+                                        } else {
+                                            navigateToContentChannel(
+                                                CONTENT_CHANNEL_IMPORTED_TEXT,
+                                                MainPage.RSS,
+                                                MainPage.DASHBOARD
+                                            )
+                                        }
                                     },
                                     onDismissMessage = onDismissMessage
                                 )
@@ -3027,7 +3037,10 @@ private fun DashboardPage(
                                     favoriteCount = uiState.favorites.size,
                                     watchLaterCount = uiState.watchLater.size,
                                     independentCount = uiState.independentArticles.size,
-                                    importedContentCount = uiState.importedContentArticles.size,
+                                    importedContentCount = uiState.importedContentArticles.size +
+                                        uiState.rssSources.count {
+                                            ImportedContentIds.isImportedEpubSourceUrl(it.url) || it.url.startsWith("watchrss://book/")
+                                        },
                                     onOpenRss = onOpenRss,
                                     onOpenFavorites = onOpenFavorites,
                                     onOpenWatchLater = onOpenWatchLater,
@@ -3067,7 +3080,10 @@ private fun DashboardPage(
                             favoriteCount = uiState.favorites.size,
                             watchLaterCount = uiState.watchLater.size,
                             independentCount = uiState.independentArticles.size,
-                            importedContentCount = uiState.importedContentArticles.size,
+                            importedContentCount = uiState.importedContentArticles.size +
+                                uiState.rssSources.count {
+                                    ImportedContentIds.isImportedEpubSourceUrl(it.url) || it.url.startsWith("watchrss://book/")
+                                },
                             onOpenRss = onOpenRss,
                             onOpenFavorites = onOpenFavorites,
                             onOpenWatchLater = onOpenWatchLater,
@@ -3574,7 +3590,7 @@ private fun LibrarySummaryCard(
                 SummaryTile(
                     title = "导入内容",
                     value = "$importedContentCount 篇",
-                    supporting = "TXT",
+                    supporting = "TXT / EPUB",
                     icon = { Icon(Icons.Default.Description, contentDescription = null) },
                     onClick = onOpenImportedContent,
                     modifier = Modifier
@@ -5073,9 +5089,16 @@ private fun buildRecentImportEntries(
             val sourceUrl = channel.source?.url ?: return@filter false
             sourceUrl == ImportedContentIds.ROOT_SOURCE_URL ||
                 ImportedContentIds.isImportedEpubSourceUrl(sourceUrl) ||
+                sourceUrl.startsWith("watchrss://book/") ||
                 !ImportedContentIds.isImportedContentUrl(sourceUrl)
         }
-        .filter { channel -> channel.articleCount > 0 || channel.source?.url?.let { !ImportedContentIds.isImportedContentUrl(it) } == true }
+        .filter { channel ->
+            val url = channel.source?.url
+            channel.articleCount > 0 ||
+                (url != null && (ImportedContentIds.isImportedEpubSourceUrl(url) ||
+                    url.startsWith("watchrss://book/") ||
+                    !ImportedContentIds.isImportedContentUrl(url)))
+        }
         .map { channel ->
             RecentImportEntry.Channel(
                 channel = channel,

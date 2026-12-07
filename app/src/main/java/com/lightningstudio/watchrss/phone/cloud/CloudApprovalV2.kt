@@ -83,7 +83,10 @@ class CloudApprovalV2 internal constructor(
     /** Activity recreation resumes exactly the existing requester nonce/transcript and request id. */
     suspend fun beginOrResume(): String = mutex.withLock {
         if (requester && owner?.userId == session().userId && epoch == client.knownEpoch(session()) &&
-            state.value.requestId.isNotBlank() && state.value.phase != CloudApprovalPhase.IDLE) return@withLock state.value.requestId
+            state.value.requestId.isNotBlank() &&
+            state.value.phase in setOf(CloudApprovalPhase.WAITING, CloudApprovalPhase.COMPARE, CloudApprovalPhase.DELIVERED)) {
+            return@withLock state.value.requestId
+        }
         // A recreated view may cancel its waiter while create is in flight. Finish recording the request id.
         withContext(NonCancellable) { beginLocked() }
     }

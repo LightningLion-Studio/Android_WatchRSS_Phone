@@ -24,7 +24,8 @@ internal fun CloudApprovalDialog(service: PhoneCloudSyncService, onAuthorized: (
     val scope = rememberCoroutineScope()
     var error by remember { mutableStateOf<String?>(null) }
     var confirming by remember { mutableStateOf(false) }
-    LaunchedEffect(service) {
+    var attempt by remember { mutableStateOf(0) }
+    LaunchedEffect(service, attempt) {
         try {
             service.approvals.beginOrResume()
             while (true) {
@@ -89,12 +90,17 @@ internal fun CloudApprovalDialog(service: PhoneCloudSyncService, onAuthorized: (
                     finally { confirming = false }
                 }
             }) { CloudButtonLabel("一致", "正在核对…".takeIf { confirming }) }
-            else if (finished) TextButton(onClick = { service.approvals.clear(); onDismiss() }) { Text("关闭") }
+            else if (finished) TextButton(onClick = {
+                service.approvals.clear()
+                error = null
+                attempt += 1
+            }) { Text("重新发起") }
         },
         dismissButton = {
             if (!finished && !received) TextButton(onClick = { scope.launch {
                 try { service.approvals.reject() } catch (e: CancellationException) { throw e } catch (_: Exception) { } finally { service.approvals.clear(); onDismiss() }
             } }) { Text(if (comparing) "不一致" else "取消") }
+            else if (finished) TextButton(onClick = { service.approvals.clear(); onDismiss() }) { Text("关闭") }
         }
     )
 }

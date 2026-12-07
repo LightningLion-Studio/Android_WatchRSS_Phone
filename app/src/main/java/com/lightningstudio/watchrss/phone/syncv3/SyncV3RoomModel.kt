@@ -420,6 +420,20 @@ internal class SyncV3RoomModel(
                         (SELECT articleId FROM imported_book_chapters WHERE bookId=?)""", arrayOf<Any?>(mark, id))
                     db.execSQL("UPDATE phone_rss_sources SET deleted=1,deletedAt=? WHERE url=?", arrayOf<Any?>(mark, source))
                 } else {
+                    val bookTitle = p.optString("title").ifBlank { state.optString("title", source) }
+                    val chapterCount = p.optInt("chapterCount", state.optInt("chapterCount", 0))
+                    val kindLabel = if (p.optString("kind", state.optString("kind", "txt")) == "epub") "EPUB 导入" else "TXT 导入"
+                    val desc = if (chapterCount > 0) "$kindLabel · $chapterCount 章" else kindLabel
+                    val createdAt = p.optLong("addedAtMs", p.optLong("updatedAtMs", mark))
+                    val updatedAt = p.optLong("updatedAtMs", p.optLong("updatedAt", mark))
+                    upsert("phone_rss_sources", "url", JSONObject().put("url", source)
+                        .put("title", bookTitle)
+                        .put("description", desc)
+                        .put("sourceDeviceId", by)
+                        .put("createdAt", createdAt)
+                        .put("updatedAt", updatedAt)
+                        .put("deleted", false)
+                        .put("deletedAt", 0))
                     known[SyncV3EntityKey("book_progress", id)]?.let(::applyBookProgress)
                 }
             }

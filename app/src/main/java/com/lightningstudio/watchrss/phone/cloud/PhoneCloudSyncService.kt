@@ -377,7 +377,22 @@ class PhoneCloudSyncService(
         { session ->
             requireCloudSyncEntry()
             val bootstrap = validatedBootstrap(session)
-            registerCurrentDevice(session, bootstrap.libraryEpoch)
+            try {
+                if (!keyManager.hasAccountKey(session.userId) && _deviceRegistrationConflict.value) {
+                    reregisterCurrentDevice()
+                } else {
+                    registerCurrentDevice(session, bootstrap.libraryEpoch)
+                }
+            } catch (conflict: CloudHttpException) {
+                val isKeyConflict = conflict.status == 409 &&
+                    runCatching { JSONObject(conflict.detail).optString("error") }.getOrDefault("") == "device_key_conflict"
+                if (isKeyConflict && !keyManager.hasAccountKey(session.userId)) {
+                    _deviceRegistrationConflict.value = true
+                    reregisterCurrentDevice()
+                } else {
+                    throw conflict
+                }
+            }
         },
         ::approvalPayload, ::acceptApprovalPayload) }
     val approvals: CloudApprovalV2 get() = approvalsDelegate.value
@@ -739,6 +754,15 @@ class PhoneCloudSyncService(
             // Approval delivery may also be invoked by a sync round that already holds syncMutex.
             resumeResetWithKey(session, bootstrap)
             syncAfterCloudStorageReset()
+        } else {
+            _keyWarning.value = null
+            _deviceRegistrationConflict.value = false
+            if (paused.value) {
+                update(CloudSyncPhase.PAUSED, "已暂停同步", bootstrap.member)
+            } else {
+                update(CloudSyncPhase.IDLE, "已授权，正在同步…", bootstrap.member)
+                PhoneCloudSyncWorker.scheduleFollowUp(appContext)
+            }
         }
     }
 

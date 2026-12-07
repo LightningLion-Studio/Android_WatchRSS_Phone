@@ -83,6 +83,29 @@ abstract class PhoneCompanionDatabase : RoomDatabase() {
                 db.execSQL("CREATE TRIGGER IF NOT EXISTS article_provenance_freeze_${event.lowercase()} BEFORE $event ON phone_articles BEGIN INSERT OR IGNORE INTO article_register_provenance(articleId,legacySource,legacyReadingClock,raw,pending) VALUES($prefix.articleId,$prefix.sourceDeviceId,$c,'',NULL); END")
             }
         }
+        private fun projectMissingImportedBooks(db: SupportSQLiteDatabase) {
+            runCatching {
+                db.query(
+                    "SELECT bookId, sourceUrl, stateJson FROM imported_books WHERE sourceUrl IS NOT NULL AND sourceUrl != '' AND NOT EXISTS(SELECT 1 FROM phone_rss_sources WHERE url = imported_books.sourceUrl)"
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val source = cursor.getString(1) ?: continue
+                        val state = runCatching { org.json.JSONObject(cursor.getString(2)) }.getOrNull() ?: continue
+                        if (state.optBoolean("deleted", false)) continue
+                        val title = state.optString("title").ifBlank { source }
+                        val chapterCount = state.optInt("chapterCount", 0)
+                        val kindLabel = if (state.optString("kind", "txt") == "epub") "EPUB 导入" else "TXT 导入"
+                        val desc = if (chapterCount > 0) "$kindLabel · $chapterCount 章" else kindLabel
+                        val updatedAt = state.optLong("updatedAt", System.currentTimeMillis())
+                        val deviceId = state.optString("sourceDeviceId", "")
+                        db.execSQL(
+                            "INSERT OR IGNORE INTO phone_rss_sources(url,title,description,siteUrl,imageUrl,sourceDeviceId,createdAt,updatedAt,deleted,deletedAt,isPinned,sortOrder,useOriginalContent,continuePlaybackInBackground) VALUES(?,?,?,NULL,NULL,?,?,?,0,0,0,0,0,0)",
+                            arrayOf<Any?>(source, title, desc, deviceId, updatedAt, updatedAt)
+                        )
+                    }
+                }
+            }
+        }
         val ARTICLE_PROVENANCE_CALLBACK=object:RoomDatabase.Callback() {
             override fun onOpen(db:SupportSQLiteDatabase) {
                 com.lightningstudio.watchrss.phone.syncv2.SyncV2Schema.beforeBusinessOpen(db)
@@ -90,6 +113,7 @@ abstract class PhoneCompanionDatabase : RoomDatabase() {
                 installArticleProvenanceWitnesses(db)
                 installCloudLocalChanges(db)
                 com.lightningstudio.watchrss.phone.syncv2.SyncV2Schema.onOpen(db)
+                projectMissingImportedBooks(db)
             }
         }
         val MIGRATION_20_21 = object : Migration(20, 21) {

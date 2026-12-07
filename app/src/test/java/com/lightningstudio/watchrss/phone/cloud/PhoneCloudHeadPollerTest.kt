@@ -297,4 +297,89 @@ class PhoneCloudHeadPollerTest {
         runCurrent()
         assertEquals(listOf(2L to 45_000L, 3L to 90_000L), sent)
     }
+
+    @Test fun syncV3HeadReplyTracksHeadSeqLibraryIdAndMigrationStateWithFastInterval() = runTest {
+        val base = org.json.JSONObject()
+            .put("migrationState", "v3_ready")
+            .put("libraryId", "lib-1")
+            .put("headSeq", "10")
+            .put("activeKeyVersion", 1)
+            .put("writable", true)
+        val first = syncV3HeadReply(base) as CloudHeadReply.Head
+        assertEquals(SYNC_V3_HEAD_POLL_INTERVAL_MS, first.pollAfterMs)
+        assertEquals(first.etag, (syncV3HeadReply(org.json.JSONObject(base.toString())) as CloudHeadReply.Head).etag)
+        assertNotEquals(first.etag, (syncV3HeadReply(org.json.JSONObject(base.toString()).put("headSeq", "11")) as CloudHeadReply.Head).etag)
+        assertNotEquals(first.etag, (syncV3HeadReply(org.json.JSONObject(base.toString()).put("libraryId", "lib-2")) as CloudHeadReply.Head).etag)
+        assertNotEquals(first.etag, (syncV3HeadReply(org.json.JSONObject(base.toString()).put("migrationState", "v2_retired")) as CloudHeadReply.Head).etag)
+    }
+
+    @Test fun syncV3FastForegroundHeadPollingStaysWithinFourToFiveSecondsAndStopsInBackground() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val owner = Owner()
+            owner.lifecycle.currentState = Lifecycle.State.STARTED
+            // Maximum negative jitter from default range (-2000) is clamped to -1000 for 5s interval -> 4s.
+            val poller = PhoneCloudHeadPoller({ testScheduler.currentTime }, { -2_000L })
+            val probes = mutableListOf<Long>()
+            val syncs = mutableListOf<Long>()
+            var headSeq = "1"
+            val job = backgroundScope.launch {
+                poller.run(owner.lifecycle, flowOf(true)) {
+                    poller.check(
+                        owner = listOf("v3", "scope", "user", "device", "epoch"),
+                        probe = {
+                            probes += testScheduler.currentTime
+                            syncV3HeadReply(
+                                org.json.JSONObject()
+                                    .put("migrationState", "v3_ready")
+                                    .put("libraryId", "lib-1")
+                                    .put("headSeq", headSeq)
+                                    .put("activeKeyVersion", 1)
+                                    .put("writable", true)
+                            )
+                        },
+                        sync = {
+                            syncs += testScheduler.currentTime
+                            COMPLETE
+                        },
+                        pendingLocal = { false }
+                    )
+                }
+            }
+
+            runCurrent()
+            assertEquals(listOf(0L), probes)
+            assertEquals(listOf(0L), syncs)
+            assertTrue(poller.available.value)
+
+            advanceTimeBy(3_999)
+            runCurrent()
+            assertEquals(listOf(0L), probes)
+
+            advanceTimeBy(1)
+            runCurrent()
+            // Unchanged headSeq -> probes at 4_000ms without triggering another sync.
+            assertEquals(listOf(0L, 4_000L), probes)
+            assertEquals(listOf(0L), syncs)
+
+            headSeq = "2"
+            advanceTimeBy(4_000)
+            runCurrent()
+            // Changed headSeq -> triggers incremental sync at 8_000ms.
+            assertEquals(listOf(0L, 4_000L, 8_000L), probes)
+            assertEquals(listOf(0L, 8_000L), syncs)
+
+            // Backgrounding stops polling cleanly.
+            owner.lifecycle.currentState = Lifecycle.State.CREATED
+            runCurrent()
+            advanceTimeBy(60_000)
+            runCurrent()
+            assertEquals(listOf(0L, 4_000L, 8_000L), probes)
+
+            owner.lifecycle.currentState = Lifecycle.State.DESTROYED
+            job.join()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
 }

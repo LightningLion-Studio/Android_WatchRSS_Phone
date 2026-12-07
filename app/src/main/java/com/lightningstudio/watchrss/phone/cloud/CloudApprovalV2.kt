@@ -71,12 +71,14 @@ class CloudApprovalV2 internal constructor(
     private suspend fun get(s: PhoneAccountSession, url: String): JSONObject = relay { client.v2Get(s, url) }
     suspend fun discover(): List<JSONObject> = mutex.withLock {
         if (state.value.phase !in setOf(CloudApprovalPhase.IDLE, CloudApprovalPhase.DISCOVERED)) return@withLock emptyList()
-        val s = session(); prepare(s)
+        val s = session()
         val rows = get(s, "/functions/v1/cloud/approvals/v2/pending").getJSONArray("requests")
         (0 until rows.length()).map { rows.getJSONObject(it) }.filterNot { it.optString("deviceId").startsWith("reader-migration-") }.also {
             pending.value = it
             if (it.isNotEmpty() && state.value.phase in setOf(CloudApprovalPhase.IDLE, CloudApprovalPhase.DISCOVERED))
                 mutable.value = CloudApprovalState(CloudApprovalPhase.DISCOVERED, message = "有新设备请求授权")
+            else if (it.isEmpty() && state.value.phase == CloudApprovalPhase.DISCOVERED)
+                mutable.value = CloudApprovalState()
         }
     }
     suspend fun begin(): String = mutex.withLock { beginLocked() }

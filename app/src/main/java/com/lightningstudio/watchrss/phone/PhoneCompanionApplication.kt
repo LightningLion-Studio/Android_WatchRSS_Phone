@@ -70,7 +70,11 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
     private val cloudApprovalPrompts by lazy {
         com.lightningstudio.watchrss.phone.cloud.CloudApprovalPrompts(
             service={container.cloudSyncService},
-            owner={container.accountRepository.session.value?.let { "${it.userId}:${it.accessToken}" }},
+            owner={
+                container.accountRepository.session.value
+                    ?.takeIf { container.accountRepository.hasUsableSession }
+                    ?.let { "${it.userId}:${it.accessToken}" }
+            },
             allowed={container.appAccessCoordinator.isAuthorized && PhonePrivacyConsentStore(this).hasRequiredConsent()}
         )
     }
@@ -134,6 +138,7 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
                 appScope.launch {
                     container.appAccessCoordinator.reconcile()
                     if (container.appAccessCoordinator.isAuthorized) {
+                        cloudApprovalPrompts.nudge()
                         startWatchBaseStationIfPermitted()
                         if (container.accountRepository.hasUsableSession) {
                             PhoneCloudSyncWorker.schedule(this@PhoneCompanionApplication)
@@ -204,6 +209,7 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
             accountInitialization.complete(Unit)
             if (PhonePrivacyConsentStore(this@PhoneCompanionApplication).hasRequiredConsent()) {
                 startConsentDependentServices()
+                cloudApprovalPrompts.nudge()
             }
         }
     }

@@ -33,6 +33,9 @@ import java.time.Instant
 import android.os.Build
 import com.lightningstudio.watchrss.phone.account.PhoneAccountRepository
 import com.lightningstudio.watchrss.phone.account.PhoneAccountSession
+import com.lightningstudio.watchrss.phone.account.PhoneAccountTemporarilyUnavailable
+import com.lightningstudio.watchrss.phone.account.PhoneDeviceVerificationRequired
+import com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneLoginRequired
 import com.lightningstudio.watchrss.phone.data.backup.CloudRestoreWarning
 import com.lightningstudio.watchrss.phone.data.backup.BackupImportMode
 import com.lightningstudio.watchrss.phone.data.backup.WatchRssBackupService
@@ -876,6 +879,17 @@ class PhoneCloudSyncService(
         // the epoch and commitments before using any key.
         accountRepository.session.value?.let(::hasTrustedCloudKey) == true
 
+    internal fun canApprovePendingRequests(): Boolean {
+        val session = accountRepository.session.value ?: return false
+        if (!accountRepository.hasUsableSession || accountRepository.cloudSessionChanging) return false
+        if (!hasTrustedCloudKey(session)) return false
+        val bootstrap = trustedBootstrap
+        if (bootstrap != null && bootstrap.devices.any { it.deviceId == deviceId && it.revokedAt != null }) {
+            return false
+        }
+        return true
+    }
+
     internal fun hasCloudEntryAccess(): Boolean = accountRepository.session.value?.let { session ->
         settings.wasCloudSyncEnabled(client.scopeId(session)) || cloudResetPaused(session) ||
             keyManager.hasAccountKey(session.userId) || (usesSyncV2 && pendingCloudReset(session.userId) != null)
@@ -1711,8 +1725,16 @@ class PhoneCloudSyncService(
         return refreshed
     }
 
+    private fun hasSyncV3HeadRuntime(session: PhoneAccountSession): Boolean =
+        syncV3Activated(session) && hasTrustedCloudKey(session) &&
+            trustedBootstrap?.let { bootstrap ->
+                bootstrap.member.readable && bootstrap.devices.any { it.deviceId == deviceId && it.revokedAt == null }
+            } == true
+
     internal fun hasCloudHeadRuntime(): Boolean = usesSyncV2 &&
-        accountRepository.session.value?.let { !cloudResetPaused(it) && syncV2Product.hasHeadRuntimeFor(it.userId) } == true
+        accountRepository.session.value?.let {
+            !cloudResetPaused(it) && (hasSyncV3HeadRuntime(it) || syncV2Product.hasHeadRuntimeFor(it.userId))
+        } == true
 
     internal suspend fun pollCloudHead(poller: PhoneCloudHeadPoller, enabled: () -> Boolean): Boolean =
         withContext(Dispatchers.IO + operationGeneration.asContextElement(accountGeneration)) {
@@ -1722,6 +1744,12 @@ class PhoneCloudSyncService(
                     !usesSyncV2 || paused.value || cloudResetPaused(session) || bluetoothFence.active || libraryOwnerConflict(session.userId)
                 ) return@run false
                 val bootstrap = trustedBootstrap?.takeIf { it.member.readable } ?: return@run false
+                if (syncV3Activated(session)) {
+                    if (!hasTrustedCloudKey(session)) return@run false
+                    val registered = bootstrap.devices.any { it.deviceId == deviceId && it.revokedAt == null }
+                    if (!registered) return@run false
+                    return@run pollSyncV3Head(poller, session, bootstrap, enabled)
+                }
                 val approved = bootstrap.devices.any {
                     it.deviceId == deviceId && it.revokedAt == null && deviceAuthenticated(session, bootstrap, it)
                 }
@@ -1788,6 +1816,79 @@ class PhoneCloudSyncService(
                 )
             }
         }
+
+    private suspend fun pollSyncV3Head(
+        poller: PhoneCloudHeadPoller,
+        session: PhoneAccountSession,
+        bootstrap: CloudBootstrap,
+        enabled: () -> Boolean
+    ): Boolean {
+        val owner = listOf("v3", client.scopeId(session), session.userId, deviceId, bootstrap.libraryEpoch)
+        fun eligible() = enabled() && !paused.value && !bluetoothFence.active && !cloudResetPaused(session) &&
+            syncV3Activated(session) && hasTrustedCloudKey(session) &&
+            accountRepository.session.value?.userId == session.userId &&
+            trustedBootstrap?.libraryEpoch == bootstrap.libraryEpoch
+        return poller.check(
+            owner = owner,
+            probe = headProbe@{ _ ->
+                try {
+                    withContext(kotlinx.coroutines.CoroutineName("Cloud v3 head request")) probe@{
+                        val job = currentCoroutineContext()[kotlinx.coroutines.Job]!!
+                        if (!bluetoothFence.startHeadProbe(job)) return@probe null
+                        try {
+                            if (!eligible()) return@probe null
+                            val status = client.syncV3(session).status()
+                            if (!eligible()) return@probe null
+                            syncV3HeadReply(status)
+                        } finally {
+                            bluetoothFence.finishHeadProbe(job)
+                        }
+                    }
+                } catch (error: SyncV3HttpError) {
+                    when {
+                        error.code == "device_revoked" && eligible() -> {
+                            invalidateEpoch(session, "cloud_device_revoked")
+                            null
+                        }
+                        error.status == 429 -> CloudHeadReply.RateLimited(error.retryMillis)
+                        error.status == 503 && error.reason == "disabled" -> CloudHeadReply.Disabled
+                        error.status == 404 -> CloudHeadReply.Unsupported
+                        error.status >= 500 || error.status == 408 -> throw java.io.IOException(error.code, error)
+                        else -> null
+                    }
+                } catch (error: PhoneAccountTemporarilyUnavailable) {
+                    CloudHeadReply.RateLimited(error.retryAfterMillis)
+                } catch (_: CloudDeviceAuthorizationException) {
+                    null
+                } catch (error: CloudDeviceSessionRefreshException) {
+                    throw java.io.IOException(error.message, error)
+                } catch (error: PhoneLoginRequired) {
+                    throw java.io.IOException(error.message, error)
+                } catch (error: PhoneDeviceVerificationRequired) {
+                    throw java.io.IOException(error.message, error)
+                } catch (_: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    null
+                } catch (_: IllegalStateException) {
+                    null
+                }
+            },
+            sync = {
+                if (!eligible()) CloudHeadSyncOutcome.RETRY else try {
+                    traceSync("sync-request")
+                    val result = syncUnderLock(manual = false, restoreCurrent = false, expectedUserId = session.userId)
+                    when {
+                        result.completed || result.outcome?.errorCode == "migrating" -> CloudHeadSyncOutcome.COMPLETE
+                        else -> CloudHeadSyncOutcome.RETRY
+                    }
+                } catch (_: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    CloudHeadSyncOutcome.RETRY
+                }
+            },
+            pendingLocal = { false }
+        )
+    }
 
     internal suspend fun syncDebouncedChanges(fast: Boolean): PhoneCloudSyncResult {
         if (fast) bluetoothFence.cancelHeadProbe()
@@ -3289,4 +3390,19 @@ internal fun isCloudKeySetupComplete(
         it.deviceId == deviceId && it.revokedAt == null && it.keyVersion == keyVersion
     }
     return recoveryReady && deviceEnvelopeReady && deviceReady
+}
+
+internal const val SYNC_V3_HEAD_POLL_INTERVAL_MS = 5_000L
+
+internal fun syncV3HeadReply(status: JSONObject): CloudHeadReply {
+    val migrationState = status.optString("migrationState")
+    val libraryId = status.opt("libraryId")?.takeUnless { it === JSONObject.NULL }?.toString().orEmpty()
+    val headSeq = status.opt("headSeq")?.takeUnless { it === JSONObject.NULL }?.toString().orEmpty()
+    val activeKeyVersion = status.optLong("activeKeyVersion", 0L)
+    val writable = status.optBoolean("writable", false)
+    val tag = "v3:$migrationState:$libraryId:$headSeq:$activeKeyVersion:$writable"
+    val pollAfterMs = status.optLong("pollAfterMs", 0L)
+        .takeIf { it > 0L }
+        ?: SYNC_V3_HEAD_POLL_INTERVAL_MS
+    return CloudHeadReply.Head(etag = tag, pollAfterMs = pollAfterMs)
 }

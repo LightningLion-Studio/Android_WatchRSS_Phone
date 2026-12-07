@@ -117,7 +117,8 @@ internal class PhoneCloudHeadPoller(
         _available.value = true
         retryMs = 0
         intervalMs = interval.coerceIn(2_001L, Long.MAX_VALUE / 2)
-        nextAttemptAt = elapsed() + intervalMs + jitter().coerceIn(-MAX_POLL_JITTER_MS, 0L)
+        val maxJitter = minOf(MAX_POLL_JITTER_MS, intervalMs / 5)
+        nextAttemptAt = elapsed() + intervalMs + jitter().coerceIn(-maxJitter, 0L)
     }
 
     private fun backOff(hint: Long?) {

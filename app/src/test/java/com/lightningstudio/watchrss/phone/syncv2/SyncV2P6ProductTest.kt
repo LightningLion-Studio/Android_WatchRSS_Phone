@@ -783,6 +783,7 @@ class SyncV2P6ProductTest {
         var syncV3StatusBody: JSONObject? = null
         var syncV3StatusCalls = 0
         var syncV3ProvisionCalls = 0
+        var syncV3ExtraHandler: ((okhttp3.Request) -> Pair<Int, JSONObject>?)? = null
         var approvedForHead = false
         private var resetScope: JSONObject? = null
         private var resetSpki: String? = null
@@ -842,6 +843,9 @@ class SyncV2P6ProductTest {
                 path.endsWith("/sync/v3/provision") -> {
                     syncV3ProvisionCalls++
                     500 to JSONObject().put("error", JSONObject().put("code", "unexpected_provision"))
+                }
+                path.contains("/sync/v3/") && syncV3ExtraHandler != null -> {
+                    syncV3ExtraHandler!!.invoke(request) ?: (404 to JSONObject().put("error", JSONObject().put("code", "not_found")))
                 }
                 path.endsWith("/entitlement") -> 200 to memberJson()
                 resetScope != null && path.endsWith("/devices/register") -> {
@@ -2101,6 +2105,102 @@ class SyncV2P6ProductTest {
                 assertTrue(result.completed)
                 assertEquals(1, entry.syncV3StatusCalls)
                 assertEquals(0, entry.syncV3ProvisionCalls)
+            }
+        } }
+    }
+
+    @Test fun syncV3HeadPollChecksStatusSyncsOnChangesAndStopsDuringBluetoothSync() = runBlocking {
+        Server().use { server -> Host(server, "v3-head-poll").use { host ->
+            ServiceEntry(host, syncV3MigrationEnabled = { true }).use { entry ->
+                entry.approvedForHead = true
+                var libraryId = "11111111-1111-4111-8111-111111111111"
+                var headSeq = "1"
+                var migrationState = "v3_ready"
+                var updatesCalls = 0
+                var bootstrapV3Calls = 0
+                fun statusBody() = JSONObject()
+                    .put("protocolVersion", 3)
+                    .put("accountId", user)
+                    .put("libraryId", libraryId)
+                    .put("headSeq", headSeq)
+                    .put("retentionFloor", "1")
+                    .put("activeKeyVersion", 1)
+                    .put("writable", true)
+                    .put("migrationState", migrationState)
+                entry.syncV3Status = 200
+                entry.syncV3StatusBody = statusBody()
+                entry.syncV3ExtraHandler = { req ->
+                    when {
+                        req.url.encodedPath.endsWith("/sync/v3/bootstrap") -> {
+                            bootstrapV3Calls++
+                            200 to JSONObject()
+                                .put("libraryId", libraryId)
+                                .put("snapshotSeq", headSeq)
+                                .put("hasMore", false)
+                                .put("entities", JSONArray())
+                        }
+                        req.url.encodedPath.endsWith("/sync/v3/updates") -> {
+                            updatesCalls++
+                            200 to JSONObject()
+                                .put("libraryId", libraryId)
+                                .put("nextAfter", headSeq)
+                                .put("headSeq", headSeq)
+                                .put("hasMore", false)
+                                .put("ops", JSONArray())
+                        }
+                        else -> null
+                    }
+                }
+
+                // Initial sync activates Sync v3 and releases Sync v2 runtime.
+                assertTrue(entry.sync(manual = true).completed)
+                assertTrue(entry.service.hasCloudHeadRuntime())
+                assertTrue(entry.service.canApprovePendingRequests())
+
+                val poller = PhoneCloudHeadPoller({ 0 }, { 0 })
+                // Bluetooth sync blocks Sync v3 head polling cleanly.
+                entry.service.setBluetoothSyncActive(true)
+                val statusCallsBeforeBt = entry.syncV3StatusCalls
+                assertFalse(entry.service.pollCloudHead(poller) { true })
+                assertEquals(statusCallsBeforeBt, entry.syncV3StatusCalls)
+                entry.service.setBluetoothSyncActive(false)
+
+                // First foreground poll probes /sync/v3/status, observes head, and marks poller available.
+                val bootstrapsBefore = entry.bootstraps
+                assertTrue(entry.service.pollCloudHead(poller) { true })
+                assertTrue(poller.available.value)
+                assertEquals(bootstrapsBefore + 1, entry.bootstraps)
+
+                // Unchanged headSeq/libraryId/migrationState: only calls /sync/v3/status, no extra sync.
+                val statusBeforeIdle = entry.syncV3StatusCalls
+                val bootstrapsIdle = entry.bootstraps
+                val updatesIdle = updatesCalls
+                assertTrue(entry.service.pollCloudHead(poller) { true })
+                assertEquals(statusBeforeIdle + 1, entry.syncV3StatusCalls)
+                assertEquals(bootstrapsIdle, entry.bootstraps)
+                assertEquals(updatesIdle, updatesCalls)
+
+                // Changing headSeq triggers an incremental Sync v3 sync.
+                headSeq = "2"
+                entry.syncV3StatusBody = statusBody()
+                assertTrue(entry.service.pollCloudHead(poller) { true })
+                assertEquals(bootstrapsIdle + 1, entry.bootstraps)
+                assertEquals(updatesIdle + 1, updatesCalls)
+
+                // Changing migrationState triggers a sync.
+                migrationState = "v2_retired"
+                entry.syncV3StatusBody = statusBody()
+                assertTrue(entry.service.pollCloudHead(poller) { true })
+                assertEquals(bootstrapsIdle + 2, entry.bootstraps)
+
+                // Changing libraryId triggers a sync + re-bootstrap.
+                val v3BootstrapsBefore = bootstrapV3Calls
+                libraryId = "22222222-2222-4222-8222-222222222222"
+                headSeq = "1"
+                entry.syncV3StatusBody = statusBody()
+                assertTrue(entry.service.pollCloudHead(poller) { true })
+                assertEquals(bootstrapsIdle + 3, entry.bootstraps)
+                assertEquals(v3BootstrapsBefore + 1, bootstrapV3Calls)
             }
         } }
     }

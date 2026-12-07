@@ -707,6 +707,8 @@ class PhoneCloudClient(
             (firstRequest.method == "GET" && firstRequest.url.encodedPath == "/functions/v1/cloud/records")
         val cancellableResponse = currentCoroutineContext()[CloudHttpDeadline] != null ||
             bootstrapOrRecords || firstRequest.url.encodedPath == "/functions/v1/account/entitlement" ||
+            firstRequest.url.encodedPath == "/functions/v1/sync/v3/status" ||
+            firstRequest.url.encodedPath == "/functions/v1/cloud/approvals/v2/pending" ||
             (firstRequest.url.encodedPath == "/functions/v1/cloud/snapshots/heads" &&
                 firstRequest.url.queryParameter("history") == "true")
         // Reserve/complete may verify hundreds of stored immutable blocks.

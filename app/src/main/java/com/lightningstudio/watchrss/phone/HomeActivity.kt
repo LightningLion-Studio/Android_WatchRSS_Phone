@@ -90,7 +90,8 @@ class HomeActivity : ComponentActivity() {
             container.llmTokenUsageRepository,
             container.usageTelemetry,
             container.backupService,
-            container.tipManager
+            container.tipManager,
+            container::requestCloudSyncAfterLocalChange
         )
     }
 
@@ -630,9 +631,7 @@ class HomeActivity : ComponentActivity() {
         when (classifyLocalFileImport(file.fileName, file.mimeType)) {
             LocalFileImportTarget.MARKDOWN_NOTE -> {
                 val note = noteImportService.importMarkdown(file.fileName, file.mimeType, file.bytes)
-                runCatching {
-                    (application as PhoneCompanionApplication).container.cloudSyncService.syncNow()
-                }
+                (application as PhoneCompanionApplication).container.requestCloudSyncAfterLocalChange()
                 viewModel.showContentMessage("已导入备忘录：${note.title}")
             }
             LocalFileImportTarget.LOCAL_CONTENT -> viewModel.importLocalContent(

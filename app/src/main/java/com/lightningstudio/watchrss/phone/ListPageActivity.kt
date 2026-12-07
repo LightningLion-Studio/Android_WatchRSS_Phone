@@ -105,13 +105,15 @@ class ListPageActivity : ComponentActivity() {
     }
 
     private val viewModel: MainViewModel by viewModels {
+        val container = (application as PhoneCompanionApplication).container
         MainViewModelFactory(
-            (application as PhoneCompanionApplication).container.repository,
-            (application as PhoneCompanionApplication).container.bluetoothSyncManager,
-            (application as PhoneCompanionApplication).container.llmTokenUsageRepository,
-            (application as PhoneCompanionApplication).container.usageTelemetry,
-            (application as PhoneCompanionApplication).container.backupService,
-            (application as PhoneCompanionApplication).container.tipManager
+            container.repository,
+            container.bluetoothSyncManager,
+            container.llmTokenUsageRepository,
+            container.usageTelemetry,
+            container.backupService,
+            container.tipManager,
+            container::requestCloudSyncAfterLocalChange
         )
     }
     private val noteImportService by lazy {
@@ -329,7 +331,7 @@ class ListPageActivity : ComponentActivity() {
         when (classifyLocalFileImport(file.fileName, file.mimeType)) {
             LocalFileImportTarget.MARKDOWN_NOTE -> {
                 val note = noteImportService.importMarkdown(file.fileName, file.mimeType, file.bytes)
-                runCatching { (application as PhoneCompanionApplication).container.cloudSyncService.syncNow() }
+                (application as PhoneCompanionApplication).container.requestCloudSyncAfterLocalChange()
                 viewModel.showContentMessage("已导入备忘录：${note.title}")
             }
             LocalFileImportTarget.LOCAL_CONTENT -> viewModel.importLocalContent(

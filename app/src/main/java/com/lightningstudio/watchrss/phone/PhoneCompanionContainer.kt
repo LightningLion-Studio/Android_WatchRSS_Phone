@@ -449,9 +449,33 @@ class PhoneCompanionContainer(context: Context) {
         }
     }
 
+    private val localChangeCloudSyncTrigger: com.lightningstudio.watchrss.phone.cloud.LocalChangeCloudSyncTrigger by lazy {
+        com.lightningstudio.watchrss.phone.cloud.LocalChangeCloudSyncTrigger(
+            scope = appScope,
+            canSync = { accountRepository.hasUsableSession },
+            currentSequence = { cloudChangeScheduler.currentChangeSequence() },
+            syncNow = { cloudSyncService.syncAfterLocalChange().completed },
+            acknowledgeSequence = cloudChangeScheduler::acknowledgeSyncedSequence
+        )
+    }
+
+    internal fun requestCloudSyncAfterLocalChange() {
+        localChangeCloudSyncTrigger.request()
+    }
+
     internal suspend fun syncAfterNoteSave() {
         if (fastCloudChangesEnabled() && cloudChangeScheduler.isRunning) return
-        cloudSyncService.syncNow()
+        val sequence = try {
+            cloudChangeScheduler.currentChangeSequence()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        val result = cloudSyncService.syncAfterLocalChange()
+        if (result.completed && sequence != null) {
+            cloudChangeScheduler.acknowledgeSyncedSequence(sequence)
+        }
     }
 
     fun startCloudChangeScheduler() {

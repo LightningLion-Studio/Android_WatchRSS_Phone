@@ -1795,6 +1795,18 @@ class PhoneCloudSyncService(
             waitForLock = fast)
     }
 
+    internal suspend fun syncAfterLocalChange(
+        expectedUserId: String? = accountRepository.session.value?.userId
+    ): PhoneCloudSyncResult {
+        bluetoothFence.cancelHeadProbe()
+        return syncNow(
+            manual = false,
+            restoreCurrent = false,
+            expectedUserId = expectedUserId,
+            waitForLock = true
+        )
+    }
+
     suspend fun syncNow(
         manual: Boolean = false,
         expectedUserId: String? = accountRepository.session.value?.userId

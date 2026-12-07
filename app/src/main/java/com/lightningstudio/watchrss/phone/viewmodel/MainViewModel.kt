@@ -200,7 +200,8 @@ class MainViewModel(
     private val llmTokenUsageRepository: PhoneLlmTokenUsageRepository,
     private val usageTelemetry: PhoneUsageTelemetry,
     private val backupService: WatchRssBackupService,
-    private val tipManager: TipManager
+    private val tipManager: TipManager,
+    private val onLocalContentChanged: () -> Unit = {}
 ) : ViewModel() {
     private var pendingLocalContentInspection: PhoneLocalContentImportInspection? = null
     private val _toastEvent = MutableSharedFlow<String>(extraBufferCapacity = 1)
@@ -482,6 +483,7 @@ class MainViewModel(
                 }
                 if (importedCount > 0) {
                     tipManager.recordEvent(TipEvents.RSS_SOURCE_ADDED)
+                    onLocalContentChanged()
                 }
                 val failedCount = subscriptions.size - importedCount
                 sessionState.value = sessionState.value.copy(
@@ -553,6 +555,7 @@ class MainViewModel(
             articleCount = result.articleCount
         )
         tipManager.recordEvent(TipEvents.LOCAL_CONTENT_IMPORTED)
+        onLocalContentChanged()
         sessionState.value = sessionState.value.copy(
             message = when (result.kind) {
                 LocalContentImportKind.TXT -> "已导入 TXT 到导入内容，文章 ${result.articleCount} 篇"
@@ -576,6 +579,9 @@ class MainViewModel(
                     title = result.source.title,
                     articleCount = result.articleCount
                 )
+                if (result.articleCount > 0) {
+                    onLocalContentChanged()
+                }
                 pendingLocalContentInspection = null
                 sessionState.value = sessionState.value.copy(
                     txtUpdatePrompt = null,
@@ -599,6 +605,7 @@ class MainViewModel(
                     title = result.source.title,
                     articleCount = result.articleCount
                 )
+                onLocalContentChanged()
                 pendingLocalContentInspection = null
                 sessionState.value = sessionState.value.copy(
                     txtUpdatePrompt = null,
@@ -675,6 +682,7 @@ class MainViewModel(
                     sourceCount = result.sourceCount
                 )
                 tipManager.recordEvent(TipEvents.BACKUP_IMPORTED)
+                onLocalContentChanged()
                 sessionState.value = sessionState.value.copy(
                     message = "已${action} WRSS：${result.articleCount} 篇文章，${result.sourceCount} 个 RSS 源",
                     error = null
@@ -701,6 +709,7 @@ class MainViewModel(
                     articleCount = result.articleCount
                 )
                 tipManager.recordEvent(TipEvents.RSS_SOURCE_ADDED)
+                onLocalContentChanged()
                 sessionState.value = sessionState.value.copy(
                     message = "已添加 RSS 源：${result.source.title}，导入 ${result.articleCount} 篇",
                     error = null,
@@ -742,6 +751,9 @@ class MainViewModel(
                     refreshingRssSourceUrls = state.refreshingRssSourceUrls - urls
                 )
             }
+            if (refreshedCount > 0) {
+                onLocalContentChanged()
+            }
             if (failures.isEmpty()) {
                 _toastEvent.tryEmit("已刷新 RSS 源：$refreshedCount 个")
                 sessionState.value = sessionState.value.copy(
@@ -771,6 +783,9 @@ class MainViewModel(
                     state.copy(
                         refreshingRssSourceUrls = state.refreshingRssSourceUrls - source.url
                     )
+                }
+                if (result.articleCount > 0) {
+                    onLocalContentChanged()
                 }
                 _toastEvent.tryEmit("已刷新频道：${result.source.title.ifBlank { result.source.url }}，拉取 ${result.articleCount} 篇")
             }.onFailure { throwable ->
@@ -864,6 +879,9 @@ class MainViewModel(
         viewModelScope.launch {
             runBusy("正在清空频道内容…") {
                 val deletedCount = repository.clearRssSourceContent(source.url)
+                if (deletedCount > 0) {
+                    onLocalContentChanged()
+                }
                 sessionState.value = sessionState.value.copy(
                     message = "已清空频道内容：$deletedCount 篇",
                     error = null
@@ -876,6 +894,7 @@ class MainViewModel(
         viewModelScope.launch {
             runBusy("正在删除频道…") {
                 repository.deleteRssSource(source.url)
+                onLocalContentChanged()
                 sessionState.value = sessionState.value.copy(
                     message = "已删除频道：${source.title.ifBlank { source.url }}",
                     error = null
@@ -888,6 +907,7 @@ class MainViewModel(
         viewModelScope.launch {
             runBusy("正在删除内容…") {
                 repository.deleteArticle(article.articleId)
+                onLocalContentChanged()
                 sessionState.value = sessionState.value.copy(
                     message = "已删除：${article.title.ifBlank { article.url }}",
                     error = null
@@ -900,6 +920,9 @@ class MainViewModel(
         viewModelScope.launch {
             runBusy("正在清空导入内容…") {
                 val deletedCount = repository.clearImportedContent()
+                if (deletedCount > 0) {
+                    onLocalContentChanged()
+                }
                 sessionState.value = sessionState.value.copy(
                     message = "已清空导入内容：$deletedCount 篇",
                     error = null
@@ -1514,6 +1537,7 @@ class MainViewModel(
                     title = article.title
                 )
                 tipManager.recordEvent(TipEvents.ARTICLE_IMPORTED)
+                onLocalContentChanged()
                 sessionState.value = sessionState.value.copy(
                     message = "已导入到独立文章：${article.title}",
                     error = null,
@@ -1532,6 +1556,7 @@ class MainViewModel(
                     PhoneSavedItemType.WATCH_LATER -> TipEvents.WATCH_LATER_TOGGLED
                 }
             )
+            onLocalContentChanged()
             val saved = when (type) {
                 PhoneSavedItemType.FAVORITE -> updated.favoriteSaved
                 PhoneSavedItemType.WATCH_LATER -> updated.watchLaterSaved

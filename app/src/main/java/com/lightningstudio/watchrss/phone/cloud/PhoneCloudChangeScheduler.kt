@@ -4,6 +4,7 @@ import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
 import com.lightningstudio.watchrss.phone.data.db.CloudLocalChanges
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.currentCoroutineContext
@@ -21,6 +22,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 internal class PhoneCloudChangeScheduler(
@@ -36,6 +38,8 @@ internal class PhoneCloudChangeScheduler(
     private val bluetoothGate=BluetoothCloudChangeGate()
     fun setBluetoothSyncActive(active:Boolean) {bluetoothGate.setActive(active)}
     suspend fun acknowledgeBluetoothChanges() = withContext(Dispatchers.IO) {bluetoothGate.acknowledge(changes.sequence())}
+    suspend fun currentChangeSequence(): Long = withContext(Dispatchers.IO) { changes.sequence() }
+    fun acknowledgeSyncedSequence(sequence: Long) { bluetoothGate.acknowledge(sequence) }
     fun start() {
         if (job != null) return
         job = scope.launch {
@@ -128,5 +132,61 @@ internal class BluetoothCloudChangeGate {
     suspend fun awaitAutomaticSync(sequence:Long):Boolean {
         active.filter{!it}.first()
         return sequence>acknowledged.get()
+    }
+}
+
+/** Coalesces immediate cloud sync triggers for explicit local mutations (imports, saves, deletes). */
+internal class LocalChangeCloudSyncTrigger(
+    private val scope: CoroutineScope,
+    private val canSync: () -> Boolean,
+    private val currentSequence: suspend () -> Long?,
+    private val syncNow: suspend () -> Boolean,
+    private val acknowledgeSequence: (Long) -> Unit
+) {
+    private val requested = AtomicBoolean(false)
+    private val lock = Any()
+    private var job: Job? = null
+
+    fun request() {
+        if (!canSync()) return
+        requested.set(true)
+        synchronized(lock) {
+            if (job?.isActive == true) return
+            launchLocked()
+        }
+    }
+
+    private fun launchLocked() {
+        job = scope.launch {
+            try {
+                while (requested.getAndSet(false)) {
+                    if (!canSync()) break
+                    val sequence = try {
+                        currentSequence()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val completed = try {
+                        syncNow()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (completed && sequence != null) {
+                        acknowledgeSequence(sequence)
+                    }
+                }
+            } finally {
+                synchronized(lock) {
+                    job = null
+                    if (requested.get() && canSync() && scope.coroutineContext[Job]?.isActive != false) {
+                        launchLocked()
+                    }
+                }
+            }
+        }
     }
 }

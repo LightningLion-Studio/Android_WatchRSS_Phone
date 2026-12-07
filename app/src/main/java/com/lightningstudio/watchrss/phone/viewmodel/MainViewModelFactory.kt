@@ -15,7 +15,8 @@ class MainViewModelFactory(
     private val llmTokenUsageRepository: PhoneLlmTokenUsageRepository,
     private val usageTelemetry: PhoneUsageTelemetry,
     private val backupService: WatchRssBackupService,
-    private val tipManager: TipManager
+    private val tipManager: TipManager,
+    private val onLocalContentChanged: () -> Unit = {}
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -26,7 +27,8 @@ class MainViewModelFactory(
                 llmTokenUsageRepository,
                 usageTelemetry,
                 backupService,
-                tipManager
+                tipManager,
+                onLocalContentChanged
             ) as T
         }
         throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")

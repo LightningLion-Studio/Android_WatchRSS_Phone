@@ -327,6 +327,31 @@ class WatchPairingViewModelTest {
         val finish=p.messages.last {it.getString("action")=="finish"}
         assertFalse(finish.getBoolean("cloudReady"));vm.cancel()
     }
+    @Test fun cameraFailureLeavesAccountOnlyPairingOpenAndRetryRechecksPermission() = runTest {
+        val ports = Ports().apply { cloudEnabled = false }
+        val viewModel = vm(ports)
+        viewModel.startScan(cameraPermissionGranted = true)
+        runCurrent()
+        val abandonedCamera = viewModel.qrCallback()
+
+        viewModel.onScannerFailure("无法打开相机，请检查相机是否可用后重试")
+        val failed = viewModel.state.value as WatchPairingState.Failed
+        assertTrue(failed.canRetry)
+        assertTrue(failed.message.contains("无法打开相机"))
+
+        viewModel.retry(cameraPermissionGranted = false)
+        runCurrent()
+        assertEquals(WatchPairingState.Scanning(PairingCameraPermission.REQUEST_REQUIRED), viewModel.state.value)
+        viewModel.onCameraPermissionResult(true)
+        abandonedCamera(d.raw)
+        runCurrent()
+        assertEquals(0, ports.opens)
+
+        viewModel.onScannerFailure("二维码识别组件无法加载，请更新腕上RSS后重试", canRetry = false)
+        assertFalse((viewModel.state.value as WatchPairingState.Failed).canRetry)
+        viewModel.cancel()
+    }
+
     @Test fun ownerChangeOrCancelWhilePhoneAwaitsPrepareCannotTriggerIssuanceFromALateReceipt()=runTest {
         for(change in listOf("cancel","user","logout","backend","epoch")) {
             val p=Ports();p.prepareGate=CompletableDeferred();p.ignorePrepareCancellation=true

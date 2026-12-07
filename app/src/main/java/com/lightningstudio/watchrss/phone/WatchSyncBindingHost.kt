@@ -20,7 +20,7 @@ internal fun WatchSyncBindingHost(viewModel: MainViewModel) {
     val prompt by viewModel.watchSyncBindingPrompt.collectAsStateWithLifecycle()
     LaunchedEffect(viewModel) {
         viewModel.watchSyncBindingEvents.collect { event ->
-            if (event == WatchSyncBindingEvent.OpenWatchPairing) context.startActivity(WatchPairingActivity.createIntent(context))
+            if (event == WatchSyncBindingEvent.OpenWatchPairing) WatchPairingActivity.launch(context)
         }
     }
     when (prompt) {

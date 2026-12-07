@@ -1101,7 +1101,7 @@ internal fun AccountScreen(
             )
             val pairingContext = LocalContext.current
             Button(
-                onClick = { pairingContext.startActivity(WatchPairingActivity.createIntent(pairingContext)) },
+                onClick = { WatchPairingActivity.launch(pairingContext) },
                 enabled = !busy && appAccessState is AppAccessState.Authorized,
                 modifier = Modifier.fillMaxWidth()
             ) { Text("扫码绑定手表") }

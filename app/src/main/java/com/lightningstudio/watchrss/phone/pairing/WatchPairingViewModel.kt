@@ -177,6 +177,11 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
         cameraGranted=granted
         mutable.value=WatchPairingState.Scanning(when {granted->PairingCameraPermission.GRANTED;canAskAgain->PairingCameraPermission.DENIED;else->PairingCameraPermission.BLOCKED})
     }
+    fun onScannerFailure(message: String, canRetry: Boolean = true) {
+        if (state.value !is WatchPairingState.Scanning) return
+        mutable.value = WatchPairingState.Failed(message, canRetry)
+    }
+
     /** Capture once per camera binding so queued frames from an abandoned scan cannot enter a new scan. */
     fun qrCallback():(String)->Unit {
         val ticket=generation.get()
@@ -352,7 +357,7 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
             else throw error
         }
     }
-    fun retry() {
+    fun retry(cameraPermissionGranted: Boolean = cameraGranted) {
         when(val current=state.value) {
             is WatchPairingState.NeedsKey -> prepareScan()
             is WatchPairingState.Scanning -> if(current.permission!=PairingCameraPermission.GRANTED)mutable.value=WatchPairingState.Scanning(PairingCameraPermission.REQUEST_REQUIRED)
@@ -360,7 +365,7 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
             is WatchPairingState.Failed -> if(qr!=null && current.canRetry)launchWork {
                 when { replacing && replacementApproved -> replaceAccount(it);prepared==null -> connectAndPrepare(it)
                     consent?.bothConfirmed!=true -> awaitConsent(it);accountConflict -> showAccountConflict();else -> configure(it) }
-            } else startScan(cameraGranted)
+            } else startScan(cameraPermissionGranted)
             else -> Unit
         }
     }

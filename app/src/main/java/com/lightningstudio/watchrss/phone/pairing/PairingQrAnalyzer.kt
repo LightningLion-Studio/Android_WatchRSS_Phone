@@ -35,7 +35,7 @@ class PairingQrAnalyzer internal constructor(
     }
     companion object {
         private fun nativeDecoder(): (ImageProxy) -> String? {
-            val reader by lazy { BarcodeReader(pairingBarcodeOptions()) }
+            val reader = BarcodeReader(pairingBarcodeOptions())
             return { image -> reader.read(image).firstOrNull { it.error == null }?.text?.takeIf { it.isNotBlank() } }
         }
         fun imageAnalysis(analysisExecutor: Executor, resultExecutor: Executor, onDecoded: (String) -> Unit): ImageAnalysis =

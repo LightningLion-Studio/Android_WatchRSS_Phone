@@ -1,12 +1,15 @@
 package com.lightningstudio.watchrss.phone
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Log
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -20,6 +23,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraState
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
@@ -57,6 +61,8 @@ import com.lightningstudio.watchrss.phone.pairing.WatchPairingViewModel
 import com.lightningstudio.watchrss.phone.ui.theme.WatchRssPhoneTheme
 import java.util.concurrent.Executors
 
+private const val PAIRING_TAG = "WatchPairingActivity"
+
 /** Scan the watch's pairing code: signs the watch in and hands it the cloud key in one go. */
 class WatchPairingActivity : ComponentActivity() {
     private val viewModel: WatchPairingViewModel by viewModels {
@@ -71,11 +77,7 @@ class WatchPairingActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             WatchRssPhoneTheme {
-                val container = (application as PhoneCompanionApplication).container
-                if (!com.lightningstudio.watchrss.phone.cloud.rememberCloudSyncEntryAllowed(container)) {
-                    androidx.compose.runtime.LaunchedEffect(Unit) { finish() }
-                    return@WatchRssPhoneTheme
-                }
+                // This page also serves account-only binding. Cloud eligibility is checked during preparation.
                 WatchPairingScreen(
                     viewModel = viewModel,
                     onClose = { viewModel.cancel(); finish() },
@@ -97,6 +99,21 @@ class WatchPairingActivity : ComponentActivity() {
 
     companion object {
         fun createIntent(context: Context): Intent = Intent(context, WatchPairingActivity::class.java)
+
+        internal fun launch(context: Context) {
+            try {
+                context.startActivity(createIntent(context))
+            } catch (error: ActivityNotFoundException) {
+                reportLaunchFailure(context, error)
+            } catch (error: SecurityException) {
+                reportLaunchFailure(context, error)
+            }
+        }
+
+        private fun reportLaunchFailure(context: Context, error: Exception) {
+            Log.w(PAIRING_TAG, "Cannot launch pairing: ${error.javaClass.simpleName}")
+            Toast.makeText(context, "无法打开扫码绑定页面，请重试", Toast.LENGTH_LONG).show()
+        }
     }
 }
 
@@ -112,9 +129,18 @@ private fun WatchPairingScreen(viewModel: WatchPairingViewModel, onClose: () -> 
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         viewModel.onCameraPermissionResult(ok, activity?.shouldShowRequestPermissionRationale(Manifest.permission.CAMERA) ?: true)
     }
-    LaunchedEffect(state) {
-        if ((state as? WatchPairingState.Scanning)?.permission == PairingCameraPermission.REQUEST_REQUIRED)
+    val requestCameraPermission = {
+        try {
             permissionLauncher.launch(Manifest.permission.CAMERA)
+        } catch (error: ActivityNotFoundException) {
+            viewModel.onScannerFailure("无法打开相机权限窗口，请重试")
+        } catch (error: SecurityException) {
+            viewModel.onScannerFailure("系统阻止了相机权限请求，请检查系统设置后重试")
+        }
+    }
+    val permission = (state as? WatchPairingState.Scanning)?.permission
+    LaunchedEffect(permission) {
+        if (permission == PairingCameraPermission.REQUEST_REQUIRED) requestCameraPermission()
     }
     // Returning from system settings re-checks the permission instead of asking again.
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
@@ -141,7 +167,7 @@ private fun WatchPairingScreen(viewModel: WatchPairingViewModel, onClose: () -> 
                 WatchPairingState.Idle -> {
                     Lead("扫描手表上的二维码")
                     WatchQrStatus(watchQr, onAgain = { viewModel.requestWatchQrAgain() })
-                    Muted("绑定后，手表会登录当前账号，云同步立即可用。两台设备会显示同一组 8 位数字供你核对。")
+                    Muted("绑定后，手表会登录当前账号。两台设备会显示同一组 8 位数字供你核对。")
                     Button(onClick = { viewModel.startScan(granted()) }, modifier = Modifier.fillMaxWidth()) { Text("开始扫码") }
                 }
                 WatchPairingState.PreparingCloud -> Progress("正在检查这台手机的云同步…")
@@ -159,7 +185,7 @@ private fun WatchPairingScreen(viewModel: WatchPairingViewModel, onClose: () -> 
                     }
                     PairingCameraPermission.DENIED -> {
                         Lead("需要相机权限才能扫码")
-                        Button(onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }, modifier = Modifier.fillMaxWidth()) { Text("允许使用相机") }
+                        Button(onClick = requestCameraPermission, modifier = Modifier.fillMaxWidth()) { Text("允许使用相机") }
                     }
                     PairingCameraPermission.BLOCKED -> {
                         Lead("相机权限已关闭")
@@ -210,7 +236,7 @@ private fun WatchPairingScreen(viewModel: WatchPairingViewModel, onClose: () -> 
                 is WatchPairingState.Failed -> {
                     Lead("绑定没有完成")
                     Text(current.message, color = MaterialTheme.colorScheme.error)
-                    if (current.canRetry) Button(onClick = { viewModel.retry() }, modifier = Modifier.fillMaxWidth()) { Text("重试") }
+                    if (current.canRetry) Button(onClick = { viewModel.retry(granted()) }, modifier = Modifier.fillMaxWidth()) { Text("重试") }
                     OutlinedButton(onClick = onClose, modifier = Modifier.fillMaxWidth()) { Text("关闭") }
                 }
             }
@@ -227,18 +253,55 @@ private fun PairingCamera(viewModel: WatchPairingViewModel) {
     var camera by remember { mutableStateOf<Camera?>(null) }
     DisposableEffect(lifecycleOwner) {
         val analysisExecutor = Executors.newSingleThreadExecutor()
-        val providerFuture = ProcessCameraProvider.getInstance(context)
-        var provider: ProcessCameraProvider? = null
-        providerFuture.addListener({
-            provider = providerFuture.get().also {
-                val preview = Preview.Builder().build().also { use -> use.surfaceProvider = previewView.surfaceProvider }
-                // A fresh analyzer per binding: late frames from an old session cannot reach a new one.
-                val analysis = PairingQrAnalyzer.imageAnalysis(analysisExecutor, ContextCompat.getMainExecutor(context), viewModel.qrCallback())
-                it.unbindAll()
-                camera = it.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+        val mainExecutor = ContextCompat.getMainExecutor(context)
+        var disposed = false
+        var unbind = {}
+
+        fun reportCameraFailure(error: Exception) {
+            Log.w(PAIRING_TAG, "Cannot open camera: ${error.javaClass.simpleName}")
+            viewModel.onScannerFailure("无法打开相机，请检查相机是否可用后重试")
+        }
+
+        try {
+            val providerFuture = ProcessCameraProvider.getInstance(context)
+            providerFuture.addListener({
+                if (!disposed) {
+                    try {
+                        val provider = providerFuture.get()
+                        val preview = Preview.Builder().build().also { it.surfaceProvider = previewView.surfaceProvider }
+                        // Each binding owns its analyzer and ignores frames from earlier sessions.
+                        val analysis = PairingQrAnalyzer.imageAnalysis(analysisExecutor, mainExecutor, viewModel.qrCallback())
+                        unbind = { provider.unbind(preview, analysis) }
+                        camera = provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+                    } catch (error: Exception) {
+                        reportCameraFailure(error)
+                    } catch (error: LinkageError) {
+                        Log.w(PAIRING_TAG, "Cannot load QR decoder: ${error.javaClass.simpleName}")
+                        viewModel.onScannerFailure("二维码识别组件无法加载，请更新腕上RSS后重试", canRetry = false)
+                    }
+                }
+            }, mainExecutor)
+        } catch (error: RuntimeException) {
+            reportCameraFailure(error)
+        }
+        onDispose {
+            disposed = true
+            camera = null
+            unbind()
+            analysisExecutor.shutdown()
+        }
+    }
+    DisposableEffect(camera, lifecycleOwner) {
+        val cameraState = camera?.cameraInfo?.cameraState
+        val observer = androidx.lifecycle.Observer<CameraState> { state ->
+            val error = state.error
+            if (error?.type == CameraState.ErrorType.CRITICAL) {
+                Log.w(PAIRING_TAG, "Camera stopped: ${error.code}")
+                viewModel.onScannerFailure("相机无法使用，请检查系统设置或关闭其他相机应用后重试")
             }
-        }, ContextCompat.getMainExecutor(context))
-        onDispose { camera = null; provider?.unbindAll(); analysisExecutor.shutdown() }
+        }
+        cameraState?.observe(lifecycleOwner, observer)
+        onDispose { cameraState?.removeObserver(observer) }
     }
     var zoomRatio by remember { mutableFloatStateOf(1f) }
     DisposableEffect(camera, lifecycleOwner) {

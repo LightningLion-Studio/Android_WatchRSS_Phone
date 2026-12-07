@@ -95,7 +95,8 @@ internal class SyncV3Engine(
     private val prepareIncoming: suspend (String, List<SyncV3Entity>) -> Unit = { _, _ -> },
     private val prepareOutgoing: suspend (String, Long, SyncV3Intent) -> SyncV3Intent = { _, _, intent -> intent },
     private val hydrateNote: (suspend (String, SyncV3Entity) -> Boolean)? = null,
-    private val diagnostic: (String) -> Unit = {}
+    private val diagnostic: (String) -> Unit = {},
+    private val canContinue: () -> Boolean = { true }
 ) {
     private val skippedTypeCounts = mutableMapOf<String, Int>()
     fun skippedUnknownTypes(): Map<String, Int> = skippedTypeCounts.toMap()
@@ -702,12 +703,14 @@ internal class SyncV3Engine(
     }
 
     private suspend fun refreshBlobs(library: String, references: List<String>, reportedMissing: Set<String> = emptySet()) {
-        http.uploadBlobs(
+        val uploaded = http.uploadBlobs(
             library = library,
             cids = references,
             forceUpload = reportedMissing,
-            readBlob = store::blob
+            readBlob = store::blob,
+            canContinue = canContinue
         )
+        if (!uploaded) throw CancellationException("sync_v3_upload_stopped")
     }
 
     internal suspend fun references(library: String, payload: JSONObject): List<String> {

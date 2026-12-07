@@ -30,7 +30,8 @@ internal class SyncV3PhoneRuntime(
     private val books: ImportedBookStore?,
     private val check: () -> Unit,
     private val diagnostic: (String) -> Unit = {},
-    appVersion: String = BuildConfig.VERSION_NAME
+    appVersion: String = BuildConfig.VERSION_NAME,
+    private val canContinue: () -> Boolean = { true }
 ) : AutoCloseable {
     init { check(scratch.isDirectory || scratch.mkdirs() || scratch.isDirectory) }
     private val spool = java.nio.file.Files.createTempDirectory(scratch.toPath(), "round-").toFile()
@@ -41,7 +42,7 @@ internal class SyncV3PhoneRuntime(
     private val store = SyncV3RoomStore(
         database, scope, keys, device, check,
         diagnostic = diagnostic, appVersion = appVersion
-    ) { cid -> localBlob(cid)?.readBytes() ?: cache.read(cid) }
+    ) { cid -> check(); localBlob(cid)?.readBytes() ?: cache.read(cid) }
     private val codec = SyncV3OpCodec(keys)
     private val engine = SyncV3Engine(
         http = http,
@@ -51,7 +52,8 @@ internal class SyncV3PhoneRuntime(
         prepareIncoming = ::prepareIncoming,
         prepareOutgoing = ::prepareOutgoing,
         hydrateNote = ::hydrateIncomingNote,
-        diagnostic = diagnostic
+        diagnostic = diagnostic,
+        canContinue = canContinue
     )
 
     private fun localBlob(cid: String): File? {
@@ -129,7 +131,7 @@ internal class SyncV3PhoneRuntime(
                 }
                 return projected
             }
-        }, diagnostic = diagnostic, blob = { cid -> localBlob(cid)?.readBytes() ?: cache.read(cid) }).drive(admission, "head", version)
+        }, diagnostic = diagnostic, blob = { cid -> check(); localBlob(cid)?.readBytes() ?: cache.read(cid) }, canContinue = canContinue).drive(admission, "head", version)
     }
 
     private fun bindLegacyCarrier(

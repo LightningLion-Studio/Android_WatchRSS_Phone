@@ -18,7 +18,8 @@ internal class SyncV3Migration(
     private val input: Input,
     private val now: () -> Long = System::currentTimeMillis,
     private val diagnostic: (String) -> Unit = {},
-    private val blob: (String) -> ByteArray? = { null }
+    private val blob: (String) -> ByteArray? = { null },
+    private val canContinue: () -> Boolean = { true }
 ) {
     /** Implemented by the phone business projection under its account and sync locks. */
     interface Input {
@@ -119,7 +120,8 @@ internal class SyncV3Migration(
         for (batch in batches(intents, version)) {
             val references = batch.map { it.first }.filterNot { it.entity.deleted }.flatMap { it.references }.distinct()
             if (references.isNotEmpty()) {
-                http.uploadBlobs(library, references, readBlob = blob)
+                val uploaded = http.uploadBlobs(library, references, readBlob = blob, canContinue = canContinue)
+                if (!uploaded) throw CancellationException("sync_v3_upload_stopped")
             }
             val operations = batch.map { it.second }
             val response = http.ops(library, operations, importing = true)

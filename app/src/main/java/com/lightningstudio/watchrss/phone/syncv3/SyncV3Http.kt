@@ -1,14 +1,19 @@
 package com.lightningstudio.watchrss.phone.syncv3
 
+import com.lightningstudio.watchrss.phone.network.executeBufferedCloudResponse
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2Codec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -26,10 +31,15 @@ import java.time.format.DateTimeParseException
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal const val V3_OP_BATCH_BYTES = 480 * 1024
 internal const val V3_OP_BATCH_COUNT = 64
-internal const val V3_DIRECT_UPLOAD_CONCURRENCY = 4
+internal const val MAX_CONCURRENT_BLOB_UPLOADS = 4
+internal const val V3_DIRECT_UPLOAD_CONCURRENCY = MAX_CONCURRENT_BLOB_UPLOADS
+internal const val V3_CHECK_BLOBS_BATCH_SIZE = 256
+internal const val V3_BLOB_TRANSIENT_RETRY_DELAY_MS = 500L
+internal const val V3_BLOB_TRANSIENT_MAX_RETRY_MILLIS = 5_000L
 internal const val V3_DIRECT_URL_EARLY_EXPIRY_MILLIS = 60_000L
 internal const val V3_REPORT_CORRUPT_COOLDOWN_MS = 60_000L
 
@@ -193,6 +203,7 @@ internal class SyncV3Http(
     private val downloadCache: SyncV3DownloadUrlCache = SyncV3DownloadUrlCache(),
     private val nowMillis: () -> Long = System::currentTimeMillis,
     private val onServerTime: (Long) -> Unit = {},
+    private val relayRetryDelayMillis: Long = V3_BLOB_TRANSIENT_RETRY_DELAY_MS,
     private val execute: suspend (Request.Builder) -> Response
 ) {
     private val endpoint = baseUrl.trimEnd('/').toHttpUrl().newBuilder()
@@ -246,7 +257,12 @@ internal class SyncV3Http(
 
     private suspend fun executeDirect(request: Request): Response = withContext(Dispatchers.IO) {
         val runner = directExecute
-        if (runner != null) runner(request) else defaultBareDirectHttp.newCall(request).execute()
+        if (runner != null) {
+            runner(request)
+        } else {
+            val call = defaultBareDirectHttp.newCall(request)
+            if (request.method == "PUT") call.executeBufferedCloudResponse() else call.execute()
+        }
     }
 
     private fun readJson(response: Response): JSONObject {
@@ -508,10 +524,13 @@ internal class SyncV3Http(
     }
 
     /**
-     * Uploads any missing blobs in [cids]. When `blobTransport.directUpload` is enabled, uses
-     * `upload-intent` -> concurrent direct OSS PUT (max 4) -> `commit`, with per-blob graceful
-     * fallback to relay `PUT /v3/blobs/{cid}` on network/OSS failures. Returns `false` if
-     * [canContinue] became false before completion.
+     * Uploads any missing blobs in [cids] with bounded concurrency (default [MAX_CONCURRENT_BLOB_UPLOADS]).
+     * When `blobTransport.directUpload` is enabled, uses `upload-intent` -> concurrent direct OSS PUT ->
+     * `commit`, with per-blob graceful fallback to bounded concurrent relay `PUT /v3/blobs/{cid}` on
+     * network/OSS failures. When direct upload is disabled, checks missing CIDs in batches of up to
+     * [V3_CHECK_BLOBS_BATCH_SIZE] and uploads via bounded concurrent relay PUTs, lazily reading each blob
+     * only after acquiring a concurrency permit so RAM stays bounded.
+     * Returns `false` if [canContinue] became false before completion.
      */
     suspend fun uploadBlobs(
         library: String,
@@ -519,25 +538,37 @@ internal class SyncV3Http(
         forceUpload: Set<String> = emptySet(),
         readBlob: (String) -> ByteArray?,
         canContinue: () -> Boolean = { true },
-        maxConcurrency: Int = V3_DIRECT_UPLOAD_CONCURRENCY
+        maxConcurrency: Int = MAX_CONCURRENT_BLOB_UPLOADS
     ): Boolean {
         val unique = cids.distinct()
         if (unique.isEmpty()) return true
         unique.forEach { id(it, 32) }
+        val concurrency = maxConcurrency.coerceIn(1, 8)
         if (!blobTransport.directUpload) {
-            return uploadBlobsViaRelay(library, unique, forceUpload, readBlob, canContinue)
+            return uploadBlobsViaRelay(library, unique, forceUpload, readBlob, canContinue, concurrency)
         }
         val batchSize = blobTransport.maxIntentBatch.coerceIn(1, 32)
-        val concurrency = maxConcurrency.coerceIn(1, 8)
         for (batch in unique.chunked(batchSize)) {
+            currentCoroutineContext().ensureActive()
             if (!canContinue()) return false
-            val localBytes = LinkedHashMap<String, ByteArray>()
+            val intentItems = mutableListOf<SyncV3UploadIntentItem>()
+            val localCids = mutableListOf<String>()
             val remoteOnly = mutableListOf<String>()
             for (cid in batch) {
+                currentCoroutineContext().ensureActive()
+                if (!canContinue()) return false
                 val bytes = readBlob(cid)
                 if (bytes != null) {
                     require(v3Cid(bytes) == cid && bytes.size in 80..524928)
-                    localBytes[cid] = bytes
+                    localCids.add(cid)
+                    intentItems.add(
+                        SyncV3UploadIntentItem(
+                            cid = cid,
+                            blobKind = SyncV3BlobCodec.parseHeader(bytes).kind.code,
+                            wireBytes = bytes.size,
+                            contentMd5 = v3Md5Base64(bytes)
+                        )
+                    )
                 } else {
                     if (cid in forceUpload) throw SyncV3Error("client_blob_unavailable")
                     remoteOnly.add(cid)
@@ -546,20 +577,12 @@ internal class SyncV3Http(
             if (remoteOnly.isNotEmpty() && checkBlobs(library, remoteOnly).isNotEmpty()) {
                 throw SyncV3Error("client_blob_unavailable")
             }
-            if (localBytes.isEmpty()) continue
-            val intentItems = localBytes.map { (cid, bytes) ->
-                SyncV3UploadIntentItem(
-                    cid = cid,
-                    blobKind = SyncV3BlobCodec.parseHeader(bytes).kind.code,
-                    wireBytes = bytes.size,
-                    contentMd5 = v3Md5Base64(bytes)
-                )
-            }
+            if (intentItems.isEmpty()) continue
             val intentResults = try {
                 uploadIntent(library, intentItems)
             } catch (error: SyncV3HttpError) {
                 if (!isDirectEndpointUnavailable(error)) throw error
-                if (!uploadBlobsViaRelay(library, localBytes.keys.toList(), forceUpload, localBytes::get, canContinue)) {
+                if (!uploadBlobsViaRelay(library, localCids, forceUpload, readBlob, canContinue, concurrency)) {
                     return false
                 }
                 continue
@@ -567,16 +590,27 @@ internal class SyncV3Http(
             val toUpload = intentResults.filterIsInstance<SyncV3UploadIntentResult.Upload>()
             if (toUpload.isEmpty()) continue
 
+            val stopped = AtomicBoolean(false)
             val outcomes = coroutineScope {
                 val semaphore = Semaphore(concurrency)
                 toUpload.map { item ->
-                    async {
+                    async(Dispatchers.IO) {
+                        if (stopped.get() || !canContinue()) {
+                            stopped.set(true)
+                            return@async DirectPutOutcome.Stopped
+                        }
                         semaphore.withPermit {
-                            if (!canContinue()) return@withPermit DirectPutOutcome.Stopped
-                            val bytes = checkNotNull(localBytes[item.cid])
+                            currentCoroutineContext().ensureActive()
+                            if (stopped.get() || !canContinue()) {
+                                stopped.set(true)
+                                return@withPermit DirectPutOutcome.Stopped
+                            }
+                            val bytes = readBlob(item.cid) ?: throw SyncV3Error("client_blob_unavailable")
+                            require(v3Cid(bytes) == item.cid && bytes.size in 80..524928)
                             if (directPutWithRetry(item.upload, bytes, canContinue)) {
                                 DirectPutOutcome.Uploaded(item)
                             } else if (!canContinue()) {
+                                stopped.set(true)
                                 DirectPutOutcome.Stopped
                             } else {
                                 DirectPutOutcome.Fallback(item.cid)
@@ -585,11 +619,12 @@ internal class SyncV3Http(
                     }
                 }.awaitAll()
             }
-            if (outcomes.any { it is DirectPutOutcome.Stopped }) return false
+            if (stopped.get() || outcomes.any { it is DirectPutOutcome.Stopped }) return false
 
             val uploaded = outcomes.filterIsInstance<DirectPutOutcome.Uploaded>().map { it.item }
             val fallbackCids = outcomes.filterIsInstance<DirectPutOutcome.Fallback>().map { it.cid }.toMutableList()
             if (uploaded.isNotEmpty()) {
+                currentCoroutineContext().ensureActive()
                 if (!canContinue()) return false
                 val commitResults = try {
                     commitBlobs(library, uploaded.map { SyncV3CommitBlobItem(it.cid, it.uploadToken) })
@@ -605,9 +640,11 @@ internal class SyncV3Http(
                     if (result.status == "missing") fallbackCids.add(result.cid)
                 }
             }
-            for (cid in fallbackCids.distinct()) {
-                if (!canContinue()) return false
-                putBlob(library, cid, checkNotNull(localBytes[cid]))
+            val distinctFallback = fallbackCids.distinct()
+            if (distinctFallback.isNotEmpty()) {
+                if (!putBlobsConcurrently(library, distinctFallback, readBlob, canContinue, concurrency)) {
+                    return false
+                }
             }
         }
         return true
@@ -626,6 +663,7 @@ internal class SyncV3Http(
     ): Boolean {
         var retried = false
         while (true) {
+            currentCoroutineContext().ensureActive()
             if (!canContinue()) return false
             try {
                 directPut(upload.url, upload.headers, bytes)
@@ -653,17 +691,98 @@ internal class SyncV3Http(
         cids: List<String>,
         forceUpload: Set<String>,
         readBlob: (String) -> ByteArray?,
-        canContinue: () -> Boolean
+        canContinue: () -> Boolean,
+        concurrency: Int
     ): Boolean {
-        for (batch in cids.chunked(32)) {
+        for (batch in cids.chunked(V3_CHECK_BLOBS_BATCH_SIZE)) {
+            currentCoroutineContext().ensureActive()
             if (!canContinue()) return false
-            for (cid in checkBlobs(library, batch) + batch.filter { it in forceUpload }) {
-                if (!canContinue()) return false
-                val bytes = readBlob(cid) ?: throw SyncV3Error("client_blob_unavailable")
-                putBlob(library, cid, bytes)
+            val missing = checkBlobs(library, batch)
+            val toUpload = batch.filter { it in missing || it in forceUpload }
+            if (toUpload.isEmpty()) continue
+            if (!putBlobsConcurrently(library, toUpload, readBlob, canContinue, concurrency)) {
+                return false
             }
         }
         return true
+    }
+
+    private suspend fun putBlobsConcurrently(
+        library: String,
+        cids: List<String>,
+        readBlob: (String) -> ByteArray?,
+        canContinue: () -> Boolean,
+        concurrency: Int
+    ): Boolean {
+        if (cids.isEmpty()) return true
+        val stopped = AtomicBoolean(false)
+        val semaphore = Semaphore(concurrency)
+        val completed = coroutineScope {
+            cids.map { cid ->
+                async(Dispatchers.IO) {
+                    if (stopped.get() || !canContinue()) {
+                        stopped.set(true)
+                        return@async false
+                    }
+                    semaphore.withPermit {
+                        currentCoroutineContext().ensureActive()
+                        if (stopped.get() || !canContinue()) {
+                            stopped.set(true)
+                            return@withPermit false
+                        }
+                        // Acquire concurrency permit BEFORE reading blob bytes from disk/cache to bound RAM.
+                        val bytes = readBlob(cid) ?: throw SyncV3Error("client_blob_unavailable")
+                        putBlobWithTransientRetry(library, cid, bytes, canContinue, stopped)
+                    }
+                }
+            }.awaitAll()
+        }
+        return !stopped.get() && completed.all { it }
+    }
+
+    private suspend fun putBlobWithTransientRetry(
+        library: String,
+        cid: String,
+        bytes: ByteArray,
+        canContinue: () -> Boolean,
+        stopped: AtomicBoolean
+    ): Boolean {
+        var retried = false
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            if (stopped.get() || !canContinue()) {
+                stopped.set(true)
+                return false
+            }
+            try {
+                putBlob(library, cid, bytes)
+                return true
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: SyncV3HttpError) {
+                // Never retry 429 rate limits, 507/quota errors, disabled/migrating, or 4xx:
+                // fail promptly so coroutineScope cancels siblings and upper backoff respects Retry-After.
+                val retryable5xx = error.status in 500..599 &&
+                    error.status != 507 &&
+                    error.code != "quota_exceeded" &&
+                    error.reason !in setOf("disabled", "migrating") &&
+                    (error.retryMillis == null || error.retryMillis <= V3_BLOB_TRANSIENT_MAX_RETRY_MILLIS)
+                if (retryable5xx && !retried) {
+                    retried = true
+                    val delayMs = (error.retryMillis ?: relayRetryDelayMillis).coerceAtLeast(0L)
+                    if (delayMs > 0L) delay(delayMs)
+                    continue
+                }
+                throw error
+            } catch (error: IOException) {
+                if (!retried) {
+                    retried = true
+                    if (relayRetryDelayMillis > 0L) delay(relayRetryDelayMillis)
+                    continue
+                }
+                throw error
+            }
+        }
     }
 
     suspend fun headBlob(library: String, cid: String): Int =
@@ -954,6 +1073,10 @@ internal class SyncV3Http(
     companion object {
         private val defaultBareDirectHttp: OkHttpClient by lazy {
             OkHttpClient.Builder()
+                .dispatcher(Dispatcher().apply {
+                    maxRequests = 64
+                    maxRequestsPerHost = 8
+                })
                 .connectTimeout(20, TimeUnit.SECONDS)
                 .readTimeout(60, TimeUnit.SECONDS)
                 .writeTimeout(60, TimeUnit.SECONDS)

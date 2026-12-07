@@ -50,6 +50,7 @@ class PhoneCloudClient(
         .authenticator(okhttp3.Authenticator.NONE)
         .proxyAuthenticator(okhttp3.Authenticator.NONE)
         .build()
+    internal val controlHttpDispatcher: okhttp3.Dispatcher get() = http.dispatcher
     private val syncV3DownloadCaches = java.util.concurrent.ConcurrentHashMap<String, com.lightningstudio.watchrss.phone.syncv3.SyncV3DownloadUrlCache>()
     @Volatile private var activeSyncV3Scope: String? = null
 
@@ -81,7 +82,10 @@ class PhoneCloudClient(
         return com.lightningstudio.watchrss.phone.syncv3.SyncV3Http(
             baseUrl = backendBaseUrl,
             device = device,
-            directExecute = { directRequest -> bareDirectHttp.newCall(directRequest).execute() },
+            directExecute = { directRequest ->
+                val call = bareDirectHttp.newCall(directRequest)
+                if (directRequest.method == "PUT") call.executeBufferedCloudResponse() else call.execute()
+            },
             downloadCache = cache
         ) { builder ->
             check(device == currentDeviceId)
@@ -705,8 +709,11 @@ class PhoneCloudClient(
         val migrationDeadline=kotlinx.coroutines.currentCoroutineContext()[CloudMigrationDeadline]
         val bootstrapOrRecords = firstRequest.url.encodedPath == "/functions/v1/cloud/bootstrap" ||
             (firstRequest.method == "GET" && firstRequest.url.encodedPath == "/functions/v1/cloud/records")
+        val syncV3BlobPut = firstRequest.method == "PUT" &&
+            firstRequest.url.encodedPath.startsWith("/functions/v1/sync/v3/blobs/")
         val cancellableResponse = currentCoroutineContext()[CloudHttpDeadline] != null ||
-            bootstrapOrRecords || firstRequest.url.encodedPath == "/functions/v1/account/entitlement" ||
+            bootstrapOrRecords || syncV3BlobPut ||
+            firstRequest.url.encodedPath == "/functions/v1/account/entitlement" ||
             firstRequest.url.encodedPath == "/functions/v1/sync/v3/status" ||
             firstRequest.url.encodedPath == "/functions/v1/cloud/approvals/v2/pending" ||
             (firstRequest.url.encodedPath == "/functions/v1/cloud/snapshots/heads" &&
@@ -738,6 +745,8 @@ class PhoneCloudClient(
             if (firstRequest.url.encodedPath in setOf("/functions/v1/cloud/snapshots/reserve", "/functions/v1/cloud/snapshots/complete") ||
                 (firstRequest.method == "PUT" && firstRequest.url.encodedPath.startsWith("/functions/v1/cloud/uploads/"))) {
                 readTimeout(180, TimeUnit.SECONDS); writeTimeout(180, TimeUnit.SECONDS)
+            } else if (syncV3BlobPut) {
+                readTimeout(120, TimeUnit.SECONDS); writeTimeout(120, TimeUnit.SECONDS)
             }
         }.build()
         fun timedCall(request:Request)=requestHttp.newCall(request).also { call ->
@@ -896,12 +905,20 @@ class PhoneCloudClient(
         private val JSON = "application/json; charset=utf-8".toMediaType()
 
         private fun defaultHttpClient() = OkHttpClient.Builder()
+            .dispatcher(okhttp3.Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 8
+            })
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
             .writeTimeout(45, TimeUnit.SECONDS)
             .build()
 
         private fun defaultDirectHttpClient() = OkHttpClient.Builder()
+            .dispatcher(okhttp3.Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 8
+            })
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)

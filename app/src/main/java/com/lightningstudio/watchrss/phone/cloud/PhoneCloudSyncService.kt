@@ -2133,7 +2133,11 @@ class PhoneCloudSyncService(
     private fun syncV3Activated(session: PhoneAccountSession) =
         keyManager.syncV2Read(session.userId, "sync-v3-active") == "1"
 
-    private fun openSyncV3(session: PhoneAccountSession, bootstrap: CloudBootstrap): SyncV3PhoneRuntime {
+    private fun openSyncV3(
+        session: PhoneAccountSession,
+        bootstrap: CloudBootstrap,
+        canContinue: () -> Boolean = { true }
+    ): SyncV3PhoneRuntime {
         val epoch = bootstrap.libraryEpoch
         val generation = accountGeneration
         val check = {
@@ -2146,7 +2150,8 @@ class PhoneCloudSyncService(
         verifyKeys(session, bootstrap, keys)
         return SyncV3PhoneRuntime(client.syncV3(session), requireNotNull(syncV2Database).invoke(), client.scopeId(session),
             session.userId.lowercase(java.util.Locale.ROOT), deviceId, keys.mapValues { it.value.copyOf() },
-            java.io.File(appContext.cacheDir, "sync-v3-rounds"), appContext.filesDir, repository.books, check, ::traceSync)
+            java.io.File(appContext.cacheDir, "sync-v3-rounds"), appContext.filesDir, repository.books, check, ::traceSync,
+            canContinue = canContinue)
     }
 
     private suspend fun syncCurrentTrack(
@@ -2187,7 +2192,7 @@ class PhoneCloudSyncService(
                     if (!syncV3Activated(session)) keyManager.syncV2Write(session.userId, "sync-v3-active", "1")
                     product.release()
                     val adopted = priorityGate.withCatalogOrForeground {
-                        openSyncV3(session, ready).use { runtime ->
+                        openSyncV3(session, ready, canContinue = { manual || !bluetoothFence.active }).use { runtime ->
                             val roundStatus = if (restoreCurrent) JSONObject(status.toString()).put("writable", false) else status
                             runtime.round(roundStatus).also { complete ->
                                 if (complete && roundStatus.getBoolean("writable") && runtime.hasRepack()) {
@@ -2219,7 +2224,7 @@ class PhoneCloudSyncService(
                 if (cloudResetPaused(session)) return@migrate false
                 val ready = prepareCloudSyncKeys(session, bootstrap)
                 val outcome = try {
-                    openSyncV3(session, ready).use { runtime ->
+                    openSyncV3(session, ready, canContinue = { manual || !bluetoothFence.active }).use { runtime ->
                         runtime.migration(status, admission) { fence -> product.followV3Fence(announcement, session.userId, fence) }
                     }
                 } catch (error: SyncV3HttpError) {
@@ -2249,7 +2254,7 @@ class PhoneCloudSyncService(
             if (syncV3Track(status) != SyncV3Track.V3) return@run true
             val bootstrap = prepareCloudSyncKeys(session, validatedBootstrap(session))
             if (cloudResetPaused(session)) return@run true
-            openSyncV3(session, bootstrap).use { runtime ->
+            openSyncV3(session, bootstrap, canContinue = { !bluetoothFence.active }).use { runtime ->
                 runtime.repack(status) { networkGate.allowsPrivateBodies(CloudNetworkPolicy.WIFI_BODIES_ANY_STATE, manual = false) && !bluetoothFence.active }
             }
         }

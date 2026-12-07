@@ -197,7 +197,7 @@ class SyncV3PhoneRecoveryTest {
     }
 
     private inner class Server {
-        val blobBytes = mutableMapOf<String, ByteArray>()
+        val blobBytes = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
         val blobs get() = blobBytes.keys
         val ops = mutableListOf<JSONObject>()
         val http = SyncV3Http("https://example.invalid", "phone") { builder ->

@@ -565,8 +565,8 @@ internal class SyncV2Projection(
     ).use { it.moveToFirst() }
 
     fun cloudRows(ids:Set<String>?=null):List<JSONObject> {
-        ensureActive();val selected=selection(ids)
-        val entities=db.controlQuery("SELECT entity_key FROM syncv2_cloud_rows WHERE scope=?${selected.first} ORDER BY entity_key",selected.second).use{c->buildList{while(c.moveToNext())add(c.getString(0))}}
+        ensureActive()
+        val entities = queryEntityKeys("syncv2_cloud_rows", ids, ordered = true)
         return entities.mapRows{entity->db.controlQuery("SELECT body FROM syncv2_cloud_rows WHERE scope=? AND entity_key=?",arrayOf(scope,entity)).use{c->if(!c.moveToFirst())SyncV2Codec.fail("closure_incomplete");openCloudRow(c.getBlob(0))}}
     }
     fun saveSigningBindings(bindings:JSONArray,revocationRevision:String,fingerprint:String?=null) {
@@ -676,8 +676,7 @@ internal class SyncV2Projection(
         val prepared = SyncV2Spool(db) { fault("wire-spool-write") }
         try {
         // At most one candidate is decrypted at a time. No article/book body SELECT occurs here.
-        val filter = selection(ids)
-        val candidates=db.controlQuery("SELECT entity_key FROM syncv2_candidates WHERE scope=?${filter.first} ORDER BY entity_key",filter.second).use{c->buildList{while(c.moveToNext())add(c.getString(0))}}
+        val candidates = queryEntityKeys("syncv2_candidates", ids, ordered = true)
         val current=cloudRows(ids).indexRows()
         val previouslyHeld=heldOriginals(before)
         val heldOriginals=linkedSetOf<String>()
@@ -900,10 +899,30 @@ internal class SyncV2Projection(
             current.body.put("p5CatalogSchema",6)
         }
     }
-    private fun selection(ids:Set<String>?):Pair<String,Array<out Any>> {
-        if(ids==null)return "" to arrayOf(scope)
-        if(ids.isEmpty())return " AND 0" to arrayOf(scope)
-        return " AND entity_key IN (${ids.joinToString(","){"?"}})" to (listOf(scope)+ids.sorted()).toTypedArray()
+    private fun queryEntityKeys(
+        table: String,
+        ids: Set<String>?,
+        extraWhere: String = "",
+        ordered: Boolean = false
+    ): List<String> {
+        val orderClause = if (ordered) " ORDER BY entity_key" else ""
+        if (ids == null) {
+            return db.controlQuery(
+                "SELECT entity_key FROM $table WHERE scope=?$extraWhere$orderClause",
+                arrayOf(scope)
+            ).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+        }
+        if (ids.isEmpty()) return emptyList()
+        val results = mutableListOf<String>()
+        for (chunk in ids.sorted().chunked(500)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            val args = (listOf(scope) + chunk).toTypedArray()
+            db.controlQuery(
+                "SELECT entity_key FROM $table WHERE scope=?$extraWhere AND entity_key IN ($placeholders)$orderClause",
+                args
+            ).use { c -> while (c.moveToNext()) results.add(c.getString(0)) }
+        }
+        return results
     }
     internal fun accountSeal(purpose:String,value:Any?)=seal("p5/$purpose",JSONObject().put("json",SyncV2LocalJson.canonical(value)))
     internal fun accountOpen(purpose:String,bytes:ByteArray)=JSONObject(open("p5/$purpose",bytes).getString("json"))
@@ -986,15 +1005,12 @@ internal class SyncV2Projection(
             )
         }
     }
-    internal fun accountOriginalCandidateIds(ids:Set<String>?):Set<String> {
-        val (filter,args)=selection(ids)
-        return db.controlQuery("SELECT entity_key FROM syncv2_candidates WHERE scope=? AND kind IN ('article','book','asset','note')$filter",args)
-            .use{rows->buildSet{while(rows.moveToNext())add(rows.getString(0))}}
-    }
+    internal fun accountOriginalCandidateIds(ids:Set<String>?):Set<String> =
+        queryEntityKeys("syncv2_candidates", ids, extraWhere = " AND kind IN ('article','book','asset','note')", ordered = false).toSet()
     /** Values are always from the current local projection, never a browsable old cloud cache. */
     internal fun accountLocalRows(ids:Set<String>?=null):List<JSONObject> {
-        if(!db.inTransaction())state();val selected=selection(ids)
-        val keys=db.controlQuery("SELECT entity_key FROM syncv2_candidates WHERE scope=?${selected.first} ORDER BY entity_key",selected.second).use{c->buildList{while(c.moveToNext())add(c.getString(0))}}
+        if(!db.inTransaction())state()
+        val keys = queryEntityKeys("syncv2_candidates", ids, ordered = true)
         val live=keys.filter{entity->db.controlQuery("SELECT state FROM syncv2_candidates WHERE scope=? AND entity_key=?",arrayOf(scope,entity)).use{c->c.moveToFirst();!open("candidate-state",c.getBlob(0)).has("projectionRemoved")}}
         val records=live.mapRows{entity->db.controlQuery("SELECT kind,meta,state FROM syncv2_candidates WHERE scope=? AND entity_key=?",arrayOf(scope,entity)).use{c->
             if(!c.moveToFirst())SyncV2Codec.fail("closure_incomplete")
@@ -1036,8 +1052,7 @@ internal class SyncV2Projection(
      * new authenticated baseline; original legacy transport cursors are deliberately untouched. */
     internal fun accountBinding(entity:String):JSONObject?=db.controlQuery("SELECT body FROM syncv2_p5_bindings WHERE scope=? AND entity_key=?",arrayOf(scope,entity)).use{c->if(c.moveToFirst())accountOpen("binding",c.getBlob(0))else null}
     internal fun accountBindings(ids:Set<String>?=null):Map<String,JSONObject> {
-        val selected=selection(ids)
-        val savedKeys=db.controlQuery("SELECT entity_key FROM syncv2_p5_bindings WHERE scope=?${selected.first}",selected.second).use{c->buildSet{while(c.moveToNext())add(c.getString(0))}}
+        val savedKeys = queryEntityKeys("syncv2_p5_bindings", ids, ordered = false).toSet()
         return object:AbstractMap<String,JSONObject>() {
             override val keys get()=savedKeys
             override fun get(key:String)=if(key in savedKeys)accountBinding(key)else null

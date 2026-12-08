@@ -2415,7 +2415,8 @@ class PhoneCompanionRepository(
             // Persist identity aliases first; if interrupted, old rows still protect their saved original.
             rekeyed.forEach { (oldId,newId) -> appMetaDao.set(AppMetaEntity(rssIdentityAliasPrefix()+oldId,newId)) }
             // Store replacements and retire their legacy rows in one transaction.
-            articleDao.upsertRssIdentityRows(articles,rekeyed.keys.filter { old -> articles.none { it.articleId==old } })
+            val incomingArticleIds = articles.mapTo(HashSet(articles.size)) { it.articleId }
+            articleDao.upsertRssIdentityRows(articles, rekeyed.keys.filter { it !in incomingArticleIds })
             if (recordSyncChanges) {
                 articles.forEach { article ->
                     val previous = existingByUrl[article.url]

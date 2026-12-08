@@ -20,6 +20,7 @@ internal const val ARTICLE_METADATA_COLUMNS = """articleId, sourceDeviceId, url,
     syncBodyHash, syncBodyByteCount, syncChunkSize, syncChunkHashesJson, syncMetadataHash,
     readingProgress, isRead, readingPositionBytes, readingPositionContentHash, readingPositionChangedAt"""
 private const val BODY_CHUNK_BYTES = 65_536
+private const val SQLITE_IN_CHUNK_SIZE = 500
 
 @Dao
 interface PhoneArticleDao {
@@ -27,7 +28,9 @@ interface PhoneArticleDao {
     @Transaction
     suspend fun upsertRssIdentityRows(articles: List<PhoneArticleEntity>, retiredIds: List<String>) {
         upsertAll(articles)
-        if (retiredIds.isNotEmpty()) deleteByIds(retiredIds)
+        for (batch in retiredIds.chunked(SQLITE_IN_CHUNK_SIZE)) {
+            deleteByIds(batch)
+        }
     }
 
     @Query("""UPDATE phone_articles SET sourceDeviceId=:source,isRead=:read,readingProgress=:progress,

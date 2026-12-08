@@ -109,7 +109,10 @@ internal fun readStoredBookJson(
     @Query("SELECT " + BOOK_READING_COLUMNS + SMALL_BOOK_JSON + " FROM imported_book_reading WHERE bookId=:id AND chapterIndex IN (:indices)")
     suspend fun readingBatchHeaders(id: String, indices: List<Int>): List<BookReadingEntity>
     @Transaction suspend fun readingBatch(id: String, indices: List<Int>): List<BookReadingEntity> =
-        readingBatchHeaders(id, indices).map { completeReading(it) }
+        if (indices.isEmpty()) emptyList()
+        else indices.distinct().chunked(500).flatMap { batch ->
+            readingBatchHeaders(id, batch).map { completeReading(it) }
+        }
     @Query("SELECT * FROM imported_book_chapters WHERE articleId IN (:ids)") suspend fun chaptersForArticles(ids:List<String>):List<BookChapterEntity>
     @Query("SELECT r.bookId,r.chapterIndex," + SMALL_BOOK_JSON + " FROM imported_book_reading r " +
         "JOIN imported_book_chapters c ON c.bookId=r.bookId AND c.chapterIndex=r.chapterIndex WHERE c.articleId IN (:ids)")

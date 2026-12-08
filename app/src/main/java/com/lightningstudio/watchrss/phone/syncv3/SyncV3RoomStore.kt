@@ -191,6 +191,57 @@ internal class SyncV3RoomStore(
         return own to map
     }
 
+    private fun savedForPage(entities: List<SyncV3Entity>): Map<SyncV3EntityKey, Saved> {
+        val result = linkedMapOf<SyncV3EntityKey, Saved>()
+        fun load(key: SyncV3EntityKey): Saved? =
+            if (key in result) result[key] else savedOne(key)?.also { result[key] = it }
+
+        val deletedFolderIds = linkedSetOf<String>()
+        for (entity in entities) {
+            val own = load(entity.key)
+            when (entity.key.type) {
+                "book" -> load(SyncV3EntityKey("book_progress", entity.key.id))
+                "book_progress" -> load(SyncV3EntityKey("book", entity.key.id))
+                "channel" -> load(SyncV3EntityKey("channel_cursor", entity.key.id))
+                "channel_cursor" -> load(SyncV3EntityKey("channel", entity.key.id))
+                "bookmark" -> {
+                    entity.payload.stringOrNull("channelId")?.let { load(SyncV3EntityKey("channel", it)) }
+                    own?.entity?.payload?.stringOrNull("channelId")?.let { load(SyncV3EntityKey("channel", it)) }
+                }
+                "note" -> {
+                    entity.payload.stringOrNull("folderId")?.let { load(SyncV3EntityKey("folder", it)) }
+                    own?.entity?.payload?.stringOrNull("folderId")?.let { load(SyncV3EntityKey("folder", it)) }
+                }
+                "folder" -> if (entity.deleted) {
+                    deletedFolderIds.add(entity.key.id)
+                }
+            }
+        }
+        if (deletedFolderIds.isNotEmpty()) {
+            db.query(
+                "SELECT id,revision,hlc,payload,deleted,baseline,conflict FROM syncv3_entity WHERE scope=? AND type='note' AND deleted=0",
+                arrayOf(scope)
+            ).use { rows ->
+                while (rows.moveToNext()) {
+                    val payload = JSONObject(rows.getString(3))
+                    val folderId = payload.stringOrNull("folderId")
+                    if (folderId != null && folderId in deletedFolderIds) {
+                        val key = SyncV3EntityKey("note", rows.getString(0))
+                        result.putIfAbsent(
+                            key,
+                            Saved(
+                                SyncV3Entity(key, rows.getString(1), rows.getString(2), payload, rows.getInt(4) != 0),
+                                rows.getString(5),
+                                rows.getInt(6) != 0
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return result
+    }
+
     fun entities(): List<SyncV3Entity> = transaction { saved().values.map { it.entity } }
     fun entity(key: SyncV3EntityKey): SyncV3Entity? = transaction { savedOne(key)?.entity }
     fun bookmarkByArticleId(articleId: String): SyncV3Entity? = transaction {
@@ -626,24 +677,38 @@ internal class SyncV3RoomStore(
             writeCursor(library, after)
             return@transaction true
         }
-        val before = saved()
+        val fullScan = snapshot || rollback
+        val before = if (fullScan) saved() else savedForPage(entities)
         val initial = active?.after.isNullOrEmpty()
         var deferred = false
-        val local = model.capture(before.mapValues { it.value.entity }).associateBy { it.entity.key }
-        val changed = mutableSetOf<SyncV3EntityKey>()
         val effective = before.mapValuesTo(linkedMapOf()) { it.value.entity }
-        val quarantinedKeys = db.query(
-            "SELECT entityType,entityId FROM sync3_quarantine WHERE scope=?",
-            arrayOf(scope)
-        ).use { rows ->
-            buildSet {
-                while (rows.moveToNext()) add(SyncV3EntityKey(rows.getString(0), rows.getString(1)))
-            }
+        val local = if (fullScan) {
+            model.capture(effective).associateBy { it.entity.key }
+        } else {
+            val pageKeys = entities.mapTo(linkedSetOf()) { it.key }
+            model.capture(effective, pageKeys).associateBy { it.entity.key }
         }
-        val present = buildSet {
-            addAll(presentKeys)
-            entities.forEach { add(it.key) }
-            addAll(quarantinedKeys)
+        val changed = mutableSetOf<SyncV3EntityKey>()
+        val quarantinedKeys = if (snapshot) {
+            db.query(
+                "SELECT entityType,entityId FROM sync3_quarantine WHERE scope=?",
+                arrayOf(scope)
+            ).use { rows ->
+                buildSet {
+                    while (rows.moveToNext()) add(SyncV3EntityKey(rows.getString(0), rows.getString(1)))
+                }
+            }
+        } else {
+            emptySet()
+        }
+        val present = if (snapshot) {
+            buildSet {
+                addAll(presentKeys)
+                entities.forEach { add(it.key) }
+                addAll(quarantinedKeys)
+            }
+        } else {
+            emptySet()
         }
         if (snapshot) {
             for ((key, old) in before) {
@@ -775,7 +840,11 @@ internal class SyncV3RoomStore(
             }
         }
         if (changed.isNotEmpty()) {
-            val projected = model.capture(effective).associateBy { it.entity.key }
+            val projected = if (fullScan) {
+                model.capture(effective).associateBy { it.entity.key }
+            } else {
+                model.capture(effective, changed).associateBy { it.entity.key }
+            }
             for (key in changed) {
                 val entity = effective[key] ?: continue
                 save(entity, projected[key]?.localToken)
@@ -840,31 +909,100 @@ internal class SyncV3RoomStore(
         )
     }
 
-    override fun pending(): List<SyncV3Intent> = transaction {
+    override fun pending(): List<SyncV3Intent> {
+        check()
         val known = saved()
         val recovering = rebases()
         val shelved = publishQuarantineEntries()
         val savedHlcs = pendingHlcs()
         val now = nowMillis()
         val captured = model.capture(known.mapValues { it.value.entity })
+        check()
         val suppressedBooks = captured.asSequence()
             .filter { it.entity.key.type == "book" && it.localToken == recovering[it.entity.key] }
             .filter { known[it.entity.key]?.let { row -> !row.entity.deleted && row.entity.version != "0" } != true }
             .map { it.entity.key.id }
             .toSet()
-        captured.mapNotNull { intent ->
+
+        data class PendingCandidate(
+            val intent: SyncV3Intent,
+            val existingHlc: String?,
+            val needsClearQuarantine: Boolean,
+            val rebasing: Boolean
+        )
+
+        val candidates = captured.mapNotNull { intent ->
             val key = intent.entity.key
             val shelvedEntry = shelved[key]
             if (shelvedEntry != null && shelvedEntry.localToken == intent.localToken && now < shelvedEntry.nextRetryAt) null
             else if (key.type == "book_progress" && key.id in suppressedBooks) null
             else if (!dirty(intent, known[key]) || intent.localToken == recovering[key]) null
             else {
-                if (shelvedEntry != null && shelvedEntry.localToken != intent.localToken) {
+                val token = intent.localToken
+                val existingHlc = if (token != null) {
+                    savedHlcs[key]?.takeIf { it.first == token }?.second
+                } else {
+                    null
+                }
+                val needsClearQuarantine = shelvedEntry != null && shelvedEntry.localToken != intent.localToken
+                PendingCandidate(
+                    intent = intent,
+                    existingHlc = existingHlc,
+                    needsClearQuarantine = needsClearQuarantine,
+                    rebasing = key in recovering
+                )
+            }
+        }
+        if (candidates.isEmpty()) return emptyList()
+        val needsWrite = candidates.any { it.existingHlc == null || it.needsClearQuarantine }
+        if (!needsWrite) {
+            return candidates.map { candidate ->
+                val fixedHlc = candidate.existingHlc!!
+                val updatedPayload = if (candidate.intent.entity.key.type == "bookmark" && !candidate.intent.entity.deleted) {
+                    candidate.intent.entity.payload.copyJson().put("updatedHlc", fixedHlc)
+                } else {
+                    candidate.intent.entity.payload
+                }
+                candidate.intent.copy(
+                    entity = candidate.intent.entity.copy(hlc = fixedHlc, payload = updatedPayload),
+                    rebasing = candidate.rebasing
+                )
+            }
+        }
+        return transaction {
+            val currentRecovering = rebases()
+            val currentShelved = publishQuarantineEntries()
+            val currentSavedHlcs = pendingHlcs()
+            val txNow = nowMillis()
+            candidates.mapNotNull { candidate ->
+                val intent = candidate.intent
+                val key = intent.entity.key
+                if (!candidate.needsClearQuarantine && candidate.existingHlc != null) {
+                    val fixedHlc = candidate.existingHlc
+                    val updatedPayload = if (key.type == "bookmark" && !intent.entity.deleted) {
+                        intent.entity.payload.copyJson().put("updatedHlc", fixedHlc)
+                    } else {
+                        intent.entity.payload
+                    }
+                    return@mapNotNull intent.copy(
+                        entity = intent.entity.copy(hlc = fixedHlc, payload = updatedPayload),
+                        rebasing = key in currentRecovering
+                    )
+                }
+                val (own, context) = savedContext(intent.entity)
+                val verified = model.capture(context, key).singleOrNull()
+                if (verified == null || verified.localToken != intent.localToken) return@mapNotNull null
+                if (!dirty(verified, own) || verified.localToken == currentRecovering[key]) return@mapNotNull null
+                val shelvedEntry = currentShelved[key]
+                if (shelvedEntry != null && shelvedEntry.localToken == verified.localToken && txNow < shelvedEntry.nextRetryAt) {
+                    return@mapNotNull null
+                }
+                if (shelvedEntry != null && shelvedEntry.localToken != verified.localToken) {
                     clearPublishQuarantine(key)
                 }
-                val token = intent.localToken
+                val token = verified.localToken
                 val fixedHlc = if (token != null) {
-                    val existing = savedHlcs[key]
+                    val existing = currentSavedHlcs[key]
                     if (existing != null && existing.first == token) {
                         existing.second
                     } else {
@@ -873,14 +1011,14 @@ internal class SyncV3RoomStore(
                 } else {
                     hlcClock.next()
                 }
-                val updatedPayload = if (key.type == "bookmark" && !intent.entity.deleted) {
-                    intent.entity.payload.copyJson().put("updatedHlc", fixedHlc)
+                val updatedPayload = if (key.type == "bookmark" && !verified.entity.deleted) {
+                    verified.entity.payload.copyJson().put("updatedHlc", fixedHlc)
                 } else {
-                    intent.entity.payload
+                    verified.entity.payload
                 }
-                intent.copy(
-                    entity = intent.entity.copy(hlc = fixedHlc, payload = updatedPayload),
-                    rebasing = key in recovering
+                verified.copy(
+                    entity = verified.entity.copy(hlc = fixedHlc, payload = updatedPayload),
+                    rebasing = key in currentRecovering
                 )
             }
         }
@@ -941,7 +1079,7 @@ internal class SyncV3RoomStore(
     }
 
     private fun saveConflictCopy(entity: SyncV3Entity, current: Map<SyncV3EntityKey, SyncV3Entity>) {
-        if (current[entity.key] == null) {
+        if (current[entity.key] == null && savedOne(entity.key) == null) {
             model.apply(entity, current, markdown, assets)
             save(entity, null, conflict = true)
         }

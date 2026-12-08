@@ -39,7 +39,13 @@ internal interface CloudRecordState {
 }
 
 /** Dedicated app-private SQLite, never the unbounded shared-preferences XML. */
-internal class PhoneCloudRecordStore(private val appContext: Context) : SQLiteOpenHelper(appContext, "cloud-records-v1.db", null, 7), CloudRecordState {
+internal class PhoneCloudRecordStore(private val appContext: Context) : SQLiteOpenHelper(
+    appContext,
+    "cloud-records-v1.db",
+    null,
+    7,
+    com.lightningstudio.watchrss.phone.data.db.NonDestructiveDatabaseErrorHandler.quarantine("cloud-records-v1.db")
+), CloudRecordState {
     init {
         setWriteAheadLoggingEnabled(true)
     }

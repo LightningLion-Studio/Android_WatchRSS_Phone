@@ -61,7 +61,12 @@ class PhoneCompanionContainer(context: Context) {
         val file=appContext.getDatabasePath("watchrss-phone.db")
         if(!file.isFile)return empty()
         // Never open Room here: opening it can create a database or run migrations.
-        return android.database.sqlite.SQLiteDatabase.openDatabase(file.path,null,android.database.sqlite.SQLiteDatabase.OPEN_READONLY).use { database ->
+        return android.database.sqlite.SQLiteDatabase.openDatabase(
+            file.path,
+            null,
+            android.database.sqlite.SQLiteDatabase.OPEN_READONLY,
+            com.lightningstudio.watchrss.phone.data.db.NonDestructiveDatabaseErrorHandler.readOnly("watchrss-phone.db")
+        ).use { database ->
             val query=object:com.lightningstudio.watchrss.phone.diagnostics.DiagnosticQuery {override fun query(sql:String,args:Array<String>)=database.rawQuery(sql,args)}
             read(com.lightningstudio.watchrss.phone.diagnostics.LibraryDiagnostics(query,java.io.File(appContext.filesDir,"imported_books"),articleContentStore,syncDiagnostics.bookRejections()))
         }
@@ -97,6 +102,10 @@ class PhoneCompanionContainer(context: Context) {
             appContext,
             PhoneCompanionDatabase::class.java,
             "watchrss-phone.db"
+        ).openHelperFactory(
+            com.lightningstudio.watchrss.phone.data.db.NonDestructiveSupportSQLiteOpenHelperFactory(
+                label = "watchrss-phone.db"
+            )
         ).addMigrations(
             PhoneCompanionDatabase.MIGRATION_1_2,
             PhoneCompanionDatabase.MIGRATION_2_3,

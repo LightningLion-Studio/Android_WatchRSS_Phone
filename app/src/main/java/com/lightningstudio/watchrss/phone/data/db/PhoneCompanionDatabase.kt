@@ -109,7 +109,13 @@ abstract class PhoneCompanionDatabase : RoomDatabase() {
         val ARTICLE_PROVENANCE_CALLBACK=object:RoomDatabase.Callback() {
             override fun onOpen(db:SupportSQLiteDatabase) {
                 com.lightningstudio.watchrss.phone.syncv2.SyncV2Schema.beforeBusinessOpen(db)
-                com.lightningstudio.watchrss.phone.data.note.normalizeStoredNoteConflicts(db)
+                try {
+                    com.lightningstudio.watchrss.phone.data.note.normalizeStoredNoteConflicts(db)
+                } catch (error: Throwable) {
+                    runCatching {
+                        android.util.Log.w("PhoneCompanionDatabase", "normalizeStoredNoteConflicts failed on open", error)
+                    }
+                }
                 installArticleProvenanceWitnesses(db)
                 installCloudLocalChanges(db)
                 com.lightningstudio.watchrss.phone.syncv2.SyncV2Schema.onOpen(db)

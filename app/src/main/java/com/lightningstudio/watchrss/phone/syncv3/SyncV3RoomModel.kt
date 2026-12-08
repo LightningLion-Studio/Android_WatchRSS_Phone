@@ -127,11 +127,24 @@ internal class SyncV3RoomModel(
     fun capture(
         known: Map<SyncV3EntityKey, SyncV3Entity>, only: SyncV3EntityKey? = null,
         fence: SyncV2PhoneProduct.V3FenceHead? = null
+    ): List<SyncV3Intent> = capture(known, only?.let(::setOf), fence)
+
+    fun capture(
+        known: Map<SyncV3EntityKey, SyncV3Entity>, onlyKeys: Set<SyncV3EntityKey>?,
+        fence: SyncV2PhoneProduct.V3FenceHead? = null
     ): List<SyncV3Intent> = buildList {
-        fun wants(vararg types: String) = only == null || only.type in types
-        fun selected(table: String, columns: String, idColumn: String) =
-            if (only == null) db.v3Rows("SELECT $columns FROM $table")
-            else db.v3Rows("SELECT $columns FROM $table WHERE $idColumn=?", only.id)
+        if (onlyKeys != null && onlyKeys.isEmpty()) return@buildList
+        fun wants(vararg types: String) = onlyKeys == null || onlyKeys.any { it.type in types }
+        fun selected(table: String, columns: String, idColumn: String, vararg types: String): List<JSONObject> =
+            if (onlyKeys == null) db.v3Rows("SELECT $columns FROM $table")
+            else {
+                val ids = onlyKeys.asSequence().filter { it.type in types }.map { it.id }.distinct().toList()
+                if (ids.isEmpty()) emptyList()
+                else ids.chunked(500).flatMap { batch ->
+                    val placeholders = batch.joinToString(",") { "?" }
+                    db.v3Rows("SELECT $columns FROM $table WHERE $idColumn IN ($placeholders)", *batch.toTypedArray())
+                }
+            }
         val bookUrls = mutableSetOf<String>()
         val channels = mutableMapOf<String, SyncV3Intent>()
         val knownBookmarks = known.values.filter { it.key.type == "bookmark" }.associateBy { it.payload.stringOrNull("articleId") }
@@ -142,14 +155,14 @@ internal class SyncV3RoomModel(
             val projected = SyncV3Payload.overlay(type, payload, known[key]?.payload, null, hlc(clock))
             val intent = SyncV3Intent(SyncV3Entity(key, known[key]?.version ?: "0", hlc(clock), projected, deleted),
                 known[key]?.version ?: "0", localToken = v3Cid(jsonBytes(token)))
-            if (only == null || only == key) add(intent)
+            if (onlyKeys == null || key in onlyKeys) add(intent)
             return intent
         }
-        if (only != null && wants("channel", "channel_cursor", "bookmark")) {
+        if (onlyKeys != null && wants("channel", "channel_cursor", "bookmark")) {
             bookUrls.addAll(db.v3Rows("SELECT sourceUrl FROM imported_books WHERE sourceUrl IS NOT NULL").map { it.getString("sourceUrl") })
         }
         if (wants("book", "book_progress")) for (header in selected("imported_books",
-            "bookId,packageSha256,packageBytes,sourceUrl,$SMALL_BOOK_JSON", "bookId")) {
+            "bookId,packageSha256,packageBytes,sourceUrl,$SMALL_BOOK_JSON", "bookId", "book", "book_progress")) {
             val id = header.getString("bookId")
             val row = JSONObject(readStoredBookJson({ sql, args -> db.query(sql, args) }, id, header.getString("stateJson")))
             val source = url(row) ?: "watchrss://book/$id"
@@ -209,7 +222,8 @@ internal class SyncV3RoomModel(
                 .groupBy({ it.first }, { it.second })
         }
         if (wants("channel_cursor")) for (channel in channels.values.filter {
-            !it.entity.deleted && known[it.entity.key]?.deleted != true && (only == null || only.id == it.entity.key.id)
+            !it.entity.deleted && known[it.entity.key]?.deleted != true &&
+                (onlyKeys == null || SyncV3EntityKey("channel_cursor", it.entity.key.id) in onlyKeys)
         }) {
             val id = channel.entity.key.id
             val url = channel.entity.payload.getString("url")
@@ -233,16 +247,18 @@ internal class SyncV3RoomModel(
         }
         val candidates = linkedSetOf<String>()
         if (wants("bookmark")) {
-            val knownId = only?.let { known[it]?.payload?.stringOrNull("articleId") }
-            if (knownId != null) candidates.add(knownId)
-            else {
+            val requestedBookmarks = onlyKeys?.filter { it.type == "bookmark" }
+            val knownIds = requestedBookmarks?.mapNotNull { known[it]?.payload?.stringOrNull("articleId") }
+            if (requestedBookmarks != null && knownIds != null && knownIds.size == requestedBookmarks.size) {
+                candidates.addAll(knownIds)
+            } else {
                 var after = ""
                 do {
                     val batch = projection.bookmarkIds(after)
                     candidates.addAll(batch)
                     after = batch.lastOrNull() ?: break
                 } while (true)
-                if (only == null) candidates.addAll(knownBookmarks.keys.filterNotNull())
+                if (onlyKeys == null) candidates.addAll(knownBookmarks.keys.filterNotNull())
             }
         }
         for (articleId in candidates) {
@@ -273,7 +289,7 @@ internal class SyncV3RoomModel(
             if (!payload.has("highlights")) payload.put("highlights", JSONArray()).put("deletedHighlightIds", JSONArray())
             add("bookmark", id, clock, payload)
         }
-        if (wants("folder")) for (row in selected("note_folders", "*", "folderId")) {
+        if (wants("folder")) for (row in selected("note_folders", "*", "folderId", "folder")) {
             val id = row.getString("folderId")
             val updatedAt = row.getLong("updatedAt")
             val prior = known[SyncV3EntityKey("folder", id)]?.payload
@@ -286,7 +302,7 @@ internal class SyncV3RoomModel(
         }
         // Query note metadata only. Read large Markdown by id outside the Room write transaction.
         if (wants("note")) for (row in selected("notes",
-            "noteId,folderId,title,pinned,createdAt,updatedAt,deleted,deletedAt,contentHash", "noteId")) {
+            "noteId,folderId,title,pinned,createdAt,updatedAt,deleted,deletedAt,contentHash", "noteId", "note")) {
             val id = row.getString("noteId")
             val prior = known[SyncV3EntityKey("note", id)]?.payload
             val payload = (prior?.copyJson() ?: JSONObject()).put("noteId", id)

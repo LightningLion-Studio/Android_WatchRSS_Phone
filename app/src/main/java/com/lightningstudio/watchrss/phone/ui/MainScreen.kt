@@ -2702,12 +2702,11 @@ private fun MainTopBar(
     CenterAlignedTopAppBar(
         modifier = modifier,
         title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = title,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = if (page == MainPage.DASHBOARD) Modifier.pointerInput(context) {
+            if (page == MainPage.DASHBOARD) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.pointerInput(context) {
                         awaitEachGesture {
                             awaitFirstDown()
                             val released = withTimeoutOrNull(1000L) {
@@ -2718,27 +2717,40 @@ private fun MainTopBar(
                                 context.startActivity(Intent(context, FeatureDebugActivity::class.java))
                             }
                         }
-                    } else Modifier
-                )
-                if (page == MainPage.DASHBOARD) {
+                    }
+                ) {
                     Text(
-                        text = " v${BuildConfig.VERSION_NAME}",
+                        text = title,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "v${BuildConfig.VERSION_NAME}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.testTag("topbar_version")
                     )
                 }
-                if (page == MainPage.CHANNEL && selectedChannel?.source != null) {
-                    IconButton(
-                        onClick = onOpenChannelSettings,
-                        modifier = Modifier.size(40.dp)
-                    ) {
-                        Icon(
-                            Icons.Outlined.Info,
-                            contentDescription = "频道设置",
-                            modifier = Modifier.size(20.dp)
-                        )
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = title,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (page == MainPage.CHANNEL && selectedChannel?.source != null) {
+                        IconButton(
+                            onClick = onOpenChannelSettings,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                Icons.Outlined.Info,
+                                contentDescription = "频道设置",
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
             }

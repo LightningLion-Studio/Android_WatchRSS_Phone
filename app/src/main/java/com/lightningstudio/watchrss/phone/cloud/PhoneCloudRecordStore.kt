@@ -61,7 +61,15 @@ internal class PhoneCloudRecordStore(private val appContext: Context) : SQLiteOp
                 break
             } catch (error: RuntimeException) {
                 if (attempt == 0 && isNestedTransactionError(error)) {
-                    try { close() } catch (_: Throwable) {}
+                    // Never call close() on the shared SQLiteOpenHelper while other threads
+                    // may be reading; unwind any dangling transaction on the connection instead.
+                    runCatching {
+                        if (candidate.inTransaction()) {
+                            candidate.endTransaction()
+                        } else {
+                            candidate.execSQL("ROLLBACK")
+                        }
+                    }
                     continue
                 }
                 throw error
@@ -78,11 +86,13 @@ internal class PhoneCloudRecordStore(private val appContext: Context) : SQLiteOp
             throw failure
         } finally {
             try {
-                active.endTransaction()
+                if (active.inTransaction()) {
+                    active.endTransaction()
+                }
             } catch (endFailure: Throwable) {
-                // If endTransaction fails after Android's SQLiteSession popped its stack,
-                // reset the helper so the next call does not inherit a poisoned connection.
-                try { close() } catch (_: Throwable) {}
+                // Best-effort rollback on the connection without calling close() on the shared
+                // SQLiteOpenHelper, which would throw IllegalStateException on concurrent readers.
+                runCatching { active.execSQL("ROLLBACK") }
                 if (bodyFailure != null) bodyFailure.addSuppressed(endFailure) else throw endFailure
             }
         }
@@ -170,10 +180,26 @@ internal class PhoneCloudRecordStore(private val appContext: Context) : SQLiteOp
         buildList { while(c.moveToNext()) add(c.getString(0) to c.getString(1)) } }
     override fun saveRssState(owner: String, value: JSONObject) {
         val source = value.getString("sourceId"); val hash = value.getString("articleIdHash")
-        val old = readableDatabase.rawQuery("SELECT value FROM rss_states WHERE owner=? AND source_id=? AND article_hash=?", arrayOf(owner,source,hash)).use {
-            if(it.moveToFirst()) JSONObject(it.getString(0)) else null }
-        val merged = CloudRssInteraction.merge(old, value)
-        writableDatabase.insertWithOnConflict("rss_states",null,ContentValues().apply { put("owner",owner); put("source_id",source); put("article_hash",hash); put("value",merged.toString()) },SQLiteDatabase.CONFLICT_REPLACE)
+        runSafeTransaction { db ->
+            val old = db.rawQuery(
+                "SELECT value FROM rss_states WHERE owner=? AND source_id=? AND article_hash=?",
+                arrayOf(owner, source, hash)
+            ).use {
+                if (it.moveToFirst()) JSONObject(it.getString(0)) else null
+            }
+            val merged = CloudRssInteraction.merge(old, value)
+            db.insertWithOnConflict(
+                "rss_states",
+                null,
+                ContentValues().apply {
+                    put("owner", owner)
+                    put("source_id", source)
+                    put("article_hash", hash)
+                    put("value", merged.toString())
+                },
+                SQLiteDatabase.CONFLICT_REPLACE
+            )
+        }
     }
     override fun rssStates(owner: String): List<JSONObject> = readableDatabase.rawQuery("SELECT value FROM rss_states WHERE owner=?",arrayOf(owner)).use { c ->
         buildList { while(c.moveToNext()) add(JSONObject(c.getString(0))) } }

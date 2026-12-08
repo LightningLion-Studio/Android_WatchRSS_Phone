@@ -306,6 +306,9 @@ interface PhoneArticleDao {
     @Query("SELECT articleId FROM phone_articles")
     suspend fun getAllIds(): List<String>
 
+    @Query("SELECT articleId, url FROM phone_articles WHERE url IN (:urls)")
+    suspend fun getArticleIdsByUrls(urls: List<String>): List<ArticleUrlMapping>
+
     @Query("""SELECT articleId, sourceDeviceId, url, title, siteName, excerpt,
                NULL AS contentHtml,
                '' AS contentText,
@@ -593,6 +596,11 @@ interface PhoneArticleDao {
     @Query("DELETE FROM phone_articles")
     suspend fun deleteAll()
 }
+
+data class ArticleUrlMapping(
+    val articleId: String,
+    val url: String
+)
 
 data class RssRetentionCandidate(
     val articleId: String,

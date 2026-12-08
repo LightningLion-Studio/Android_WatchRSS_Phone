@@ -8,6 +8,7 @@ import com.lightningstudio.watchrss.phone.connection.bluetooth.ChunkedArticlePay
 import com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneSyncConflictResolution
 import com.lightningstudio.watchrss.phone.data.db.AppMetaDao
 import com.lightningstudio.watchrss.phone.data.db.AppMetaEntity
+import com.lightningstudio.watchrss.phone.data.db.ArticleUrlMapping
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleDao
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
 import com.lightningstudio.watchrss.phone.data.db.PhoneRssSourceDao
@@ -2964,6 +2965,11 @@ class PhoneCompanionRepositoryTest {
         }
 
         override suspend fun getAllIds(): List<String> = items.map { it.articleId }
+
+        override suspend fun getArticleIdsByUrls(urls: List<String>): List<ArticleUrlMapping> {
+            val wanted = urls.toHashSet()
+            return items.filter { it.url in wanted }.map { ArticleUrlMapping(it.articleId, it.url) }
+        }
 
         override suspend fun getAllMetadataForSync(): List<PhoneArticleEntity> = items
 

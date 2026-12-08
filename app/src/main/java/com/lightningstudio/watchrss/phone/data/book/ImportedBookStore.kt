@@ -932,6 +932,7 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
         commitOwner: (suspend (suspend () -> Int) -> Int)?,
         forceRepair: Boolean = false): Int {
         var header:JSONObject?=null;val hashes=mutableListOf<String>()
+        val chapterUrls = LinkedHashSet<String>()
         val fingerprint=validateBookPackage {
             require(id.matches(Regex("[0-9a-f]{64}")))
             staged.bufferedReader(Charsets.UTF_8).use { r ->
@@ -949,6 +950,7 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
                     val url=c.getString("url");require(ImportedContentIds.isImportedContentUrl(url))
                     if(ImportedContentIds.isCliSingleTextUrl(url.trim()))require(cli && source.equals(url,ignoreCase=true))
                     if(cli)require(ImportedContentIds.isCliSingleTextUrl(url.trim()))
+                    chapterUrls += url
                     hashes+=BookSync.chapterHash(i+1,c.getString("title"),c.getString("contentText"))
                 }
                 require(r.readLine()==null)
@@ -986,10 +988,16 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
                     authorize()
                     val current=dao.get(id);val merged=BookSync.merge(current?.let{JSONObject(it.stateJson)},state)
                     if(merged.optString("sourceUrl").isBlank())merged.put("sourceUrl",h.getString("sourceUrl"))
-                    val mappings=dao.chapters(id).associateBy{it.chapterIndex};val allOld=articles.getAllMetadataForSync().associateBy{it.url}
+                    val mappings=dao.chapters(id).associateBy{it.chapterIndex}
+                    val allOld = LinkedHashMap<String, String>()
+                    for (urlBatch in chapterUrls.chunked(500)) {
+                        for (entry in articles.getArticleIdsByUrls(urlBatch)) {
+                            allOld[entry.url] = entry.articleId
+                        }
+                    }
                     val deletedChapters = BookSync.deletions(merged)
                     staged.bufferedReader(Charsets.UTF_8).use {r->r.readLine();repeat(hashes.size){i->authorize();val c=JSONObject(requireNotNull(r.readLine()));val index=i+1
-                        val oldId=mappings[index]?.articleId?:allOld[c.getString("url")]?.articleId
+                        val oldId=mappings[index]?.articleId?:allOld[c.getString("url")]
                         val articleId=oldId?:BookSync.articleId(id,index);val previous=articles.getById(articleId)
                         fun missing(value:String?)=value.isNullOrBlank() || contentStore?.isMarker(value)==true && contentStore.loadText(value).isNullOrBlank()
                         val repaired=previous?.let { row ->

@@ -661,4 +661,70 @@ class WatchPairingViewModelTest {
             vm.cancel()
         }
     }
+    @Test fun universalScannerOpensCameraWithoutPreparingCloudAndCompletesAccountOnlyWhenCloudDisabled()=runTest {
+        val p=Ports().apply { cloudEnabled=false }
+        val vm=vm(p)
+        vm.startUniversalScan(cameraPermissionGranted=true)
+        assertEquals(WatchPairingState.Scanning(PairingCameraPermission.GRANTED),vm.state.value)
+        assertFalse(p.calls.contains("prepareCloud"))
+
+        vm.onQrDecoded(d.raw);runCurrent()
+        assertTrue(vm.state.value is WatchPairingState.Confirming)
+        assertFalse(p.calls.contains("prepareCloud"))
+
+        vm.confirmSas(true);runCurrent()
+        assertEquals(WatchPairingState.Done(bound=true,cloudReady=false),vm.state.value)
+        assertEquals(1,p.issueCalls);assertEquals(0,p.cloudCalls)
+        assertEquals(0,p.calls.count {it=="key"})
+        val finish=p.messages.last {it.getString("action")=="finish"}
+        assertFalse(finish.getBoolean("cloudReady"));vm.cancel()
+    }
+    @Test fun universalScannerFallsBackToAccountOnlyWhenCloudNeedsKey()=runTest {
+        val p=Ports().apply { cloudEnabled=true; hasKeys=false }
+        val vm=vm(p)
+        vm.startUniversalScan(cameraPermissionGranted=true)
+        assertEquals(WatchPairingState.Scanning(PairingCameraPermission.GRANTED),vm.state.value)
+        assertFalse(p.calls.contains("prepareCloud"))
+
+        vm.onQrDecoded(d.raw);runCurrent()
+        vm.confirmSas(true);runCurrent()
+        assertEquals(WatchPairingState.Done(bound=true,cloudReady=false),vm.state.value)
+        assertEquals(1,p.issueCalls);assertEquals(0,p.cloudCalls)
+        assertEquals(0,p.calls.count {it=="key"})
+        val finish=p.messages.last {it.getString("action")=="finish"}
+        assertFalse(finish.getBoolean("cloudReady"));vm.cancel()
+    }
+    @Test fun universalScannerDeliversCloudKeyWhenCloudSyncIsReady()=runTest {
+        val p=Ports().apply { cloudEnabled=true; hasKeys=true }
+        val vm=vm(p)
+        vm.startUniversalScan(cameraPermissionGranted=true)
+        assertEquals(WatchPairingState.Scanning(PairingCameraPermission.GRANTED),vm.state.value)
+        assertFalse(p.calls.contains("prepareCloud"))
+
+        vm.onQrDecoded(d.raw);runCurrent()
+        vm.confirmSas(true);runCurrent()
+        assertEquals(WatchPairingState.Done(bound=true,cloudReady=true),vm.state.value)
+        assertEquals(1,p.issueCalls);assertEquals(1,p.cloudCalls)
+        assertEquals(1,p.calls.count {it=="key"})
+        val finish=p.messages.last {it.getString("action")=="finish"}
+        assertTrue(finish.getBoolean("cloudReady"));vm.cancel()
+    }
+    @Test fun manualPairingDirectEntryRequestsWatchQrInBackgroundWhileOpeningCameraImmediately()=runTest {
+        val p=Ports().apply { cloudEnabled=false; qrGate=CompletableDeferred() }
+        val vm=vm(p)
+        vm.onPageEntered()
+        vm.startUniversalScan(cameraPermissionGranted=true)
+        assertEquals(WatchPairingState.Scanning(PairingCameraPermission.GRANTED),vm.state.value)
+        assertEquals(WatchQrRequest.Sending,vm.watchQrRequest.value)
+        runCurrent()
+        assertEquals(1,p.qrRequests)
+        assertFalse(p.calls.contains("prepareCloud"))
+
+        vm.onQrDecoded(d.raw);runCurrent()
+        vm.confirmSas(true);runCurrent()
+        assertEquals(WatchPairingState.Done(bound=true,cloudReady=false),vm.state.value)
+        assertEquals(1,p.issueCalls);assertEquals(0,p.cloudCalls)
+        p.qrGate!!.complete(WatchQrRequest.Opened);runCurrent()
+        assertEquals(WatchQrRequest.Opened,vm.watchQrRequest.value);vm.cancel()
+    }
 }

@@ -184,12 +184,14 @@ private fun WatchPairingScreen(
         if (state is WatchPairingState.NeedsKey) viewModel.retry()
     }
     BackHandler(onBack = onClose)
-    // Direct pairing asks the watch to show its code on entry; universal scanner starts scanning directly.
+    // Direct pairing asks the watch to show its code in the background while entering the camera immediately;
+    // universal scanner also enters the camera immediately without blocking on cloud-sync detection.
     LaunchedEffect(Unit) {
-        if (universalScannerMode) {
-            if (state is WatchPairingState.Idle) viewModel.startScan(granted())
-        } else {
+        if (!universalScannerMode) {
             viewModel.onPageEntered()
+        }
+        if (state is WatchPairingState.Idle) {
+            viewModel.startUniversalScan(granted())
         }
     }
 
@@ -220,7 +222,10 @@ private fun WatchPairingScreen(
                         WatchQrStatus(watchQr, onAgain = { viewModel.requestWatchQrAgain() })
                         Muted("绑定后，手表会登录当前账号。两台设备会显示同一组 8 位数字供你核对。")
                     }
-                    Button(onClick = { viewModel.startScan(granted()) }, modifier = Modifier.fillMaxWidth()) { Text("开始扫码") }
+                    Button(
+                        onClick = { viewModel.startUniversalScan(granted()) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("开始扫码") }
                 }
                 WatchPairingState.PreparingCloud -> Progress("正在检查这台手机的云同步…")
                 is WatchPairingState.NeedsKey -> {

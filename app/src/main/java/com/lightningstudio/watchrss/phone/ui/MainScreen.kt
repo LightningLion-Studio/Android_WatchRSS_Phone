@@ -69,7 +69,6 @@ import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PushPin
-import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.RssFeed
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sync
@@ -2785,7 +2784,7 @@ private fun MainTopBar(
                         modifier = Modifier.testTag("topbar_qr_scanner")
                     ) {
                         Icon(
-                            Icons.Default.QrCodeScanner,
+                            TopBarScanIcon,
                             contentDescription = "扫一扫"
                         )
                     }

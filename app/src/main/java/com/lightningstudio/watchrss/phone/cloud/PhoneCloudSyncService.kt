@@ -769,13 +769,12 @@ class PhoneCloudSyncService(
         }
     }
 
-    /** No new key is generated here: the caller must explicitly open/recover cloud keys first. */
+    /** No new key is generated here: if cloud sync is disabled or not ready on this phone, fall back to account-only pairing. */
     suspend fun prepareWatchPairingCloud(expectedUserId: String): PairingCloudPreparation {
         val session = requireSession(); check(session.userId == expectedUserId) { "账号已切换，请重新配对" }
-        if (!canOpenCloudSync()) return PairingCloudPreparation.AccountOnly
+        if (!canOpenCloudSync() || !hasTrustedCloudKey(session) || paused.value) return PairingCloudPreparation.AccountOnly
         val bootstrap = validatedBootstrap(session)
-        if (!keyManager.hasAccountKey(session.userId) || keyManager.keyVersions(session.userId).toSet() != bootstrap.keyCommitments.map { it.keyVersion }.toSet()) return PairingCloudPreparation.NeedsKey(bootstrap.libraryEpoch,
-            bootstrap.keyCommitments.isNotEmpty() || bootstrap.keyEnvelopes.isNotEmpty() || bootstrap.legacyKeyVersions.isNotEmpty())
+        if (!keyManager.hasAccountKey(session.userId) || keyManager.keyVersions(session.userId).toSet() != bootstrap.keyCommitments.map { it.keyVersion }.toSet()) return PairingCloudPreparation.AccountOnly
         verifyLocalKeys(session, bootstrap)
         ensureApprovalIdentity(session, bootstrap)
         checkCloudEpoch(session, bootstrap.libraryEpoch)

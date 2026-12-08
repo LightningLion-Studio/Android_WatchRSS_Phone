@@ -139,7 +139,8 @@
         <activity
             android:name=".NotesActivity"
             android:exported="false"
-            android:theme="@style/Theme.WatchRSS" />
+            android:theme="@style/Theme.WatchRSS"
+            android:windowSoftInputMode="adjustResize" />
         <activity
             android:name=".RssActivity"
             android:exported="false"

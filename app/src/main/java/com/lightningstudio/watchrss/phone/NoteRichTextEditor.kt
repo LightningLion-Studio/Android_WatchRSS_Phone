@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -121,6 +122,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.rememberAsyncImagePainter
+import com.lightningstudio.watchrss.phone.connection.bluetooth.NoteSyncPayload
 import com.lightningstudio.watchrss.phone.data.note.NoteAssetStore
 import com.lightningstudio.watchrss.phone.data.note.NoteEntity
 import com.lightningstudio.watchrss.phone.data.note.NoteEditorStorage
@@ -152,6 +154,42 @@ private val Heading2Style = SpanStyle(fontSize = 1.5.em, fontWeight = FontWeight
 private val Heading3Style = SpanStyle(fontSize = 1.17.em, fontWeight = FontWeight.Bold)
 private val HeadingStyles = listOf(Heading1Style, Heading2Style, Heading3Style)
 
+internal suspend fun resolveNoteEditorMarkdown(
+    note: NoteEntity,
+    repository: NoteRepository
+): String? {
+    val looksUnhydrated = note.markdown.isEmpty() && (
+        note.plainText.isNotEmpty() || NoteSyncPayload.isUnhydratedPlaceholder(note)
+    )
+    if (!looksUnhydrated) return note.markdown
+    val hydrated = repository.note(note.noteId) ?: return null
+    val stillUnhydrated = hydrated.markdown.isEmpty() && (
+        hydrated.plainText.isNotEmpty() || NoteSyncPayload.isUnhydratedPlaceholder(hydrated)
+    )
+    return if (stillUnhydrated) null else hydrated.markdown
+}
+
+internal fun computeCursorScrollTarget(
+    cursorTopPx: Float,
+    cursorBottomPx: Float,
+    currentScrollPx: Int,
+    viewportHeightPx: Int,
+    maxScrollPx: Int,
+    verticalPaddingPx: Float = 0f
+): Int? {
+    if (viewportHeightPx <= 0 || maxScrollPx <= 0) return null
+    val safePadding = verticalPaddingPx.coerceIn(0f, viewportHeightPx / 3f)
+    val visibleTop = currentScrollPx.toFloat() + safePadding
+    val visibleBottom = (currentScrollPx + viewportHeightPx).toFloat() - safePadding
+    val desiredScroll = when {
+        cursorBottomPx > visibleBottom -> (cursorBottomPx - viewportHeightPx + safePadding).roundToInt()
+        cursorTopPx < visibleTop -> (cursorTopPx - safePadding).roundToInt()
+        else -> return null
+    }
+    val clamped = desiredScroll.coerceIn(0, maxScrollPx)
+    return clamped.takeIf { it != currentScrollPx }
+}
+
 @Composable
 internal fun NoteEditor(
     note: NoteEntity?,
@@ -166,15 +204,19 @@ internal fun NoteEditor(
     var loadedDraft by remember(repository, note?.noteId) {
         mutableStateOf(if (note == null) NoteEditorDraft("") else null)
     }
+    var previewMarkup by remember(note?.noteId) { mutableStateOf(note?.markdown.orEmpty()) }
     LaunchedEffect(repository, note?.noteId) {
-        if (note != null) loadedDraft = NoteEditorDraft(note.markdown, repository.editorSourceMode(note.noteId))
+        if (note != null) {
+            val resolvedMarkdown = resolveNoteEditorMarkdown(note, repository) ?: return@LaunchedEffect
+            previewMarkup = resolvedMarkdown
+            loadedDraft = NoteEditorDraft(resolvedMarkdown, repository.editorSourceMode(note.noteId))
+        }
     }
     val draft = loadedDraft ?: return
     var title by remember(note?.noteId) { mutableStateOf(note?.title.orEmpty()) }
     var keepOriginal by remember(note?.noteId) { mutableStateOf(false) }
     var linkDialogVisible by remember { mutableStateOf(false) }
     var tableDialogVisible by remember { mutableStateOf(false) }
-    var previewMarkup by remember(note?.noteId) { mutableStateOf(note?.markdown.orEmpty()) }
     var previewMode by remember(note?.noteId) { mutableStateOf(false) }
     var focusEditorAfterPreview by remember(note?.noteId) { mutableStateOf(false) }
     var viewerImage by remember(note?.noteId) { mutableStateOf<NotePreviewBlock.Image?>(null) }
@@ -305,7 +347,9 @@ internal fun NoteEditor(
     }
     val editorShape = RoundedCornerShape(20.dp)
     Column(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         OutlinedTextField(
@@ -393,8 +437,39 @@ internal fun NoteEditor(
                         )
                     } else {
                         val editorContentPadding = 20.dp
+                        val editorVerticalPadding = 16.dp
                         val editorContentPaddingPx = with(density) {
                             editorContentPadding.toPx()
+                        }
+                        val editorVerticalPaddingPx = with(density) {
+                            editorVerticalPadding.toPx()
+                        }
+                        val viewportHeightPx = with(density) {
+                            editorViewportHeight.roundToPx()
+                        }
+                        LaunchedEffect(
+                            editorFocused,
+                            editor.selection,
+                            editor.annotatedString.length,
+                            editorTextLayout,
+                            editorViewportHeight,
+                            editorScrollState.maxValue
+                        ) {
+                            if (!editorFocused) return@LaunchedEffect
+                            val layout = editorTextLayout ?: return@LaunchedEffect
+                            val cursorOffset = editor.selection.end.coerceIn(0, layout.layoutInput.text.length)
+                            val cursorRect = layout.getCursorRect(cursorOffset)
+                            val targetScroll = computeCursorScrollTarget(
+                                cursorTopPx = cursorRect.top + editorVerticalPaddingPx,
+                                cursorBottomPx = cursorRect.bottom + editorVerticalPaddingPx,
+                                currentScrollPx = editorScrollState.value,
+                                viewportHeightPx = viewportHeightPx,
+                                maxScrollPx = editorScrollState.maxValue,
+                                verticalPaddingPx = editorVerticalPaddingPx
+                            )
+                            if (targetScroll != null) {
+                                editorScrollState.scrollTo(targetScroll)
+                            }
                         }
                         Column(
                             modifier = Modifier
@@ -411,7 +486,10 @@ internal fun NoteEditor(
                                         text = "开始记录…",
                                         style = editorTextStyle,
                                         color = bodyTextStyle.color.copy(alpha = 0.52f),
-                                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp)
+                                        modifier = Modifier.padding(
+                                            horizontal = editorContentPadding,
+                                            vertical = editorVerticalPadding
+                                        )
                                     )
                                 }
                                 CompositionLocalProvider(LocalImageLoader provides imageLoader) {
@@ -426,7 +504,7 @@ internal fun NoteEditor(
                                             .onFocusChanged { editorFocused = it.isFocused }
                                             .padding(
                                                 horizontal = editorContentPadding,
-                                                vertical = 16.dp
+                                                vertical = editorVerticalPadding
                                             ),
                                         onTextLayout = { editorTextLayout = it }
                                     )
@@ -454,9 +532,8 @@ internal fun NoteEditor(
                                                             val textPosition = Offset(
                                                                 x = (up.position.x - editorContentPaddingPx)
                                                                     .coerceAtLeast(0f),
-                                                                y = (up.position.y - with(density) {
-                                                                    16.dp.toPx()
-                                                                }).coerceAtLeast(0f)
+                                                                y = (up.position.y - editorVerticalPaddingPx)
+                                                                    .coerceAtLeast(0f)
                                                             )
                                                             editor.selection = TextRange(
                                                                 layout.getOffsetForPosition(textPosition)

@@ -101,6 +101,18 @@ private const val NOTE_SWITCH_FADE_MS = 220
 private const val NOTE_SWITCH_FADE_OUT_MS = 90
 private const val NEW_NOTE_CONTENT_KEY = "__new_note__"
 
+internal fun resolveEditorNote(
+    selected: NoteEntity?,
+    listPreviews: List<NoteEntity>
+): NoteEntity? {
+    val fullNote = selected ?: return null
+    val preview = listPreviews.firstOrNull { it.noteId == fullNote.noteId } ?: return fullNote
+    return fullNote.copy(
+        folderId = preview.folderId,
+        pinned = preview.pinned
+    )
+}
+
 class NotesActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -380,9 +392,9 @@ private fun NotesScreen(
             )
         }
         val editorPane: @Composable (Boolean) -> Unit = { fullscreenLayerActive ->
-            val contentKey = selected?.noteId ?: NEW_NOTE_CONTENT_KEY
             AnimatedContent(
-                targetState = contentKey,
+                targetState = selected,
+                contentKey = { it?.noteId ?: NEW_NOTE_CONTENT_KEY },
                 transitionSpec = {
                     fadeIn(
                         animationSpec = tween(
@@ -394,12 +406,8 @@ private fun NotesScreen(
                     )
                 },
                 label = "note-content-switch"
-            ) { renderedKey ->
-                val renderedNote = if (renderedKey == NEW_NOTE_CONTENT_KEY) {
-                    null
-                } else {
-                    notes.firstOrNull { it.noteId == renderedKey }
-                }
+            ) { renderedSelected ->
+                val renderedNote = resolveEditorNote(renderedSelected, notes)
                 NoteEditorPage(
                     note = renderedNote,
                     repository = repository,

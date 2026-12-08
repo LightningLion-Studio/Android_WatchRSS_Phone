@@ -1,6 +1,7 @@
 package com.lightningstudio.watchrss.phone
 
 import android.graphics.BitmapFactory
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.text.BasicTextField
@@ -134,9 +135,12 @@ import com.mohamedrejeb.richeditor.model.ImageLoader
 import com.mohamedrejeb.richeditor.model.LocalImageLoader
 import com.mohamedrejeb.richeditor.ui.BasicRichTextEditor
 import com.mohamedrejeb.richeditor.ui.BasicRichText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Base64
@@ -196,11 +200,32 @@ internal fun NoteEditor(
     val imageLoader = remember(context) { NoteImageLoader(context) }
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) scope.launch {
-            val asset = imageStore.importImage(editorNoteId, uri, keepOriginal)
-            val registeredAsset = repository.registerAsset(asset.entity)
-            asset.additionalAssets.forEach { repository.registerAsset(it) }
-            if (registeredAsset.storageKey != asset.entity.storageKey) {
-                imageStore.discardImportedAsset(asset.entity.storageKey)
+            val asset = imageStore.importImageResult(editorNoteId, uri, keepOriginal).getOrElse { error ->
+                Toast.makeText(
+                    context,
+                    "插入图片失败：${error.message ?: "无法读取图片"}",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@launch
+            }
+            val registeredAsset = try {
+                withContext(Dispatchers.IO) {
+                    val registered = repository.registerAsset(asset.entity)
+                    asset.additionalAssets.forEach { repository.registerAsset(it) }
+                    if (registered.storageKey != asset.entity.storageKey) {
+                        imageStore.discardImportedAsset(asset.entity.storageKey)
+                    }
+                    registered
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                Toast.makeText(
+                    context,
+                    "插入图片失败：${error.message ?: "无法保存图片"}",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@launch
             }
             val (imageWidthSp, imageHeightSp) = fitNoteImageDisplaySize(
                 pixelWidth = asset.pixelWidth,

@@ -4,6 +4,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -26,54 +29,85 @@ class NoteAssetStore(private val context: Context) {
         if(expected!=null)com.lightningstudio.watchrss.phone.data.local.CloudExportFileWitness.changing(target){com.lightningstudio.watchrss.phone.data.local.ConditionalBodyFile.delete(target,expected)}
     }
 
-    suspend fun importImage(noteId: String, uri: Uri, keepOriginal: Boolean): StoredNoteAsset {
-        if (keepOriginal) {
-            val original = copyOriginal(noteId, uri)
-            val (pixelWidth, pixelHeight) = imagePixelDimensions(
-                File(context.filesDir, "notes/assets/${original.storageKey}")
-            ) ?: (1 to 1)
-            return StoredNoteAsset(
-                original,
+    suspend fun importImageResult(noteId: String, uri: Uri, keepOriginal: Boolean): Result<StoredNoteAsset> =
+        try {
+            Result.success(importImage(noteId, uri, keepOriginal))
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            Result.failure(error)
+        }
+
+    suspend fun importImage(noteId: String, uri: Uri, keepOriginal: Boolean): StoredNoteAsset =
+        withContext(Dispatchers.IO) {
+            if (keepOriginal) {
+                val original = copyOriginal(noteId, uri)
+                val (pixelWidth, pixelHeight) = imagePixelDimensions(
+                    File(context.filesDir, "notes/assets/${original.storageKey}")
+                ) ?: (1 to 1)
+                return@withContext StoredNoteAsset(
+                    original,
+                    emptyList(),
+                    pixelWidth,
+                    pixelHeight
+                )
+            }
+            val assetId = UUID.randomUUID().toString()
+            val directory = File(context.filesDir, "notes/assets").also { it.mkdirs() }
+            val target = File(directory, "$assetId.jpg")
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri).use { input ->
+                requireNotNull(input) { "无法读取图片" }
+                BitmapFactory.decodeStream(input, null, bounds)
+            }
+            require(bounds.outWidth > 0 && bounds.outHeight > 0) { "图片格式不受支持" }
+            val decodeOptions = BitmapFactory.Options().apply {
+                inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, maxEdge = 680)
+            }
+            val bitmap = context.contentResolver.openInputStream(uri).use { input ->
+                requireNotNull(input) { "无法读取图片" }
+                requireNotNull(BitmapFactory.decodeStream(input, null, decodeOptions)) { "图片格式不受支持" }
+            }
+            val scaled = scaleTo680Pixels(bitmap)
+            val finalWidth = scaled.width
+            val finalHeight = scaled.height
+            val staged = File.createTempFile(".image-", ".part", directory)
+            try {
+                FileOutputStream(staged).use { output ->
+                    check(scaled.compress(Bitmap.CompressFormat.JPEG, 85, output)) { "图片压缩失败" }
+                    output.fd.sync()
+                }
+                com.lightningstudio.watchrss.phone.data.local.CloudExportFileWitness.changing(target) {
+                    com.lightningstudio.watchrss.phone.data.local.ConditionalBodyFile.install(
+                        target,
+                        staged,
+                        expectedSha = null
+                    )
+                }
+            } finally {
+                staged.delete()
+                if (scaled !== bitmap) scaled.recycle()
+                bitmap.recycle()
+            }
+            val sourceName = uri.lastPathSegment?.substringAfterLast('/')?.take(120).orEmpty().ifBlank { "图片" }
+            val entity = NoteAssetEntity(
+                assetId = assetId,
+                noteId = noteId,
+                sha256 = target.inputStream().use(::sha256),
+                displayName = sourceName,
+                mimeType = "image/jpeg",
+                byteCount = target.length(),
+                storageKey = target.name,
+                isOriginal = false,
+                createdAt = System.currentTimeMillis()
+            )
+            StoredNoteAsset(
+                entity,
                 emptyList(),
-                pixelWidth,
-                pixelHeight
+                finalWidth,
+                finalHeight
             )
         }
-        val assetId = UUID.randomUUID().toString()
-        val directory = File(context.filesDir, "notes/assets").also { it.mkdirs() }
-        val target = File(directory, "$assetId.jpg")
-        val bitmap = context.contentResolver.openInputStream(uri).use { input ->
-            requireNotNull(input) { "无法读取图片" }
-            requireNotNull(BitmapFactory.decodeStream(input)) { "图片格式不受支持" }
-        }
-        val scaled = scaleTo680Pixels(bitmap)
-        val staged=File.createTempFile(".image-",".part",directory)
-        try {
-            FileOutputStream(staged).use {output->check(scaled.compress(Bitmap.CompressFormat.JPEG,85,output)){"图片压缩失败"};output.fd.sync()}
-            com.lightningstudio.watchrss.phone.data.local.CloudExportFileWitness.changing(target) {
-                com.lightningstudio.watchrss.phone.data.local.ConditionalBodyFile.install(target,staged,expectedSha=null)
-            }
-        }finally{staged.delete()}
-        if (scaled !== bitmap) bitmap.recycle()
-        val sourceName = uri.lastPathSegment?.substringAfterLast('/')?.take(120).orEmpty().ifBlank { "图片" }
-        val entity = NoteAssetEntity(
-            assetId = assetId,
-            noteId = noteId,
-            sha256 = target.inputStream().use(::sha256),
-            displayName = sourceName,
-            mimeType = "image/jpeg",
-            byteCount = target.length(),
-            storageKey = target.name,
-            isOriginal = false,
-            createdAt = System.currentTimeMillis()
-        )
-        return StoredNoteAsset(
-            entity,
-            emptyList(),
-            scaled.width,
-            scaled.height
-        )
-    }
 
     private fun scaleTo680Pixels(source: Bitmap): Bitmap {
         val (width, height) = scaledImageDimensions(source.width, source.height)
@@ -130,6 +164,17 @@ private fun imagePixelDimensions(file: File): Pair<Int, Int>? {
     } else {
         null
     }
+}
+
+internal fun calculateInSampleSize(width: Int, height: Int, maxEdge: Int = 680): Int {
+    if (width <= 0 || height <= 0 || maxEdge <= 0) return 1
+    var sampleSize = 1
+    var longest = maxOf(width, height)
+    while (longest / 2 >= maxEdge) {
+        sampleSize *= 2
+        longest /= 2
+    }
+    return sampleSize
 }
 
 internal fun scaledImageDimensions(width: Int, height: Int, maxEdge: Int = 680): Pair<Int, Int> {

@@ -170,6 +170,7 @@ class NoteRepositoryTest {
         override suspend fun hasRemoteReceipt(hash: String) = hash in receipts
         override suspend fun insertRemoteReceipt(receipt: NoteRemoteReceiptEntity) { receipts.add(receipt.snapshotHash) }
         override suspend fun clearRemoteReceipts() { receipts.clear() }
+        override suspend fun allConflictHeaders() = emptyList<NoteConflictEntity>()
         override suspend fun allConflicts() = emptyList<NoteConflictEntity>()
         override suspend fun conflictsFor(noteId: String) = emptyList<NoteConflictEntity>()
         override suspend fun conflictHeaders(noteId: String) = emptyList<NoteConflictEntity>()
@@ -189,6 +190,7 @@ class NoteRepositoryTest {
         override suspend fun searchIds(query: String): List<String> = notes.values.filter {
             it.title.contains(query) || it.plainText.contains(query)
         }.map { it.noteId }
+        override suspend fun allNoteIds(): List<String> = notes.keys.toList()
         override suspend fun allNotes(): List<NoteEntity> = notes.values.toList()
         override suspend fun syncNoteMetadata() = notes.values.map { it.copy(markdown="",baseMarkdown="",plainText="") }
         override suspend fun syncNoteHeader(id: String) = notes[id]?.copy(markdown="",baseMarkdown="",plainText="")

@@ -447,6 +447,26 @@ interface PhoneArticleDao {
     )
 
     @Query(
+        """
+        UPDATE phone_articles
+        SET readingProgress = :progress,
+            readingPositionBytes = :positionBytes,
+            readingPositionContentHash = :positionContentHash,
+            readingPositionChangedAt = 0,
+            isRead = CASE WHEN :progress > 0 THEN 1 ELSE isRead END
+        WHERE articleId = :articleId
+          AND readingPositionBytes <= 0
+          AND :positionBytes > 0
+        """
+    )
+    suspend fun migrateLegacyReadingPosition(
+        articleId: String,
+        progress: Float,
+        positionBytes: Long,
+        positionContentHash: String
+    ): Int
+
+    @Query(
         """SELECT CASE WHEN substr(contentText,1,length(:prefix)) = :prefix THEN contentText END
         FROM phone_articles WHERE articleId = :articleId"""
     )

@@ -188,25 +188,72 @@ internal object NoteAssetFiles {
     fun ownerKeys(db: SupportSQLiteDatabase, key: String): List<String> {
         val needle = "assets/$key"
         return buildList {
+            val noteCandidates = mutableListOf<Triple<String, Boolean, Boolean>>()
             db.query("""
-                SELECT noteId,markdown,baseMarkdown FROM notes WHERE deleted=0
+                SELECT noteId, instr(markdown,?)>0, instr(baseMarkdown,?)>0 FROM notes WHERE deleted=0
                     AND (instr(markdown,?)>0 OR instr(baseMarkdown,?)>0) ORDER BY noteId
-            """, arrayOf(needle, needle)).use { row ->
-                while (row.moveToNext()) if ((1..2).any { key in SyncV2BodyRepository.assetKeys(row.getString(it)) }) {
-                    add("note:" + row.getString(0))
+            """, arrayOf(needle, needle, needle, needle)).use { row ->
+                while (row.moveToNext()) {
+                    noteCandidates += Triple(row.getString(0), row.getInt(1) != 0, row.getInt(2) != 0)
                 }
             }
+            for ((noteId, inMarkdown, inBase) in noteCandidates) {
+                val matched = (inMarkdown && key in SyncV2BodyRepository.assetKeys(
+                    readChunkedText(db, "notes", "noteId", noteId, "markdown")
+                )) || (inBase && key in SyncV2BodyRepository.assetKeys(
+                    readChunkedText(db, "notes", "noteId", noteId, "baseMarkdown")
+                ))
+                if (matched) add("note:$noteId")
+            }
+
+            val conflictCandidates = mutableListOf<Pair<String, BooleanArray>>()
             db.query("""
-                SELECT c.conflictId,c.baseMarkdown,c.localMarkdown,c.remoteMarkdown
+                SELECT c.conflictId, instr(c.baseMarkdown,?)>0, instr(c.localMarkdown,?)>0, instr(c.remoteMarkdown,?)>0
                     FROM note_conflicts c JOIN notes n ON n.noteId=c.noteId WHERE n.deleted=0
                     AND (instr(c.baseMarkdown,?)>0 OR instr(c.localMarkdown,?)>0 OR instr(c.remoteMarkdown,?)>0)
                     ORDER BY c.conflictId
-            """, arrayOf(needle, needle, needle)).use { row ->
-                while (row.moveToNext()) if ((1..3).any { key in SyncV2BodyRepository.assetKeys(row.getString(it)) }) {
-                    add("conflict:" + row.getString(0))
+            """, arrayOf(needle, needle, needle, needle, needle, needle)).use { row ->
+                while (row.moveToNext()) {
+                    conflictCandidates += row.getString(0) to booleanArrayOf(
+                        row.getInt(1) != 0,
+                        row.getInt(2) != 0,
+                        row.getInt(3) != 0
+                    )
                 }
             }
+            val conflictColumns = arrayOf("baseMarkdown", "localMarkdown", "remoteMarkdown")
+            for ((conflictId, flags) in conflictCandidates) {
+                val matched = (0..2).any { idx ->
+                    flags[idx] && key in SyncV2BodyRepository.assetKeys(
+                        readChunkedText(db, "note_conflicts", "conflictId", conflictId, conflictColumns[idx])
+                    )
+                }
+                if (matched) add("conflict:$conflictId")
+            }
         }
+    }
+
+    internal fun readChunkedText(
+        db: SupportSQLiteDatabase,
+        table: String,
+        idColumn: String,
+        idValue: String,
+        textColumn: String
+    ): String {
+        val bytes = java.io.ByteArrayOutputStream()
+        while (true) {
+            val offset = bytes.size() + 1
+            val part = db.query(
+                "SELECT substr(CAST(COALESCE($textColumn, '') AS BLOB), ?, 65536) FROM $table WHERE $idColumn=?",
+                arrayOf<Any>(offset, idValue)
+            ).use { cursor ->
+                if (!cursor.moveToFirst() || cursor.isNull(0)) ByteArray(0) else (cursor.getBlob(0) ?: ByteArray(0))
+            }
+            check(bytes.size() + part.size <= 16 * 1024 * 1024) { "备忘录超过同步大小限制" }
+            bytes.write(part)
+            if (part.size < 65536) break
+        }
+        return bytes.toString(Charsets.UTF_8.name())
     }
 
     fun winnerAllows(db: SupportSQLiteDatabase, key: String, winner: BookPackageFiles.Revision): Boolean {

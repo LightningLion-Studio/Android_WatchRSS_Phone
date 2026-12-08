@@ -102,6 +102,9 @@ class NoteRepository(
     }
 
     suspend fun importMarkdown(markdownFile: String, fallbackTitle: String? = null): NoteEntity {
+        require(markdownFile.toByteArray(Charsets.UTF_8).size <= MAX_IMPORT_MARKDOWN_BYTES) {
+            "Markdown 文件过大（最大支持 4 MB）"
+        }
         val imported = MarkdownNoteCodec.parse(markdownFile)
         return save(
             noteId = imported.noteId,

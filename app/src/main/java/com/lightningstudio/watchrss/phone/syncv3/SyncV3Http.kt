@@ -277,7 +277,17 @@ internal class SyncV3Http(
             }
             out.toByteArray()
         } ?: throw SyncV3Error("client_response_invalid")
-        return JSONObject(Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString())
+        if (bytes.isEmpty()) throw SyncV3Error("client_response_invalid")
+        val text = try {
+            Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+        } catch (error: java.nio.charset.CharacterCodingException) {
+            throw SyncV3Error("client_response_invalid", error)
+        }
+        return try {
+            JSONObject(text)
+        } catch (error: org.json.JSONException) {
+            throw SyncV3Error("client_response_invalid", error)
+        }
     }
     private suspend fun get(path: String, query: Map<String, String> = emptyMap(), library: String? = null) =
         call(request(path, query, library), ::readJson)

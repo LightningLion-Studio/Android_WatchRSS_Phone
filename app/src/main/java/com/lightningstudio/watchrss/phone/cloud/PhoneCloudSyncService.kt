@@ -1904,6 +1904,11 @@ class PhoneCloudSyncService(
                 } catch (_: CancellationException) {
                     currentCoroutineContext().ensureActive()
                     null
+                } catch (error: com.lightningstudio.watchrss.phone.syncv3.SyncV3Error) {
+                    if (error.code == "client_response_invalid" || error.code == "client_response_limit") {
+                        throw java.io.IOException(error.code, error)
+                    }
+                    null
                 } catch (_: IllegalStateException) {
                     null
                 }

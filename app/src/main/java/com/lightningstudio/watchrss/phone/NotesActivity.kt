@@ -87,9 +87,11 @@ import com.lightningstudio.watchrss.phone.ui.PREDICTIVE_BACK_CANCEL_ANIMATION_MS
 import com.lightningstudio.watchrss.phone.ui.reader.ProvideReaderPreset
 import com.lightningstudio.watchrss.phone.ui.theme.WatchRssPhoneTheme
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineScope
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -154,7 +156,18 @@ private fun NotesScreen(
     val transfer = remember(context, repository) { NoteImportExportService(context, repository) }
     val zipExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null) scope.launch {
-            context.contentResolver.openOutputStream(uri)?.use { it.write(transfer.exportZip()) }
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { output ->
+                        transfer.exportZipTo(output)
+                    } ?: error("无法写入 ZIP 文件")
+                }
+            }.onSuccess {
+                Toast.makeText(context, "已导出备忘录 ZIP", Toast.LENGTH_SHORT).show()
+            }.onFailure { throwable ->
+                if (throwable is CancellationException) throw throwable
+                Toast.makeText(context, "ZIP 导出失败：${throwable.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+            }
         }
     }
     val zipImport = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->

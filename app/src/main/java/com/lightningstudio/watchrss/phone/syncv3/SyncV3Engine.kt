@@ -740,6 +740,7 @@ internal class SyncV3Engine(
     private fun isBatchRetryable(error: Throwable): Boolean = when (error) {
         is CancellationException -> true
         is IOException -> true
+        is SyncV3Error -> error.code == "client_response_invalid"
         is SyncV3HttpError -> error.status >= 500 ||
             error.status in setOf(401, 402, 403, 404, 426, 429) ||
             error.code in setOf("library_changed", "device_revoked", "service_unavailable", "clock_skew_exceeded")

@@ -3243,13 +3243,14 @@ class PhoneCompanionRepository(
         val positionBytes = (byteLength.toDouble() * readingProgress.toDouble())
             .roundToLong()
             .coerceIn(0L, byteLength)
-        articleDao.updateReadingProgress(
+        if (positionBytes <= 0L) return this
+        val updatedRows = articleDao.migrateLegacyReadingPosition(
             articleId = articleId,
             progress = readingProgress,
             positionBytes = positionBytes,
-            positionContentHash = contentHash,
-            positionChangedAt = 0L
+            positionContentHash = contentHash
         )
+        if (updatedRows <= 0) return this
         recordArticleChange(articleId, "readingPositionMigration")
         return copy(
             readingPositionBytes = positionBytes,

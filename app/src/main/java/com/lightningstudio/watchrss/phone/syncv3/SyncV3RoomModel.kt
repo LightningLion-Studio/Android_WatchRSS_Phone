@@ -321,8 +321,11 @@ internal class SyncV3RoomModel(
         "SELECT contentHash FROM notes WHERE noteId=? AND deleted=0 AND contentHash IS NOT baseContentHash", id
     ).singleOrNull()?.getString("contentHash")
 
-    fun noteMarkdown(id: String): String =
-        db.v3Rows("SELECT markdown FROM notes WHERE noteId=?", id).single().getString("markdown")
+    fun noteMarkdown(id: String): String {
+        val exists = db.v3Rows("SELECT noteId FROM notes WHERE noteId=?", id)
+        if (exists.size != 1) throw NoSuchElementException("Note not found: $id")
+        return NoteAssetFiles.readChunkedText(db, "notes", "noteId", id, "markdown")
+    }
 
     private fun cursorProjection(
         id: String, source: String, prior: SyncV3Entity?, detached: List<JSONObject>
@@ -507,7 +510,7 @@ internal class SyncV3RoomModel(
                         fields.put("markdown", text).put("plainText", MarkdownNoteCodec.toPlainText(text))
                             .put("baseMarkdown", text).put("baseContentHash", hash).put("contentHash", hash)
                     } else {
-                        val existing = db.v3Rows("SELECT markdown,plainText,baseMarkdown,contentHash FROM notes WHERE noteId=?", id)
+                        val existing = db.v3Rows("SELECT contentHash FROM notes WHERE noteId=?", id)
                             .singleOrNull()
                         if (existing != null && existing.stringOrNull("contentHash") == hash) {
                             fields.put("baseContentHash", hash).put("contentHash", hash)
@@ -538,9 +541,9 @@ internal class SyncV3RoomModel(
         val hash = p.stringOrNull("contentSha256")
         val text = hash?.let { markdown[it] }
         if (hash != null && text != null) {
-            val existing = db.v3Rows("SELECT markdown,contentHash FROM notes WHERE noteId=?", id).singleOrNull()
+            val existing = db.v3Rows("SELECT length(markdown) AS markdownLength, contentHash FROM notes WHERE noteId=?", id).singleOrNull()
             if (existing != null) {
-                if (existing.optString("markdown").isEmpty() && existing.stringOrNull("contentHash") == hash) {
+                if (existing.optLong("markdownLength", 0L) == 0L && existing.stringOrNull("contentHash") == hash) {
                     db.execSQL(
                         "UPDATE notes SET markdown=?,plainText=?,baseMarkdown=?,baseContentHash=?,contentHash=? WHERE noteId=?",
                         arrayOf<Any>(text, MarkdownNoteCodec.toPlainText(text), text, hash, hash, id)

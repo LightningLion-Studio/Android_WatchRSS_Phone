@@ -41,8 +41,8 @@ interface NoteDao {
     """)
     fun observeNotes(): Flow<List<NoteEntity>>
 
-    @Query("SELECT * FROM notes WHERE noteId = :noteId LIMIT 1")
-    suspend fun note(noteId: String): NoteEntity?
+    @Transaction
+    suspend fun note(noteId: String): NoteEntity? = readSyncNote(noteId)
 
     @Query("SELECT noteId FROM notes WHERE deleted = 0 AND (title LIKE '%' || :query || '%' OR plainText LIKE '%' || :query || '%') ORDER BY pinned DESC, updatedAt DESC")
     suspend fun searchIds(query: String): List<String>
@@ -50,8 +50,11 @@ interface NoteDao {
     @Transaction
     suspend fun search(query:String):List<NoteEntity> = searchIds(query).mapNotNull { readSyncNote(it) }
 
-    @Query("SELECT * FROM notes")
-    suspend fun allNotes(): List<NoteEntity>
+    @Query("SELECT noteId FROM notes")
+    suspend fun allNoteIds(): List<String>
+
+    @Transaction
+    suspend fun allNotes(): List<NoteEntity> = allNoteIds().mapNotNull { readSyncNote(it) }
 
     @Query("""
         SELECT noteId, folderId, title, '' AS markdown, '' AS plainText, contentHash,
@@ -68,10 +71,10 @@ interface NoteDao {
     suspend fun syncNoteHeader(id: String): NoteEntity?
 
     @Query("""
-        SELECT substr(CAST(CASE :field WHEN 0 THEN markdown WHEN 1 THEN baseMarkdown ELSE plainText END AS BLOB),
+        SELECT substr(CAST(COALESCE(CASE :field WHEN 0 THEN markdown WHEN 1 THEN baseMarkdown ELSE plainText END, '') AS BLOB),
             :offset, 65536) FROM notes WHERE noteId = :id
     """)
-    suspend fun syncNoteBytes(id: String, field: Int, offset: Int): ByteArray
+    suspend fun syncNoteBytes(id: String, field: Int, offset: Int): ByteArray?
 
     @Transaction
     suspend fun readSyncNote(id: String): NoteEntity? {
@@ -109,11 +112,24 @@ interface NoteDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun upsertConflicts(items: List<NoteConflictEntity>)
 
-    @Query("SELECT * FROM note_conflicts WHERE noteId = :noteId")
-    suspend fun conflictsFor(noteId: String): List<NoteConflictEntity>
+    @Transaction
+    suspend fun conflictsFor(noteId: String): List<NoteConflictEntity> = readConflicts(noteId)
 
-    @Query("SELECT * FROM note_conflicts")
-    suspend fun allConflicts(): List<NoteConflictEntity>
+    @Query("""
+        SELECT conflictId,noteId,'' AS baseMarkdown,'' AS localMarkdown,'' AS remoteMarkdown,
+            remoteDeviceId,createdAt,resolvedAt FROM note_conflicts
+    """)
+    suspend fun allConflictHeaders(): List<NoteConflictEntity>
+
+    @Transaction
+    suspend fun allConflicts(): List<NoteConflictEntity> =
+        allConflictHeaders().map { header ->
+            header.copy(
+                baseMarkdown = readNoteText { conflictBytes(header.conflictId, 0, it) },
+                localMarkdown = readNoteText { conflictBytes(header.conflictId, 1, it) },
+                remoteMarkdown = readNoteText { conflictBytes(header.conflictId, 2, it) }
+            )
+        }
 
     @Query("""
         SELECT conflictId,noteId,'' AS baseMarkdown,'' AS localMarkdown,'' AS remoteMarkdown,
@@ -122,10 +138,10 @@ interface NoteDao {
     suspend fun conflictHeaders(noteId: String): List<NoteConflictEntity>
 
     @Query("""
-        SELECT substr(CAST(CASE :field WHEN 0 THEN baseMarkdown WHEN 1 THEN localMarkdown ELSE remoteMarkdown END AS BLOB),
+        SELECT substr(CAST(COALESCE(CASE :field WHEN 0 THEN baseMarkdown WHEN 1 THEN localMarkdown ELSE remoteMarkdown END, '') AS BLOB),
             :offset, 65536) FROM note_conflicts WHERE conflictId = :id
     """)
-    suspend fun conflictBytes(id: String, field: Int, offset: Int): ByteArray
+    suspend fun conflictBytes(id: String, field: Int, offset: Int): ByteArray?
 
     @Transaction
     suspend fun readConflicts(noteId: String): List<NoteConflictEntity> =
@@ -263,10 +279,10 @@ interface NoteDao {
 }
 
 
-private suspend fun readNoteText(readPart: suspend (Int) -> ByteArray): String {
+private suspend fun readNoteText(readPart: suspend (Int) -> ByteArray?): String {
     val bytes = java.io.ByteArrayOutputStream()
     do {
-        val part = readPart(bytes.size() + 1)
+        val part = readPart(bytes.size() + 1) ?: ByteArray(0)
         check(bytes.size() + part.size <= 16 * 1024 * 1024) { "备忘录超过同步大小限制" }
         bytes.write(part)
     } while (part.size == 65536)

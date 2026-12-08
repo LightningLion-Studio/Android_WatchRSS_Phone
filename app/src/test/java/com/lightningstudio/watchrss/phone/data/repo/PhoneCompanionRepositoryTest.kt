@@ -3037,6 +3037,30 @@ class PhoneCompanionRepositoryTest {
             }
         }
 
+        override suspend fun migrateLegacyReadingPosition(
+            articleId: String,
+            progress: Float,
+            positionBytes: Long,
+            positionContentHash: String
+        ): Int {
+            var updated = 0
+            items = items.map { article ->
+                if (article.articleId == articleId && article.readingPositionBytes <= 0L && positionBytes > 0L) {
+                    updated++
+                    article.copy(
+                        readingProgress = progress,
+                        readingPositionBytes = positionBytes,
+                        readingPositionContentHash = positionContentHash,
+                        readingPositionChangedAt = 0L,
+                        isRead = if (progress > 0f) true else article.isRead
+                    )
+                } else {
+                    article
+                }
+            }
+            return updated
+        }
+
         override suspend fun upsert(article: PhoneArticleEntity) {
             upserts++
             items = items.filterNot { it.articleId == article.articleId } + article

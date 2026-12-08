@@ -231,6 +231,9 @@ class HomeActivity : ComponentActivity() {
                     onConfirmSharedFileImport = ::importSharedFile,
                     onDismissSharedImport = viewModel::dismissSharedImportPrompt,
                     onSyncLibrary = { ensureBluetoothPermissions(viewModel::syncLibraryByBluetooth) },
+                    onOpenQrScanner = {
+                        WatchPairingActivity.launchUniversalScanner(this@HomeActivity)
+                    },
                     onOpenProfile = {
                         startActivity(ProfileActivity.createIntent(this@HomeActivity))
                     },

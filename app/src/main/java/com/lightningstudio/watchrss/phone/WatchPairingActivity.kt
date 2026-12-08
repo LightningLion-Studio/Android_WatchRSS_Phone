@@ -56,6 +56,8 @@ import com.lightningstudio.watchrss.phone.connection.bluetooth.WatchQrNotOpenedR
 import com.lightningstudio.watchrss.phone.connection.bluetooth.WatchQrRequest
 import com.lightningstudio.watchrss.phone.pairing.PairingCameraPermission
 import com.lightningstudio.watchrss.phone.pairing.PairingQrAnalyzer
+import com.lightningstudio.watchrss.phone.pairing.UniversalQrScanRoute
+import com.lightningstudio.watchrss.phone.pairing.UniversalQrScanRouter
 import com.lightningstudio.watchrss.phone.pairing.WatchPairingState
 import com.lightningstudio.watchrss.phone.pairing.WatchPairingViewModel
 import com.lightningstudio.watchrss.phone.ui.theme.WatchRssPhoneTheme
@@ -75,11 +77,13 @@ class WatchPairingActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val universalScannerMode = intent?.getStringExtra(EXTRA_ENTRY_MODE) == ENTRY_MODE_UNIVERSAL_SCANNER
         setContent {
             WatchRssPhoneTheme {
                 // This page also serves account-only binding. Cloud eligibility is checked during preparation.
                 WatchPairingScreen(
                     viewModel = viewModel,
+                    universalScannerMode = universalScannerMode,
                     onClose = { viewModel.cancel(); finish() },
                     onOpenCloudSync = { startActivity(AccountActivity.createIntent(this, section = AccountSection.CLOUD_SYNC, returnWhenCloudReady = true)) }
                 )
@@ -98,31 +102,54 @@ class WatchPairingActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val EXTRA_ENTRY_MODE = "entry_mode"
+        private const val ENTRY_MODE_WATCH_PAIRING = "watch_pairing"
+        private const val ENTRY_MODE_UNIVERSAL_SCANNER = "universal_scanner"
+
         fun createIntent(context: Context): Intent = Intent(context, WatchPairingActivity::class.java)
+            .putExtra(EXTRA_ENTRY_MODE, ENTRY_MODE_WATCH_PAIRING)
+
+        fun createUniversalScannerIntent(context: Context): Intent = Intent(context, WatchPairingActivity::class.java)
+            .putExtra(EXTRA_ENTRY_MODE, ENTRY_MODE_UNIVERSAL_SCANNER)
 
         internal fun launch(context: Context) {
+            launchIntent(context, createIntent(context), "无法打开扫码绑定页面，请重试")
+        }
+
+        internal fun launchUniversalScanner(context: Context) {
+            launchIntent(context, createUniversalScannerIntent(context), "无法打开扫一扫页面，请重试")
+        }
+
+        private fun launchIntent(context: Context, intent: Intent, failureMessage: String) {
             try {
-                context.startActivity(createIntent(context))
+                context.startActivity(intent)
             } catch (error: ActivityNotFoundException) {
-                reportLaunchFailure(context, error)
+                reportLaunchFailure(context, error, failureMessage)
             } catch (error: SecurityException) {
-                reportLaunchFailure(context, error)
+                reportLaunchFailure(context, error, failureMessage)
             }
         }
 
-        private fun reportLaunchFailure(context: Context, error: Exception) {
+        private fun reportLaunchFailure(context: Context, error: Exception, failureMessage: String) {
             Log.w(PAIRING_TAG, "Cannot launch pairing: ${error.javaClass.simpleName}")
-            Toast.makeText(context, "无法打开扫码绑定页面，请重试", Toast.LENGTH_LONG).show()
+            Toast.makeText(context, failureMessage, Toast.LENGTH_LONG).show()
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun WatchPairingScreen(viewModel: WatchPairingViewModel, onClose: () -> Unit, onOpenCloudSync: () -> Unit) {
+private fun WatchPairingScreen(
+    viewModel: WatchPairingViewModel,
+    universalScannerMode: Boolean,
+    onClose: () -> Unit,
+    onOpenCloudSync: () -> Unit
+) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val watchQr by viewModel.watchQrRequest.collectAsStateWithLifecycle()
     val confirmation by viewModel.confirmation.collectAsStateWithLifecycle()
+    var unsupportedQrMessage by remember { mutableStateOf<String?>(null) }
+    var resumeScanAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     val context = LocalContext.current
     val granted = { ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED }
     val activity = context as? ComponentActivity
@@ -142,6 +169,12 @@ private fun WatchPairingScreen(viewModel: WatchPairingViewModel, onClose: () -> 
     LaunchedEffect(permission) {
         if (permission == PairingCameraPermission.REQUEST_REQUIRED) requestCameraPermission()
     }
+    LaunchedEffect(state) {
+        if (state !is WatchPairingState.Scanning) {
+            unsupportedQrMessage = null
+            resumeScanAction = null
+        }
+    }
     // Returning from system settings re-checks the permission instead of asking again.
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         val permission = (state as? WatchPairingState.Scanning)?.permission
@@ -151,11 +184,25 @@ private fun WatchPairingScreen(viewModel: WatchPairingViewModel, onClose: () -> 
         if (state is WatchPairingState.NeedsKey) viewModel.retry()
     }
     BackHandler(onBack = onClose)
-    // Opening this page already asks the watch to show its code; the model ignores repeats on recreation.
-    LaunchedEffect(Unit) { viewModel.onPageEntered() }
+    // Direct pairing asks the watch to show its code on entry; universal scanner starts scanning directly.
+    LaunchedEffect(Unit) {
+        if (universalScannerMode) {
+            if (state is WatchPairingState.Idle) viewModel.startScan(granted())
+        } else {
+            viewModel.onPageEntered()
+        }
+    }
+
+    val topBarTitle = if (universalScannerMode && (
+            state is WatchPairingState.Idle ||
+            state is WatchPairingState.PreparingCloud ||
+            state is WatchPairingState.NeedsKey ||
+            state is WatchPairingState.Scanning
+        )
+    ) "扫一扫" else "扫码绑定手表"
 
     Scaffold(topBar = {
-        TopAppBar(title = { Text("扫码绑定手表") }, navigationIcon = {
+        TopAppBar(title = { Text(topBarTitle) }, navigationIcon = {
             IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回") }
         })
     }) { padding ->
@@ -165,9 +212,14 @@ private fun WatchPairingScreen(viewModel: WatchPairingViewModel, onClose: () -> 
         ) {
             when (val current = state) {
                 WatchPairingState.Idle -> {
-                    Lead("扫描手表上的二维码")
-                    WatchQrStatus(watchQr, onAgain = { viewModel.requestWatchQrAgain() })
-                    Muted("绑定后，手表会登录当前账号。两台设备会显示同一组 8 位数字供你核对。")
+                    if (universalScannerMode) {
+                        Lead("扫描二维码")
+                        Muted("当前支持扫描手表配对码")
+                    } else {
+                        Lead("扫描手表上的二维码")
+                        WatchQrStatus(watchQr, onAgain = { viewModel.requestWatchQrAgain() })
+                        Muted("绑定后，手表会登录当前账号。两台设备会显示同一组 8 位数字供你核对。")
+                    }
                     Button(onClick = { viewModel.startScan(granted()) }, modifier = Modifier.fillMaxWidth()) { Text("开始扫码") }
                 }
                 WatchPairingState.PreparingCloud -> Progress("正在检查这台手机的云同步…")
@@ -179,9 +231,20 @@ private fun WatchPairingScreen(viewModel: WatchPairingViewModel, onClose: () -> 
                 }
                 is WatchPairingState.Scanning -> when (current.permission) {
                     PairingCameraPermission.GRANTED -> {
-                        PairingCamera(viewModel)
-                        WatchQrStatus(watchQr, onAgain = { viewModel.requestWatchQrAgain() })
-                        Muted("双指缩放取景，点按画面对焦。二维码只在当前配对页面有效，请勿分享。")
+                        PairingCamera(
+                            viewModel = viewModel,
+                            onUnsupportedQr = { route, resumeScan ->
+                                unsupportedQrMessage = route.message
+                                resumeScanAction = resumeScan
+                            }
+                        )
+                        if (universalScannerMode) {
+                            Muted("当前支持扫描手表配对码")
+                            Muted("双指缩放取景，点按画面对焦。")
+                        } else {
+                            WatchQrStatus(watchQr, onAgain = { viewModel.requestWatchQrAgain() })
+                            Muted("双指缩放取景，点按画面对焦。二维码只在当前配对页面有效，请勿分享。")
+                        }
                     }
                     PairingCameraPermission.DENIED -> {
                         Lead("需要相机权限才能扫码")
@@ -240,17 +303,47 @@ private fun WatchPairingScreen(viewModel: WatchPairingViewModel, onClose: () -> 
                     OutlinedButton(onClick = onClose, modifier = Modifier.fillMaxWidth()) { Text("关闭") }
                 }
             }
+            unsupportedQrMessage?.let { message ->
+                AlertDialog(
+                    onDismissRequest = {
+                        unsupportedQrMessage = null
+                        resumeScanAction?.invoke()
+                        resumeScanAction = null
+                    },
+                    title = { Text("暂不支持此二维码") },
+                    text = { Text(message) },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            unsupportedQrMessage = null
+                            resumeScanAction?.invoke()
+                            resumeScanAction = null
+                        }) { Text("继续扫码") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = {
+                            unsupportedQrMessage = null
+                            resumeScanAction = null
+                            onClose()
+                        }) { Text("关闭") }
+                    }
+                )
+            }
         }
     }
 }
 
 /** Preview plus analyzer, bound only while this composable is on screen. Pinch zooms, a tap focuses. */
 @Composable
-private fun PairingCamera(viewModel: WatchPairingViewModel) {
+private fun PairingCamera(
+    viewModel: WatchPairingViewModel,
+    onUnsupportedQr: (UniversalQrScanRoute.Unsupported, resumeScan: () -> Unit) -> Unit
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val previewView = remember { PreviewView(context).apply { scaleType = PreviewView.ScaleType.FILL_CENTER } }
     var camera by remember { mutableStateOf<Camera?>(null) }
+    val latestOnUnsupportedQr by rememberUpdatedState(onUnsupportedQr)
+    val qrRouter = remember { UniversalQrScanRouter() }
     DisposableEffect(lifecycleOwner) {
         val analysisExecutor = Executors.newSingleThreadExecutor()
         val mainExecutor = ContextCompat.getMainExecutor(context)
@@ -270,7 +363,16 @@ private fun PairingCamera(viewModel: WatchPairingViewModel) {
                         val provider = providerFuture.get()
                         val preview = Preview.Builder().build().also { it.surfaceProvider = previewView.surfaceProvider }
                         // Each binding owns its analyzer and ignores frames from earlier sessions.
-                        val analysis = PairingQrAnalyzer.imageAnalysis(analysisExecutor, mainExecutor, viewModel.qrCallback())
+                        lateinit var analyzer: PairingQrAnalyzer
+                        val qrCallback = viewModel.universalQrCallback(qrRouter) { unsupported ->
+                            if (!disposed) {
+                                latestOnUnsupportedQr(unsupported) {
+                                    if (!disposed) analyzer.reset()
+                                }
+                            }
+                        }
+                        analyzer = PairingQrAnalyzer(mainExecutor, qrCallback)
+                        val analysis = PairingQrAnalyzer.imageAnalysis(analysisExecutor, analyzer)
                         unbind = { provider.unbind(preview, analysis) }
                         camera = provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
                     } catch (error: Exception) {

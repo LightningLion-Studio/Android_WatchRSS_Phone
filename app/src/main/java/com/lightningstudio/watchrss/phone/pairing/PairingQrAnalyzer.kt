@@ -39,6 +39,9 @@ class PairingQrAnalyzer internal constructor(
             return { image -> reader.read(image).firstOrNull { it.error == null }?.text?.takeIf { it.isNotBlank() } }
         }
         fun imageAnalysis(analysisExecutor: Executor, resultExecutor: Executor, onDecoded: (String) -> Unit): ImageAnalysis =
+            imageAnalysis(analysisExecutor, PairingQrAnalyzer(resultExecutor, onDecoded))
+
+        fun imageAnalysis(analysisExecutor: Executor, analyzer: PairingQrAnalyzer): ImageAnalysis =
             ImageAnalysis.Builder()
                 .setResolutionSelector(ResolutionSelector.Builder()
                     .setAspectRatioStrategy(AspectRatioStrategy(AspectRatio.RATIO_4_3, AspectRatioStrategy.FALLBACK_RULE_AUTO))
@@ -48,6 +51,6 @@ class PairingQrAnalyzer internal constructor(
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 // CameraX manages continuous-picture AF and restores it after tap focus.
                 // Do not pin Camera2 AF_MODE: that would override the UI's FocusMeteringAction.
-                .build().also { it.setAnalyzer(analysisExecutor, PairingQrAnalyzer(resultExecutor, onDecoded)) }
+                .build().also { it.setAnalyzer(analysisExecutor, analyzer) }
     }
 }

@@ -69,6 +69,7 @@ import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.RssFeed
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sync
@@ -349,6 +350,7 @@ fun MainScreen(
     onReplacePhoneWithWatch: () -> Unit,
     onClearPhoneLibrary: () -> Unit,
     onClearWatchLibrary: () -> Unit,
+    onOpenQrScanner: () -> Unit = {},
     onOpenProfile: () -> Unit,
     onOpenNotes: () -> Unit,
     storageUsedBytes: Long,
@@ -1199,6 +1201,7 @@ fun MainScreen(
                 onOpenChannelSettings = {
                     selectedSource?.let { channelSettingsSourceUrl = it.url }
                 },
+                onOpenQrScanner = onOpenQrScanner,
                 onOpenProfile = onOpenProfile,
                 modifier = modifier
             )
@@ -1306,6 +1309,7 @@ fun MainScreen(
                                     onReplacePhoneWithWatch = onReplacePhoneWithWatch,
                                     onClearPhoneLibrary = onClearPhoneLibrary,
                                     onClearWatchLibrary = onClearWatchLibrary,
+                                    onOpenQrScanner = onOpenQrScanner,
                                     onOpenProfile = onOpenProfile,
                                     onOpenNotes = onOpenNotes,
                                     storageUsedBytes = storageUsedBytes,
@@ -1426,6 +1430,7 @@ fun MainScreen(
                                 onReplacePhoneWithWatch = onReplacePhoneWithWatch,
                                 onClearPhoneLibrary = onClearPhoneLibrary,
                                 onClearWatchLibrary = onClearWatchLibrary,
+                                onOpenQrScanner = onOpenQrScanner,
                                 onOpenProfile = onOpenProfile,
                                 onOpenNotes = onOpenNotes,
                                 storageUsedBytes = storageUsedBytes,
@@ -1491,6 +1496,7 @@ fun MainScreen(
                                 onReplacePhoneWithWatch = onReplacePhoneWithWatch,
                                 onClearPhoneLibrary = onClearPhoneLibrary,
                                 onClearWatchLibrary = onClearWatchLibrary,
+                                onOpenQrScanner = onOpenQrScanner,
                                 onOpenProfile = onOpenProfile,
                                 onOpenNotes = onOpenNotes,
                                 storageUsedBytes = storageUsedBytes,
@@ -2689,6 +2695,7 @@ private fun MainTopBar(
     onRefreshAllRssSources: () -> Unit,
     onRefreshSelectedSource: () -> Unit,
     onOpenChannelSettings: () -> Unit,
+    onOpenQrScanner: () -> Unit,
     onOpenProfile: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -2773,6 +2780,15 @@ private fun MainTopBar(
         actions = {
             when (page) {
                 MainPage.DASHBOARD -> {
+                    IconButton(
+                        onClick = onOpenQrScanner,
+                        modifier = Modifier.testTag("topbar_qr_scanner")
+                    ) {
+                        Icon(
+                            Icons.Default.QrCodeScanner,
+                            contentDescription = "扫一扫"
+                        )
+                    }
                     IconButton(
                         onClick = onOpenProfile,
                         modifier = Modifier.testTag("topbar_profile")
@@ -2999,6 +3015,7 @@ private fun DashboardPage(
     onReplacePhoneWithWatch: () -> Unit,
     onClearPhoneLibrary: () -> Unit,
     onClearWatchLibrary: () -> Unit,
+    onOpenQrScanner: () -> Unit = {},
     onOpenProfile: () -> Unit,
     onOpenNotes: () -> Unit,
     storageUsedBytes: Long,
@@ -3028,6 +3045,7 @@ private fun DashboardPage(
                 onRefreshAllRssSources = {},
                 onRefreshSelectedSource = {},
                 onOpenChannelSettings = {},
+                onOpenQrScanner = onOpenQrScanner,
                 onOpenProfile = onOpenProfile,
                 modifier = Modifier.fillMaxWidth()
             )

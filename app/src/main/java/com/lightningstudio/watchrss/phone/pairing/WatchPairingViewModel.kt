@@ -187,6 +187,38 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
         val ticket=generation.get()
         return { raw -> if(generation.get()==ticket)onQrDecoded(raw) }
     }
+    /** Capture once per camera binding and route decoded QR text through [router]. */
+    fun universalQrCallback(
+        router: UniversalQrScanRouter = UniversalQrScanRouter(now = now),
+        onUnsupported: (UniversalQrScanRoute.Unsupported) -> Unit
+    ): (String) -> Unit {
+        val ticket = generation.get()
+        return { raw ->
+            if (generation.get() == ticket &&
+                (state.value as? WatchPairingState.Scanning)?.permission == PairingCameraPermission.GRANTED
+            ) {
+                when (val route = router.route(raw)) {
+                    is UniversalQrScanRoute.WatchPairing -> onPairingQrDecoded(route.qr)
+                    is UniversalQrScanRoute.Unsupported -> onUnsupported(route)
+                }
+            }
+        }
+    }
+    fun onPairingQrDecoded(descriptor: WatchPairingQr) {
+        if ((state.value as? WatchPairingState.Scanning)?.permission != PairingCameraPermission.GRANTED) {
+            descriptor.destroy()
+            return
+        }
+        launchWork { ticket ->
+            if (state.value !is WatchPairingState.Scanning) {
+                descriptor.destroy()
+                return@launchWork
+            }
+            qr = descriptor
+            channel = ports.openChannel(descriptor, requireNotNull(owner))
+            connectAndPrepare(ticket)
+        }
+    }
     fun onQrDecoded(raw:String) {
         if((state.value as? WatchPairingState.Scanning)?.permission!=PairingCameraPermission.GRANTED)return
         launchWork { ticket ->

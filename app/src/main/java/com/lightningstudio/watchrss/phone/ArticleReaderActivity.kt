@@ -393,7 +393,8 @@ internal fun ArticleReaderScreen(
         if (!shouldBuildContentNodes) {
             value = ArticleContentNodesSnapshot(
                 key = contentNodesKey,
-                nodes = emptyList()
+                nodes = emptyList(),
+                readingUnits = ArticleReadingUnitTable.EMPTY
             )
             return@produceState
         }
@@ -402,8 +403,8 @@ internal fun ArticleReaderScreen(
             return@produceState
         }
         value = null
-        val nodes = withContext(Dispatchers.Default) {
-            if (!safeArticle.contentHtml.isNullOrBlank()) {
+        val snapshot = withContext(Dispatchers.Default) {
+            val nodes = if (!safeArticle.contentHtml.isNullOrBlank()) {
                 parseArticleContent(safeArticle.contentHtml ?: "")
             } else {
                 buildPlainArticleNodes(
@@ -412,20 +413,29 @@ internal fun ArticleReaderScreen(
                         .ifBlank { safeArticle.url }
                 )
             }
+            ArticleContentNodesSnapshot(
+                key = contentNodesKey,
+                nodes = nodes,
+                readingUnits = ArticleReadingUnitTable.from(nodes)
+            )
         }
-        val snapshot = ArticleContentNodesSnapshot(
-            key = contentNodesKey,
-            nodes = nodes
-        )
         contentNodesCache?.set(contentNodesKey, snapshot)
         value = snapshot
     }
+    val currentContentSnapshot = if (shouldBuildContentNodes) {
+        contentNodesSnapshot?.takeIf { it.key == contentNodesKey }
+    } else {
+        null
+    }
     val currentContentNodes = if (shouldBuildContentNodes) {
-        contentNodesSnapshot
-            ?.takeIf { it.key == contentNodesKey }
-            ?.nodes
+        currentContentSnapshot?.nodes
     } else {
         emptyList()
+    }
+    val contentReadingUnits = if (shouldBuildContentNodes) {
+        currentContentSnapshot?.readingUnits ?: ArticleReadingUnitTable.EMPTY
+    } else {
+        ArticleReadingUnitTable.EMPTY
     }
     val contentNodesReady = !shouldBuildContentNodes || currentContentNodes != null
     val contentNodes = currentContentNodes.orEmpty()
@@ -686,6 +696,7 @@ internal fun ArticleReaderScreen(
             } ?: calculateArticleReadingProgressFromLayout(
                 listState = listState,
                 nodes = contentNodes,
+                readingUnits = contentReadingUnits,
                 textLayouts = textLayouts,
                 anchorOffsetPx = readerProgressAnchorOffsetPx
             )
@@ -755,7 +766,8 @@ internal fun ArticleReaderScreen(
             }
             val restoreTarget = articleRestoreTarget(
                 progress = progress,
-                nodes = contentNodes
+                nodes = contentNodes,
+                readingUnits = contentReadingUnits
             )
             if (restoreTarget == null) {
                 listState.scrollToItem(
@@ -2713,9 +2725,58 @@ internal data class ArticleContentNodesKey(
     val url: String
 )
 
+internal class ArticleReadingUnitTable(
+    val unitCounts: IntArray,
+    val prefixSums: IntArray
+) {
+    val totalUnits: Int get() = prefixSums.lastOrNull() ?: 0
+
+    fun unitsBefore(nodeIndex: Int): Int {
+        if (prefixSums.isEmpty()) return 0
+        return prefixSums[nodeIndex.coerceIn(0, prefixSums.lastIndex)]
+    }
+
+    fun unitsAt(nodeIndex: Int): Int = unitCounts.getOrElse(nodeIndex) { 0 }
+
+    fun findNodeForUnit(targetUnit: Int): Pair<Int, Int>? {
+        if (unitCounts.isEmpty() || totalUnits <= 0) return null
+        val clamped = targetUnit.coerceIn(0, totalUnits - 1)
+        var low = 0
+        var high = unitCounts.lastIndex
+        while (low < high) {
+            val mid = (low + high) ushr 1
+            if (prefixSums[mid + 1] > clamped) {
+                high = mid
+            } else {
+                low = mid + 1
+            }
+        }
+        return if (unitCounts[low] > 0) low to (clamped - prefixSums[low]) else null
+    }
+
+    companion object {
+        val EMPTY = ArticleReadingUnitTable(IntArray(0), IntArray(1))
+
+        fun from(nodes: List<ArticleNode>): ArticleReadingUnitTable {
+            if (nodes.isEmpty()) return EMPTY
+            val counts = IntArray(nodes.size)
+            val prefixes = IntArray(nodes.size + 1)
+            var acc = 0
+            for (i in nodes.indices) {
+                val units = articleNodeReadingUnits(nodes[i])
+                counts[i] = units
+                acc += units
+                prefixes[i + 1] = acc
+            }
+            return ArticleReadingUnitTable(counts, prefixes)
+        }
+    }
+}
+
 internal data class ArticleContentNodesSnapshot(
     val key: ArticleContentNodesKey,
-    val nodes: List<ArticleNode>
+    val nodes: List<ArticleNode>,
+    val readingUnits: ArticleReadingUnitTable = ArticleReadingUnitTable.from(nodes)
 )
 
 internal sealed class ArticleNode {
@@ -2894,10 +2955,11 @@ private fun calculateImportedTextByteReadingProgressFromLayout(
 private fun calculateArticleReadingProgressFromLayout(
     listState: LazyListState,
     nodes: List<ArticleNode>,
+    readingUnits: ArticleReadingUnitTable,
     textLayouts: Map<Int, TextLayoutResult>,
     anchorOffsetPx: Int
 ): Float? {
-    val totalReadingUnits = nodes.sumOf(::articleNodeReadingUnits)
+    val totalReadingUnits = readingUnits.totalUnits
     if (totalReadingUnits <= 0) return null
     val layoutInfo = listState.layoutInfo
     if (layoutInfo.visibleItemsInfo.isNotEmpty() && !listState.canScrollForward) return 1f
@@ -2926,9 +2988,7 @@ private fun calculateArticleReadingProgressFromLayout(
         }
     } ?: return null
 
-    val unitsBeforeNode = nodes.asSequence()
-        .take(visibleNode.nodeIndex)
-        .sumOf(::articleNodeReadingUnits)
+    val unitsBeforeNode = readingUnits.unitsBefore(visibleNode.nodeIndex)
     val scrolledInItemPx = (normalizedAnchorOffsetPx - visibleNode.itemInfo.offset)
         .coerceIn(0, visibleNode.itemInfo.size.coerceAtLeast(0))
 
@@ -2950,7 +3010,7 @@ private fun calculateArticleReadingProgressFromLayout(
             unitsBeforeNode + utf8ByteCountBeforeCharOffset(visibleNode.text, charOffset)
         }
         is VisibleArticleNodeWithLayout.Image -> {
-            val imageUnits = articleNodeReadingUnits(nodes.getOrNull(visibleNode.nodeIndex))
+            val imageUnits = readingUnits.unitsAt(visibleNode.nodeIndex)
             val itemSizePx = visibleNode.itemInfo.size.coerceAtLeast(1)
             val imageUnitOffset = (imageUnits.toDouble() * scrolledInItemPx.toDouble() / itemSizePx.toDouble())
                 .roundToInt()
@@ -2966,37 +3026,34 @@ private fun calculateArticleReadingProgressFromLayout(
 
 private fun articleRestoreTarget(
     progress: Float,
-    nodes: List<ArticleNode>
+    nodes: List<ArticleNode>,
+    readingUnits: ArticleReadingUnitTable = ArticleReadingUnitTable.from(nodes)
 ): ArticleRestoreTarget? {
-    val readingUnitCounts = nodes.map(::articleNodeReadingUnits)
-    val totalReadingUnits = readingUnitCounts.sum()
+    val totalReadingUnits = readingUnits.totalUnits
     if (totalReadingUnits <= 0) return null
     val targetUnit = (totalReadingUnits.toDouble() * progress.coerceIn(0f, 1f).toDouble())
         .roundToInt()
         .coerceIn(0, (totalReadingUnits - 1).coerceAtLeast(0))
-    var consumed = 0
-    readingUnitCounts.forEachIndexed { index, unitCount ->
-        if (unitCount <= 0) return@forEachIndexed
-        val next = consumed + unitCount
-        if (targetUnit < next) {
-            val node = nodes.getOrNull(index)
-            if (node is ArticleNode.Image) {
-                return ArticleRestoreTarget.Image(
-                    itemIndex = index,
-                    nodeIndex = index,
-                    offsetFraction = ((targetUnit - consumed).toFloat() / unitCount.toFloat())
-                        .coerceIn(0f, 1f)
-                )
-            }
-            return ArticleRestoreTarget.Text(
+    val found = readingUnits.findNodeForUnit(targetUnit)
+    if (found != null) {
+        val (index, offsetInNode) = found
+        val unitCount = readingUnits.unitsAt(index)
+        val node = nodes.getOrNull(index)
+        if (node is ArticleNode.Image) {
+            return ArticleRestoreTarget.Image(
                 itemIndex = index,
                 nodeIndex = index,
-                byteOffsetInNode = (targetUnit - consumed).coerceAtLeast(0)
+                offsetFraction = (offsetInNode.toFloat() / unitCount.coerceAtLeast(1).toFloat())
+                    .coerceIn(0f, 1f)
             )
         }
-        consumed = next
+        return ArticleRestoreTarget.Text(
+            itemIndex = index,
+            nodeIndex = index,
+            byteOffsetInNode = offsetInNode.coerceAtLeast(0)
+        )
     }
-    val lastReadableIndex = readingUnitCounts.indexOfLast { it > 0 }
+    val lastReadableIndex = readingUnits.unitCounts.indexOfLast { it > 0 }
     if (lastReadableIndex < 0) return null
     val lastNode = nodes.getOrNull(lastReadableIndex)
     return if (lastNode is ArticleNode.Image) {
@@ -3009,7 +3066,7 @@ private fun articleRestoreTarget(
         ArticleRestoreTarget.Text(
             itemIndex = lastReadableIndex,
             nodeIndex = lastReadableIndex,
-            byteOffsetInNode = (readingUnitCounts[lastReadableIndex] - 1).coerceAtLeast(0)
+            byteOffsetInNode = (readingUnits.unitsAt(lastReadableIndex) - 1).coerceAtLeast(0)
         )
     }
 }

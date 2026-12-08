@@ -43,6 +43,7 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
     var domainFastPath = false
     var resumeChunks=false
     var onApplied:(Int)->Unit={}
+    var onProgress:(Int)->Unit={}
     var trace:(String)->Unit={}
     fun enableReadingDelta(peer:String,exchange:suspend(JSONObject,(JSONObject)->Unit)->BluetoothSyncExchange):BookBluetoothSync {
         require(peer.isNotBlank());deltaPeer=peer;appliedExchange=exchange;return this
@@ -66,6 +67,14 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
     private suspend fun syncWindow(syncBooks:Boolean,syncReading:Boolean):Int {
         var applied=0
         var peerReadingDelta=true
+        var lastReportedPercent = -1
+        fun reportStageProgress(percent: Int) {
+            val clamped = percent.coerceIn(0, 100)
+            if (clamped > lastReportedPercent) {
+                lastReportedPercent = clamped
+                onProgress(clamped)
+            }
+        }
         if(syncBooks) {
         var started=System.nanoTime()
         val local=store.manifests()
@@ -96,15 +105,36 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
             catch(e:InvalidBookPackageException){reject(state.getString("bookId"),"book_manifest_invalid",e.reason)}
         }
         trace("manifest-merged:books=${remote.size}:applied=$metadataApplied:ms=${(System.nanoTime()-started)/1_000_000}")
+        reportStageProgress(5)
         started=System.nanoTime()
         val byId=local.associateBy{it.getString("bookId")}
         val missing=response.getJSONArray("missingBookIds")
-        for(i in 0 until missing.length()) {
-            val id=missing.optString(i);if(id in rejected)continue
-            val state=byId[id]
-            if(state==null || state.getBoolean("deleted") || !state.getBoolean("contentAvailable")){
-                reject(id,"book_manifest_invalid",when {state==null->"manifest_requested_unknown_book";state.getBoolean("deleted")->"manifest_requested_deleted_book";else->"manifest_requested_body_unavailable"});continue
+        val validUploadIds = mutableListOf<String>()
+        for (i in 0 until missing.length()) {
+            val id = missing.optString(i)
+            if (id in rejected) continue
+            val state = byId[id]
+            if (state == null || state.getBoolean("deleted") || !state.getBoolean("contentAvailable")) {
+                reject(id, "book_manifest_invalid", when {
+                    state == null -> "manifest_requested_unknown_book"
+                    state.getBoolean("deleted") -> "manifest_requested_deleted_book"
+                    else -> "manifest_requested_body_unavailable"
+                })
+                continue
             }
+            validUploadIds += id
+        }
+        val pullCandidates = remote.filter {
+            it.getString("bookId") !in rejected && !it.getBoolean("deleted") &&
+                it.opt("contentAvailable") == true && store.packageFile(it.getString("bookId")) == null
+        }
+        val uploadStart = 5
+        val uploadEnd = if (pullCandidates.isEmpty()) 90 else 48
+        val pullStart = if (validUploadIds.isEmpty()) 5 else 48
+        val pullEnd = 90
+        val uploadTotal = validUploadIds.size.coerceAtLeast(1)
+        for ((uploadIndex, id) in validUploadIds.withIndex()) {
+            val state = byId.getValue(id)
             val (file, packageHash) = requireNotNull(store.packageForSync(id))
             val count = ((file.length() + CHUNK - 1) / CHUNK).toInt()
             val size = file.length()
@@ -119,6 +149,12 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
                 List(missing.length()) { missing.getInt(it).also { index -> require(index in 0 until count) } }
                     .also { require(it.zipWithNext().all { (before,after) -> before < after }) }
             } else (0 until count).toList()
+            val bookStart = uploadStart + ((uploadEnd - uploadStart).toDouble() * uploadIndex / uploadTotal)
+            val bookEnd = uploadStart + ((uploadEnd - uploadStart).toDouble() * (uploadIndex + 1) / uploadTotal)
+            val alreadyPresent = (count - missingIndices.size).coerceAtLeast(0)
+            if (alreadyPresent > 0 && count > 0) {
+                reportStageProgress((bookStart + (bookEnd - bookStart) * alreadyPresent / count).toInt())
+            }
             RandomAccessFile(file,"r").use { input ->
                 for ((position,index) in missingIndices.withIndex()) {
                     input.seek(index.toLong() * CHUNK)
@@ -131,15 +167,21 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
                     require(ack.getString("phase")=="body"&&ack.getBoolean("received"))
                     if(position==missingIndices.lastIndex)require(ack.getBoolean("complete"))
                     currentCoroutineContext()[LibrarySyncRecovery]?.confirmedProgress("sendBookChunk", "$id|$packageHash|$index")
+                    val completedChunks = alreadyPresent + position + 1
+                    val fraction = if (count <= 0) 1.0 else completedChunks.toDouble() / count.toDouble()
+                    reportStageProgress((bookStart + (bookEnd - bookStart) * fraction).toInt())
                 }
             }
         }
         staging.mkdirs()
-        for(state in remote.filter{it.getString("bookId") !in rejected && !it.getBoolean("deleted") && it.opt("contentAvailable")==true}) {
+        val pullTotal = pullCandidates.size.coerceAtLeast(1)
+        for((pullIndex, state) in pullCandidates.withIndex()) {
             val id=state.getString("bookId");if(store.packageFile(id)!=null)continue
             val fingerprint = state.getString("fingerprint")
             var tmp: File? = null
             var deleteAfter = !resumeChunks
+            val bookStart = pullStart + ((pullEnd - pullStart).toDouble() * pullIndex / pullTotal)
+            val bookEnd = pullStart + ((pullEnd - pullStart).toDouble() * (pullIndex + 1) / pullTotal)
             try {
                 val info = if (resumeChunks) send(request("packageInfo").put("bookId",id).put("fingerprint",fingerprint))
                     else send(request("pull").put("bookId",id).put("chunkIndex",0))
@@ -162,6 +204,9 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
                     out.setLength(prefix)
                     out.seek(prefix)
                     val first = if (prefix==expectedSize) count else (prefix/CHUNK).toInt()
+                    if (first > 0 && count > 0) {
+                        reportStageProgress((bookStart + (bookEnd - bookStart) * first / count).toInt())
+                    }
                     for (index in first until count) {
                         val chunk = if (!resumeChunks && index==0) info else
                             send(request("pull").put("bookId",id).put("chunkIndex",index).apply {
@@ -177,6 +222,8 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
                         out.write(data)
                         if (resumeChunks) out.fd.sync()
                         currentCoroutineContext()[LibrarySyncRecovery]?.confirmedProgress("receiveBookChunk", "$id|$expectedSha|$index")
+                        val fraction = if (count <= 0) 1.0 else (index + 1).toDouble() / count.toDouble()
+                        reportStageProgress((bookStart + (bookEnd - bookStart) * fraction).toInt())
                     }
                 }
                 val digest = MessageDigest.getInstance("SHA-256")
@@ -212,11 +259,17 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
         }
         for(id in (remote.asSequence()+local.asSequence()).map{it.getString("bookId")}.filter{it !in rejected}.distinct())diagnosticItem(id,"applied","none")
         trace("packages-ready:ms=${(System.nanoTime()-started)/1_000_000}")
+        reportStageProgress(95)
         }
-        if(!syncReading)return applied
+        if(!syncReading) {
+            reportStageProgress(100)
+            return applied
+        }
         if(deltaPeer!=null && peerReadingDelta) {
-            return applied+BookReadingDeltaSync(store,deviceId,requireNotNull(deltaPeer),::send,requireNotNull(appliedExchange),onApplied,trace,
-                rollbackWindow, checkOwner, admitOwnerCommit, commitOwner).sync()
+            return (applied+BookReadingDeltaSync(store,deviceId,requireNotNull(deltaPeer),::send,requireNotNull(appliedExchange),onApplied,trace,
+                rollbackWindow, checkOwner, admitOwnerCommit, commitOwner).sync()).also {
+                reportStageProgress(100)
+            }
         }
         val localReading=store.readingStates();var localOffset=0;var remoteOffset=0L;var more=true
         do {
@@ -228,6 +281,7 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
             more=page.getBoolean("hasMore");val next=BookSync.integer(page,"nextAfter");require(next>=remoteOffset&&(!more||next>remoteOffset))
             write { store.mergeReadingBatch(incoming, checkOwner) }.let{applied+=it;recordApplied(it)};remoteOffset=next
         }while(localOffset<localReading.size||more)
+        reportStageProgress(100)
         return applied
     }
     companion object {const val CHUNK=65536}

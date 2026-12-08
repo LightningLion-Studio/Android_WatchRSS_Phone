@@ -213,8 +213,10 @@ object BookSync {
     }
     internal fun usesBinaryCapture(state: JSONObject): Boolean {
         if (!BuildConfig.B2_ENABLED || (!state.has("instanceId") && !state.has("lifecycle"))) return false
+        val fp = state.optString("fingerprint")
+        if (fp.length != 64) return false
         // A legacy identity can carry extra fields that only v1 can read.
-        if (state.getString("bookId") != id(state.getString("fingerprint"))) return true
+        if (state.getString("bookId") != id(fp)) return true
         return try {
             validateBookPackage { validateBinary(state) }
             true

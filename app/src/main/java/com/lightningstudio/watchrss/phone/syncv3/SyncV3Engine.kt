@@ -756,7 +756,8 @@ internal class SyncV3Engine(
             "payload_too_large",
             "client_state_limit",
             "client_envelope_deleted_mismatch",
-            "client_canonical_invalid"
+            "client_canonical_invalid",
+            "client_blob_unavailable"
         )
         is JSONException, is IllegalArgumentException -> true
         else -> false

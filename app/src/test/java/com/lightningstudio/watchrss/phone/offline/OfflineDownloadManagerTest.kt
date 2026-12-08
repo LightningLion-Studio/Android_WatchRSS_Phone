@@ -497,4 +497,159 @@ class OfflineDownloadManagerTest {
         bindJob.cancel()
         assertNull(manager.states.value[OfflineItemKey.book(downloadingBookId)])
     }
+
+    @Test
+    fun backToBackUserEnqueuesNeverRunTwoWorkersConcurrently() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val gate = DownloadPriorityGate()
+        val remaining = linkedMapOf(
+            "book-1" to bookInfo("book-1"),
+            "book-2" to bookInfo("book-2"),
+            "book-3" to bookInfo("book-3")
+        )
+        var inFlight = 0
+        var maxConcurrent = 0
+        val completedOrder = mutableListOf<String>()
+        val firstGate = CompletableDeferred<Unit>()
+
+        val manager = OfflineDownloadManager(
+            priorityGate = gate,
+            detector = { OfflineCompletenessSnapshot(incompleteBooks = remaining.toMap()) },
+            downloadBook = { id, beforeChunk, onProgress ->
+                beforeChunk()
+                inFlight++
+                if (inFlight > maxConcurrent) maxConcurrent = inFlight
+                try {
+                    onProgress(0.5f)
+                    if (id == "book-1") firstGate.await()
+                    remaining.remove(id)
+                    completedOrder.add(id)
+                    onProgress(1f)
+                } finally {
+                    inFlight--
+                }
+            },
+            downloadArticle = { _, _, _ -> },
+            scope = this,
+            dispatcher = dispatcher
+        )
+
+        manager.refreshOfflineStatesNow()
+        // Enqueue 3 targets back-to-back BEFORE dispatcher runs the LAZY worker.
+        manager.downloadBookOffline("book-1")
+        manager.downloadBookOffline("book-2")
+        manager.downloadBookOffline("book-3")
+        runCurrent()
+
+        assertEquals(1, maxConcurrent)
+        assertEquals(OfflineDownloadState.Downloading(0.5f), manager.states.value[OfflineItemKey.book("book-1")])
+        assertEquals(OfflineDownloadState.Queued, manager.states.value[OfflineItemKey.book("book-2")])
+        assertEquals(OfflineDownloadState.Queued, manager.states.value[OfflineItemKey.book("book-3")])
+
+        firstGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(1, maxConcurrent)
+        assertEquals(listOf("book-1", "book-2", "book-3"), completedOrder)
+    }
+
+    @Test
+    fun cancelledBackgroundPrefetchFinallyDoesNotWipeNewlyScheduledPrefetch() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val gate = DownloadPriorityGate()
+        val remaining = linkedMapOf("book-bg" to bookInfo("book-bg"))
+        val firstStarted = CompletableDeferred<Unit>()
+        val secondHold = CompletableDeferred<Unit>()
+        var starts = 0
+
+        val manager = OfflineDownloadManager(
+            priorityGate = gate,
+            detector = { OfflineCompletenessSnapshot(incompleteBooks = remaining.toMap()) },
+            downloadBook = { id, beforeChunk, _ ->
+                starts++
+                beforeChunk()
+                if (starts == 1) {
+                    firstStarted.complete(Unit)
+                    CompletableDeferred<Unit>().await()
+                } else {
+                    secondHold.await()
+                    remaining.remove(id)
+                }
+            },
+            downloadArticle = { _, _, _ -> },
+            scope = this,
+            dispatcher = dispatcher
+        )
+
+        manager.scheduleBackgroundFullLibraryPrefetch()
+        runCurrent()
+        assertTrue(firstStarted.isCompleted)
+
+        // Cancel old prefetch and immediately schedule a new one before old finally executes.
+        manager.cancelBackgroundPrefetch()
+        manager.scheduleBackgroundFullLibraryPrefetch()
+        runCurrent()
+
+        // Calling schedule again while the new job is active must NOT spawn a 3rd loop
+        // (would happen if the old cancelled job's finally had nulled backgroundLoopJob!).
+        manager.scheduleBackgroundFullLibraryPrefetch()
+        runCurrent()
+        assertEquals(2, starts)
+
+        secondHold.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(2, starts)
+        assertTrue(remaining.isEmpty())
+    }
+
+    @Test
+    fun progressNotificationsQuantizeSubPercentTicksToOnePercentSteps() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val gate = DownloadPriorityGate()
+        val remaining = linkedMapOf("book-q" to bookInfo("book-q"))
+        val emissions = mutableListOf<OfflineDownloadState?>()
+
+        val manager = OfflineDownloadManager(
+            priorityGate = gate,
+            detector = { OfflineCompletenessSnapshot(incompleteBooks = remaining.toMap()) },
+            downloadBook = { id, beforeChunk, onProgress ->
+                beforeChunk()
+                // Multiple sub-1% ticks around 12% should coalesce to a single 0.12f emission
+                onProgress(0.121f)
+                onProgress(0.122f)
+                onProgress(0.124f)
+                // Jump to 13% -> emits 0.13f
+                onProgress(0.131f)
+                remaining.remove(id)
+                onProgress(1f)
+            },
+            downloadArticle = { _, _, _ -> },
+            scope = this,
+            dispatcher = dispatcher
+        )
+
+        manager.refreshOfflineStatesNow()
+        val collectJob = launch(kotlinx.coroutines.Dispatchers.Unconfined) {
+            manager.states.collect { map ->
+                emissions.add(map[OfflineItemKey.book("book-q")])
+            }
+        }
+        try {
+            manager.downloadBookOffline("book-q")
+            advanceUntilIdle()
+        } finally {
+            collectJob.cancel()
+        }
+
+        val downloadingEmissions = emissions.filterIsInstance<OfflineDownloadState.Downloading>()
+        assertEquals(
+            listOf(
+                OfflineDownloadState.Downloading(0f),
+                OfflineDownloadState.Downloading(0.12f),
+                OfflineDownloadState.Downloading(0.13f),
+                OfflineDownloadState.Downloading(1f)
+            ),
+            downloadingEmissions
+        )
+    }
 }

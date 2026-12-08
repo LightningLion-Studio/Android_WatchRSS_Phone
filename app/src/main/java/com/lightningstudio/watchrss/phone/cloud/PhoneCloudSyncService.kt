@@ -1965,17 +1965,17 @@ class PhoneCloudSyncService(
 
     private suspend fun syncUnderLock(
         manual: Boolean, restoreCurrent: Boolean, expectedUserId: String?
-    ): PhoneCloudSyncResult {
-        val automaticJob=if(manual)null else kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
-        if(!manual && bluetoothFence.active)return PhoneCloudSyncResult(0,0,0,false,0)
-        if (!canOpenCloudSync()) return PhoneCloudSyncResult(0, 0, 0, false, 0)
+    ): PhoneCloudSyncResult = kotlinx.coroutines.coroutineScope {
+        val automaticJob = if (manual) null else coroutineContext[kotlinx.coroutines.Job]
+        if (!manual && bluetoothFence.active) return@coroutineScope PhoneCloudSyncResult(0, 0, 0, false, 0)
+        if (!canOpenCloudSync()) return@coroutineScope PhoneCloudSyncResult(0, 0, 0, false, 0)
         // The confirmation belongs to this account even when a different round held the lock.
         val session = requireSession(expectedUserId)
-        bluetoothFence.started(manual,automaticJob)
+        bluetoothFence.started(manual, automaticJob)
         var retryingTransfer = false
         var legacyAttemptScope: String? = null
-        return try {
-            if(!manual && bluetoothFence.active)return PhoneCloudSyncResult(0,0,0,false,0)
+        try {
+            if (!manual && bluetoothFence.active) return@coroutineScope PhoneCloudSyncResult(0, 0, 0, false, 0)
             val roundResult=retryDiscardedCloudTransfer(rebuild = { failure ->
                 checkApprovalOwner(session)
                 if (failure.status == 409) clearContentSyncState(session)
@@ -2044,12 +2044,12 @@ class PhoneCloudSyncService(
             if (error is CloudDeviceAuthorizationException) throw error
             if (cloudResetPaused(session)) {
                 syncV2Product.release()
-                return PhoneCloudSyncResult(0, 0, 0, false, 0, _state.value)
+                return@coroutineScope PhoneCloudSyncResult(0, 0, 0, false, 0, _state.value)
             }
             if (error is SyncV2CloudError && error.code == "quota_exceeded" &&
                 trustedBootstrap?.syncV2ResetScope != null) {
                 update(CloudSyncPhase.ERROR, CLOUD_RESET_QUOTA, errorCode = "quota_exceeded")
-                return PhoneCloudSyncResult(0, 0, 0, false, 0, _state.value)
+                return@coroutineScope PhoneCloudSyncResult(0, 0, 0, false, 0, _state.value)
             }
             val transientRebuildFailure = retryingTransfer && error is java.io.IOException &&
                 (error !is CloudHttpException || error.status in setOf(408,429,500,502,503,504))
@@ -2136,6 +2136,8 @@ class PhoneCloudSyncService(
     private fun syncV3Activated(session: PhoneAccountSession) =
         keyManager.syncV2Read(session.userId, "sync-v3-active") == "1"
 
+    private val cleanedOrphanedSyncV3Rounds = java.util.concurrent.atomic.AtomicBoolean(false)
+
     private fun openSyncV3(
         session: PhoneAccountSession,
         bootstrap: CloudBootstrap,
@@ -2151,9 +2153,13 @@ class PhoneCloudSyncService(
         check()
         val keys = localKeys(session)
         verifyKeys(session, bootstrap, keys)
+        val roundsDir = java.io.File(appContext.cacheDir, "sync-v3-rounds")
+        if (cleanedOrphanedSyncV3Rounds.compareAndSet(false, true)) {
+            runCatching { SyncV3PhoneRuntime.cleanOrphanedRounds(roundsDir) }
+        }
         return SyncV3PhoneRuntime(client.syncV3(session), requireNotNull(syncV2Database).invoke(), client.scopeId(session),
             session.userId.lowercase(java.util.Locale.ROOT), deviceId, keys.mapValues { it.value.copyOf() },
-            java.io.File(appContext.cacheDir, "sync-v3-rounds"), appContext.filesDir, repository.books, check, ::traceSync,
+            roundsDir, appContext.filesDir, repository.books, check, ::traceSync,
             canContinue = canContinue, uploadProgress = uploadProgressTracker)
     }
 

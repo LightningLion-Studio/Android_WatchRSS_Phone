@@ -71,9 +71,16 @@ class OfflineDownloadManager(
     val events: SharedFlow<OfflineDownloadEvent> = _events.asSharedFlow()
 
     fun updateUploadStates(uploads: Map<String, OfflineDownloadState.Uploading>) {
+        val quantized = if (uploads.isEmpty()) {
+            emptyMap()
+        } else {
+            uploads.mapValues { (_, state) ->
+                OfflineDownloadState.Uploading(quantizeProgress(state.progress))
+            }
+        }
         synchronized(stateLock) {
-            if (latestUploadStates == uploads) return
-            latestUploadStates = uploads
+            if (latestUploadStates == quantized) return
+            latestUploadStates = quantized
             rebuildStatesLocked()
         }
     }
@@ -138,8 +145,7 @@ class OfflineDownloadManager(
     }
 
     private fun enqueueUserTarget(target: Target) {
-        var promotedFromBgJob: Job? = null
-        val shouldStartWorker = synchronized(stateLock) {
+        val jobToStart: Job? = synchronized(stateLock) {
             if (activeUserTarget == target || target in userQueue) {
                 return
             }
@@ -147,123 +153,139 @@ class OfflineDownloadManager(
             userTargetKeys[target] = keysForTargetLocked(target)
             userQueue.addLast(target)
             priorityGate.onUserDownloadEnqueued()
+            var promotedFromBgJob: Job? = null
             if (activeBackgroundTarget == target) {
                 promotedFromBgJob = activeBackgroundItemJob
                 activeBackgroundItemJob?.cancel()
             }
             rebuildStatesLocked()
-            userWorkerJob?.isActive != true
+            if (userWorkerJob?.isCompleted != false) {
+                createUserWorkerLocked(promotedFromBgJob)
+            } else {
+                null
+            }
         }
-        if (shouldStartWorker) {
-            startUserWorker(promotedFromBgJob)
-        } else if (promotedFromBgJob != null) {
-            // Worker is already active; promoted background job was cancelled above.
-        }
+        jobToStart?.start()
     }
 
-    private fun startUserWorker(initialBgCancelJob: Job?) {
-        val job = scope.launch(dispatcher, start = kotlinx.coroutines.CoroutineStart.LAZY) {
-            initialBgCancelJob?.join()
-            while (true) {
-                val next = synchronized(stateLock) {
-                    val item = userQueue.removeFirstOrNull()
-                    if (item == null) {
-                        activeUserTarget = null
-                        activeUserProgress = 0f
-                        userWorkerJob = null
-                        rebuildStatesLocked()
-                        null
-                    } else {
-                        activeUserTarget = item
-                        activeUserProgress = 0f
-                        // Keep Queued visible while waiting behind Priority 1.
-                        rebuildStatesLocked()
-                        item
-                    }
-                } ?: break
-
-                // If Priority 3 was touching the same target right before promotion, wait for its cancel to settle.
-                val sameBgJob = synchronized(stateLock) {
-                    if (activeBackgroundTarget == next) activeBackgroundItemJob else null
-                }
-                sameBgJob?.join()
-
-                try {
-                    // Priority 2 yields immediately to Priority 1 (catalog sync / foreground read).
-                    priorityGate.awaitTurn(DownloadPriority.USER_EXPLICIT_OFFLINE)
-                    synchronized(stateLock) {
-                        if (activeUserTarget == next) {
+    private fun createUserWorkerLocked(initialBgCancelJob: Job?): Job {
+        lateinit var job: Job
+        job = scope.launch(dispatcher, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                initialBgCancelJob?.join()
+                while (true) {
+                    val next = synchronized(stateLock) {
+                        val item = userQueue.removeFirstOrNull()
+                        if (item == null) {
+                            activeUserTarget = null
                             activeUserProgress = 0f
-                            rebuildStatesLocked(forceActiveDownloading = true)
+                            if (userWorkerJob === job) {
+                                userWorkerJob = null
+                            }
+                            rebuildStatesLocked()
+                            null
+                        } else {
+                            activeUserTarget = item
+                            activeUserProgress = 0f
+                            // Keep Queued visible while waiting behind Priority 1.
+                            rebuildStatesLocked()
+                            item
                         }
-                    }
+                    } ?: break
 
-                    val beforeChunk: suspend () -> Unit = {
-                        priorityGate.awaitTurn(DownloadPriority.USER_EXPLICIT_OFFLINE)
+                    // If Priority 3 was touching the same target right before promotion, wait for its cancel to settle.
+                    val sameBgJob = synchronized(stateLock) {
+                        if (activeBackgroundTarget == next) activeBackgroundItemJob else null
                     }
-                    val onProgress: (Float) -> Unit = { raw ->
-                        val clamped = raw.coerceIn(0f, 1f)
+                    sameBgJob?.join()
+
+                    try {
+                        // Priority 2 yields immediately to Priority 1 (catalog sync / foreground read).
+                        priorityGate.awaitTurn(DownloadPriority.USER_EXPLICIT_OFFLINE)
                         synchronized(stateLock) {
                             if (activeUserTarget == next) {
-                                activeUserProgress = clamped
+                                activeUserProgress = 0f
                                 rebuildStatesLocked(forceActiveDownloading = true)
                             }
                         }
-                    }
 
-                    when (next) {
-                        is Target.Book -> downloadBook(next.bookId, beforeChunk, onProgress)
-                        is Target.Article -> downloadArticle(next.articleId, beforeChunk, onProgress)
-                    }
+                        var emittedDownloadingProgress = 0f
+                        val beforeChunk: suspend () -> Unit = {
+                            priorityGate.awaitTurn(DownloadPriority.USER_EXPLICIT_OFFLINE)
+                        }
+                        val onProgress: (Float) -> Unit = { raw ->
+                            val quantized = quantizeProgress(raw)
+                            synchronized(stateLock) {
+                                if (activeUserTarget == next && quantized != emittedDownloadingProgress) {
+                                    emittedDownloadingProgress = quantized
+                                    activeUserProgress = quantized
+                                    rebuildStatesLocked(forceActiveDownloading = true)
+                                }
+                            }
+                        }
 
-                    // Re-scan disk/Room so completed item transitions cleanly to Offline (removed from map).
-                    val refreshed = runCatching { refreshOfflineStatesNow() }.getOrNull()
-                    synchronized(stateLock) {
-                        if (activeUserTarget == next) {
-                            activeUserTarget = null
-                            activeUserProgress = 0f
+                        when (next) {
+                            is Target.Book -> downloadBook(next.bookId, beforeChunk, onProgress)
+                            is Target.Article -> downloadArticle(next.articleId, beforeChunk, onProgress)
                         }
-                        userTargetKeys.remove(next)
-                        if (refreshed != null) {
-                            latestSnapshot = refreshed
+
+                        // Re-scan disk/Room so completed item transitions cleanly to Offline (removed from map).
+                        val refreshed = runCatching { refreshOfflineStatesNow() }.getOrNull()
+                        synchronized(stateLock) {
+                            if (activeUserTarget == next) {
+                                activeUserTarget = null
+                                activeUserProgress = 0f
+                            }
+                            userTargetKeys.remove(next)
+                            if (refreshed != null) {
+                                latestSnapshot = refreshed
+                            }
+                            rebuildStatesLocked()
                         }
-                        rebuildStatesLocked()
-                    }
-                } catch (cancelled: CancellationException) {
-                    synchronized(stateLock) {
-                        if (activeUserTarget == next) {
-                            activeUserTarget = null
-                            activeUserProgress = 0f
+                    } catch (cancelled: CancellationException) {
+                        synchronized(stateLock) {
+                            if (activeUserTarget == next) {
+                                activeUserTarget = null
+                                activeUserProgress = 0f
+                            }
+                            userTargetKeys.remove(next)
+                            rebuildStatesLocked()
                         }
-                        userTargetKeys.remove(next)
-                        rebuildStatesLocked()
+                        priorityGate.onUserDownloadFinished()
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        val friendly = friendlyErrorMessage(error)
+                        synchronized(stateLock) {
+                            if (activeUserTarget == next) {
+                                activeUserTarget = null
+                                activeUserProgress = 0f
+                            }
+                            userTargetKeys.remove(next)
+                            rebuildStatesLocked()
+                        }
+                        runCatching { refreshOfflineStatesNow() }
+                        _events.tryEmit(OfflineDownloadEvent.Failed(next.canonicalKey, friendly))
                     }
                     priorityGate.onUserDownloadFinished()
-                    throw cancelled
-                } catch (error: Throwable) {
-                    val friendly = friendlyErrorMessage(error)
-                    synchronized(stateLock) {
-                        if (activeUserTarget == next) {
-                            activeUserTarget = null
-                            activeUserProgress = 0f
-                        }
-                        userTargetKeys.remove(next)
-                        rebuildStatesLocked()
-                    }
-                    runCatching { refreshOfflineStatesNow() }
-                    _events.tryEmit(OfflineDownloadEvent.Failed(next.canonicalKey, friendly))
                 }
-                priorityGate.onUserDownloadFinished()
+            } finally {
+                val restartJob = synchronized(stateLock) {
+                    if (userWorkerJob === job) {
+                        userWorkerJob = null
+                        if (userQueue.isNotEmpty() && scope.coroutineContext[Job]?.isActive != false) {
+                            createUserWorkerLocked(null)
+                        } else {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                }
+                restartJob?.start()
             }
         }
-        synchronized(stateLock) {
-            if (userWorkerJob?.isActive == true) {
-                job.cancel()
-                return
-            }
-            userWorkerJob = job
-        }
-        job.start()
+        userWorkerJob = job
+        return job
     }
 
     /**
@@ -272,21 +294,27 @@ class OfflineDownloadManager(
      * pausing immediately whenever Priority 1 or Priority 2 becomes active and resuming automatically when empty.
      */
     fun scheduleBackgroundFullLibraryPrefetch() {
-        synchronized(stateLock) {
-            if (backgroundLoopJob?.isActive == true) return
+        val jobToStart: Job? = synchronized(stateLock) {
+            if (backgroundLoopJob?.isCompleted == false) return
             failedBackgroundTargets.clear()
-            backgroundLoopJob = scope.launch(dispatcher) {
+            lateinit var job: Job
+            job = scope.launch(dispatcher, start = kotlinx.coroutines.CoroutineStart.LAZY) {
                 try {
                     runBackgroundFullLibraryPrefetchLoop()
                 } finally {
                     synchronized(stateLock) {
-                        activeBackgroundTarget = null
-                        activeBackgroundItemJob = null
-                        backgroundLoopJob = null
+                        if (backgroundLoopJob === job) {
+                            activeBackgroundTarget = null
+                            activeBackgroundItemJob = null
+                            backgroundLoopJob = null
+                        }
                     }
                 }
             }
+            backgroundLoopJob = job
+            job
         }
+        jobToStart?.start()
     }
 
     fun cancelBackgroundPrefetch() {
@@ -432,6 +460,11 @@ class OfflineDownloadManager(
             next[key] = OfflineDownloadState.Uploading(uploading.progress.coerceIn(0f, 1f))
         }
         _states.value = next
+    }
+
+    private fun quantizeProgress(raw: Float): Float {
+        val clamped = raw.coerceIn(0f, 1f)
+        return kotlin.math.round(clamped * 100f) / 100f
     }
 
     private fun friendlyErrorMessage(error: Throwable): String {

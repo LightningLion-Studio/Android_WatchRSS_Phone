@@ -442,8 +442,22 @@ fun MainScreen(
     val articlesBySource = remember(uiState.rssArticles) {
         uiState.rssArticles.groupBy { it.rssSourceUrl.orEmpty() }
     }
-    val contentChannels = remember(uiState, articlesBySource) {
-        buildContentChannels(uiState, articlesBySource)
+    val contentChannels = remember(
+        uiState.favorites,
+        uiState.watchLater,
+        uiState.independentArticles,
+        uiState.rssSources,
+        uiState.importedContentArticles,
+        articlesBySource
+    ) {
+        buildContentChannels(
+            favorites = uiState.favorites,
+            watchLater = uiState.watchLater,
+            independentArticles = uiState.independentArticles,
+            rssSources = uiState.rssSources,
+            importedContentArticles = uiState.importedContentArticles,
+            articlesBySource = articlesBySource
+        )
     }
     val importedContentChannelKey = contentChannels.firstOrNull { channel ->
         channel.source?.url?.let(ImportedContentIds::isImportedTextSourceUrl) == true
@@ -3685,7 +3699,11 @@ private fun SummaryTile(
 }
 
 private fun buildContentChannels(
-    uiState: MainUiState,
+    favorites: List<PhoneArticleEntity>,
+    watchLater: List<PhoneArticleEntity>,
+    independentArticles: List<PhoneArticleEntity>,
+    rssSources: List<PhoneRssSourceEntity>,
+    importedContentArticles: List<PhoneArticleEntity>,
     articlesBySource: Map<String, List<PhoneArticleEntity>>
 ): List<MainContentChannel> {
     val fixedChannels = listOf(
@@ -3693,8 +3711,8 @@ private fun buildContentChannels(
             key = CONTENT_CHANNEL_FAVORITES,
             title = "收藏",
             supportingText = "已保存的文章",
-            articleCount = uiState.favorites.size,
-            articles = uiState.favorites,
+            articleCount = favorites.size,
+            articles = favorites,
             icon = MainContentChannelIcon.FAVORITE,
             emptyTitle = "暂无收藏",
             emptyText = "在文章列表中标记后会显示在这里"
@@ -3703,36 +3721,36 @@ private fun buildContentChannels(
             key = CONTENT_CHANNEL_WATCH_LATER,
             title = "稍后再看",
             supportingText = "待阅读的文章",
-            articleCount = uiState.watchLater.size,
-            articles = uiState.watchLater,
+            articleCount = watchLater.size,
+            articles = watchLater,
             icon = MainContentChannelIcon.WATCH_LATER,
             emptyTitle = "暂无稍后再看",
             emptyText = "在文章列表中标记后会显示在这里"
         )
     )
-    val independentSortOrder = uiState.independentArticles.maxOfOrNull { article ->
+    val independentSortOrder = independentArticles.maxOfOrNull { article ->
         maxOf(article.independentSortOrder, article.independentChangedAt, article.importedAt)
     } ?: 0L
     val independentChannel = MainContentChannel(
         key = CONTENT_CHANNEL_INDEPENDENT,
         title = "独立文章",
         supportingText = "网页导入",
-        articleCount = uiState.independentArticles.size,
-        articles = uiState.independentArticles,
+        articleCount = independentArticles.size,
+        articles = independentArticles,
         icon = MainContentChannelIcon.ARTICLE,
         emptyTitle = "暂无独立文章",
         emptyText = "可在导入页添加网页文章",
-        canDrag = uiState.independentArticles.isNotEmpty(),
+        canDrag = independentArticles.isNotEmpty(),
         dragGroup = MainContentDragGroup.NORMAL,
         sortOrder = independentSortOrder
     )
-    val sourceChannels = uiState.rssSources.map { source ->
+    val sourceChannels = rssSources.map { source ->
         val isImportedTextSource = ImportedContentIds.isImportedTextSourceUrl(source.url)
         val isImportedEpubSource = ImportedContentIds.isImportedEpubSourceUrl(source.url) ||
             source.url.startsWith("watchrss://book/")
         val isImportedSource = isImportedTextSource || isImportedEpubSource
         val articles = if (isImportedTextSource) {
-            uiState.importedContentArticles
+            importedContentArticles
         } else {
             articlesBySource[source.url].orEmpty()
         }
@@ -3766,7 +3784,7 @@ private fun buildContentChannels(
         channel.source?.url?.let(ImportedContentIds::isImportedTextSourceUrl) == true
     }
     val importedTextFallback = if (!hasImportedTextSource) {
-        val importedTextSortOrder = uiState.importedContentArticles.maxOfOrNull { article ->
+        val importedTextSortOrder = importedContentArticles.maxOfOrNull { article ->
             maxOf(article.updatedAt, article.importedAt)
         } ?: 0L
         listOf(
@@ -3774,13 +3792,13 @@ private fun buildContentChannels(
                 key = CONTENT_CHANNEL_IMPORTED_TEXT,
                 title = ImportedContentIds.ROOT_SOURCE_TITLE,
                 supportingText = "TXT 导入",
-                articleCount = uiState.importedContentArticles.size,
+                articleCount = importedContentArticles.size,
                 reorderSourceUrl = ImportedContentIds.ROOT_SOURCE_URL,
-                articles = uiState.importedContentArticles,
+                articles = importedContentArticles,
                 icon = MainContentChannelIcon.IMPORTED,
                 emptyTitle = "暂无导入内容",
                 emptyText = "TXT 文件导入后会显示在这里",
-                canDrag = uiState.importedContentArticles.isNotEmpty(),
+                canDrag = importedContentArticles.isNotEmpty(),
                 dragGroup = MainContentDragGroup.NORMAL,
                 sortOrder = importedTextSortOrder
             )

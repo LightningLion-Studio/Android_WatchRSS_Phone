@@ -51,9 +51,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -274,18 +274,39 @@ class PhoneCompanionRepository(
         )
     }
 
-    fun observeArticle(articleId: String): Flow<PhoneArticleEntity?> {
-        return articleDao.observeById(articleId).map { article ->
-            withContext(Dispatchers.IO) {
+    fun observeArticle(articleId: String): Flow<PhoneArticleEntity?> = flow {
+        var cachedKey: Triple<String, String, String?>? = null
+        var cachedBody: Pair<String, String?>? = null
+        articleDao.observeById(articleId).collect { article ->
+            val resolved = withContext(Dispatchers.IO) {
                 article?.let { entity ->
                     val migrated = entity.migrateLegacyReadingPositionIfNeeded()
                     if (migrated.isFileBackedImportedText()) {
+                        cachedKey = null
+                        cachedBody = null
                         migrated
                     } else {
-                        migrated.hydrateExternalText()
+                        val key = Triple(migrated.contentHash, migrated.contentText, migrated.contentHtml)
+                        val body = if (cachedKey == key && cachedBody != null) {
+                            cachedBody!!
+                        } else {
+                            val hydrated = migrated.hydrateExternalText()
+                            val loaded = hydrated.contentText to hydrated.contentHtml
+                            if (loaded.first.isNotBlank() || !loaded.second.isNullOrBlank()) {
+                                cachedKey = key
+                                cachedBody = loaded
+                            }
+                            loaded
+                        }
+                        migrated.copy(contentText = body.first, contentHtml = body.second)
                     }
+                } ?: run {
+                    cachedKey = null
+                    cachedBody = null
+                    null
                 }
             }
+            emit(resolved)
         }
     }
 
@@ -1018,9 +1039,17 @@ class PhoneCompanionRepository(
     suspend fun deleteRssSource(sourceUrl: String) = withContext(Dispatchers.IO) {
         articleDao.getByRssSourceUrl(sourceUrl).forEach { articleProvenance?.guardEdit(it.articleId,JSONObject().put("operation","deleteSource").put("url",sourceUrl)) }
         books?.ensureRegistered()
-        val source = rssSourceDao.getByUrl(sourceUrl) ?: return@withContext
         val now = System.currentTimeMillis()
-        if (ImportedContentIds.isImportedContentUrl(sourceUrl)) {
+        val isBookSource = ImportedContentIds.isImportedContentUrl(sourceUrl) ||
+            sourceUrl.startsWith("watchrss://book/")
+        val source = rssSourceDao.getByUrl(sourceUrl)
+        if (source == null) {
+            if (isBookSource) {
+                books?.markDeletedBySourceUrl(sourceUrl, now)
+            }
+            return@withContext
+        }
+        if (isBookSource) {
             articleDao.getByRssSourceUrl(sourceUrl)
                 .filterNot { it.deleted }
                 .forEachIndexed { index, article ->
@@ -1038,6 +1067,9 @@ class PhoneCompanionRepository(
             )
         rssSourceDao.upsert(deletedSource)
         recordRssSourceChange(deletedSource.url, "delete", now)
+        if (isBookSource) {
+            books?.markDeletedBySourceUrl(sourceUrl, now)
+        }
     }
 
     suspend fun deleteArticle(articleId: String) = withContext(Dispatchers.IO) {
@@ -1049,7 +1081,13 @@ class PhoneCompanionRepository(
         val deleted = current.markDeletedForStorage(now)
         articleDao.upsert(deleted)
         recordArticleChange(deleted.articleId, "delete", now)
-        if(mapping!=null && ImportedContentIds.isImportedTextArticleUrl(current.url))books?.markDeleted(mapping.bookId,now)
+        if (mapping != null) {
+            if (ImportedContentIds.isImportedTextArticleUrl(current.url)) {
+                books?.markDeleted(mapping.bookId, now)
+            } else {
+                books?.captureLocalChanges()
+            }
+        }
     }
 
     suspend fun clearImportedContent(): Int = withContext(Dispatchers.IO) {

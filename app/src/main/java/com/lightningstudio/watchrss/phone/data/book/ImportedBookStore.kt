@@ -476,9 +476,51 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
         return row.copy(deleted=true,deletedAt=maxOf(row.deletedAt,state.getLong("deletionClock"),state.getLong("deletedAt"),current?.deletedAt?:0),
             independentSaved=false,favoriteSaved=false,watchLaterSaved=false)
     }
-    suspend fun markDeleted(id:String,clock:Long) {
-        val previous=dao.get(id)?:return
-        merge(JSONObject(previous.stateJson).put("deleted",true).put("deletedAt",clock).put("deletionClock",clock))
+    suspend fun markDeleted(id: String, clock: Long) {
+        val previous = dao.get(id) ?: return
+        val prior = JSONObject(previous.stateJson)
+        val deletedAt = maxOf(clock, prior.optLong("deletedAt"))
+        val deletionClock = maxOf(clock, prior.optLong("deletionClock"))
+        val state = JSONObject(previous.stateJson)
+            .put("deleted", true)
+            .put("deletedAt", deletedAt)
+            .put("deletionClock", deletionClock)
+        val binary = BookSync.usesBinaryCapture(state)
+        val matchesStandardId = state.optString("fingerprint").let { fp ->
+            fp.length == 64 && previous.bookId == BookSync.id(fp)
+        }
+        if (binary || matchesStandardId) {
+            merge(state, binary = binary)
+        } else {
+            state.put("updatedAt", maxOf(clock, prior.optLong("updatedAt")))
+            db.withTransaction {
+                dao.put(previous.copy(stateJson = BookSync.canonical(state)))
+                applyDeletions(state)
+            }
+        }
+    }
+
+    suspend fun markDeletedBySourceUrl(sourceUrl: String, clock: Long): Boolean {
+        if (sourceUrl.isBlank()) return false
+        ensureRegistered()
+        val matchedIds = linkedSetOf<String>()
+        val mapped = dao.mappedSources()
+        for (ref in mapped) {
+            if (ref.sourceUrl == sourceUrl) matchedIds.add(ref.bookId)
+        }
+        for (book in dao.all()) {
+            val stateSource = runCatching { JSONObject(book.stateJson).optString("sourceUrl") }.getOrDefault("")
+            if (book.sourceUrl == sourceUrl ||
+                stateSource == sourceUrl ||
+                sourceUrl == "watchrss://book/${book.bookId}"
+            ) {
+                matchedIds.add(book.bookId)
+            }
+        }
+        for (bookId in matchedIds) {
+            markDeleted(bookId, clock)
+        }
+        return matchedIds.isNotEmpty()
     }
     suspend fun captureLocalChanges()=db.withTransaction {
         readingJournal.initialize()
@@ -520,9 +562,13 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
             // A local chapter deletion alone never triggers a second projection.
             if (BookSync.canonical(state) != capturedJson) {
                 val binary = BookSync.usesBinaryCapture(state)
+                val fp = state.optString("fingerprint")
                 // B2-only instances have no v1 identity on a build with B2 disabled.
-                if (binary || book.bookId == BookSync.id(state.getString("fingerprint"))) {
+                if (binary || (fp.length == 64 && book.bookId == BookSync.id(fp))) {
                     merge(state, binary = binary)
+                    continue
+                } else if (source?.deleted == true) {
+                    dao.put(book.copy(stateJson = BookSync.canonical(state)))
                     continue
                 }
             }

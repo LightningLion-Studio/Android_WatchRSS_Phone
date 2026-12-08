@@ -37,7 +37,9 @@ internal class SyncV3PhoneRuntime(
     private val uploadProgress: SyncV3UploadProgressTracker? = null
 ) : AutoCloseable {
     init { check(scratch.isDirectory || scratch.mkdirs() || scratch.isDirectory) }
-    private val spool = java.nio.file.Files.createTempDirectory(scratch.toPath(), "round-").toFile()
+    private val spool = java.nio.file.Files.createTempDirectory(scratch.toPath(), "round-").toFile().also {
+        synchronized(activeSpools) { activeSpools.add(it.absolutePath) }
+    }
     val keys = SyncV3Keys(accountId) { roots[it.toInt()] }
     private val blobs = SyncV3BlobCodec(keys)
     private val cache = SyncV3WireCache(File(scratch, "ciphertext/$scope"))
@@ -108,7 +110,10 @@ internal class SyncV3PhoneRuntime(
 
     private fun stage(cid: String, bytes: ByteArray) { File(spool, cid).writeBytes(bytes) }
 
-    suspend fun round(status: JSONObject): Boolean = engine.round(status)
+    suspend fun round(status: JSONObject): Boolean {
+        books?.ensureRegistered()
+        return engine.round(status)
+    }
 
     fun hasRepack() = store.entities().any { it.key.type == "book" && !it.deleted &&
         it.payload.optJSONObject("legacyBody") != null && it.payload.isNull("bodyManifestCid") }
@@ -332,10 +337,31 @@ internal class SyncV3PhoneRuntime(
             if (store.hasAsset(cid)) continue
             val key = attachment.getString("assetId")
             require(NoteAssetFiles.isSafe(key))
-            val raw = readBlob(library, cid, SyncV3BlobKind.ATTACHMENT, attachment.getLong("bytes"))
+            val expectedBytes = attachment.getLong("bytes")
+            val existingRef = NoteAssetFiles.selection(database.openHelper.readableDatabase, key)
+            if (existingRef != null && existingRef.revision.bytes == expectedBytes) {
+                val existingFile = NoteAssetFiles.candidate(files, existingRef)
+                if (existingFile.isFile && existingFile.length() == expectedBytes) {
+                    store.rememberAsset(cid, SyncV3RoomModel.DownloadedAsset(existingRef.revision))
+                    continue
+                }
+            }
+            val manifest = reader.manifest(library, cid)
+            if (manifest.header.kind != SyncV3BlobKind.ATTACHMENT || expectedBytes !in 0L..MAX_NOTE_BLOB ||
+                manifest.value.getLong("plainTotalBytes") != expectedBytes
+            ) {
+                throw SyncV3Error("client_chunk_corrupt")
+            }
+            val manifestDigest = manifest.value.getString("plainSha256")
+            val original = NoteAssetFiles.candidate(files, manifestDigest)
+            if (original.isFile && original.length() == expectedBytes) {
+                val revision = com.lightningstudio.watchrss.phone.data.book.BookPackageFiles.Revision(manifestDigest, expectedBytes)
+                store.rememberAsset(cid, SyncV3RoomModel.DownloadedAsset(revision))
+                continue
+            }
+            val raw = readBlobFromManifest(library, manifest, expectedBytes)
             val digest = v3Cid(raw)
             val revision = com.lightningstudio.watchrss.phone.data.book.BookPackageFiles.Revision(digest, raw.size.toLong())
-            val original = NoteAssetFiles.candidate(files, digest)
             if (!original.isFile) {
                 val directory = NoteAssetFiles.ensureCandidateDirectory(files)
                 val temp = File.createTempFile("sync-v3-", ".part", directory)
@@ -357,6 +383,14 @@ internal class SyncV3PhoneRuntime(
             manifest.value.getLong("plainTotalBytes") != size
         )
             throw SyncV3Error("client_chunk_corrupt")
+        return readBlobFromManifest(library, manifest, size)
+    }
+
+    private suspend fun readBlobFromManifest(
+        library: String,
+        manifest: SyncV3BlobReader.Manifest,
+        size: Long
+    ): ByteArray {
         val segmentCids = manifest.value.getJSONArray("segments").objects().map { it.getString("cid") }
         reader.prefetch(library, segmentCids)
         val bytes = ByteArrayOutputStream(size.toInt())
@@ -684,10 +718,27 @@ internal class SyncV3PhoneRuntime(
 
     override fun close() {
         roots.values.forEach { it.fill(0) }
-        spool.deleteRecursively()
+        try {
+            spool.deleteRecursively()
+        } finally {
+            synchronized(activeSpools) { activeSpools.remove(spool.absolutePath) }
+        }
     }
 
     companion object {
         private const val MAX_NOTE_BLOB = 16L * 1024 * 1024
+        private val activeSpools = hashSetOf<String>()
+
+        fun cleanOrphanedRounds(scratch: File): Int {
+            if (!scratch.isDirectory) return 0
+            val active = synchronized(activeSpools) { activeSpools.toSet() }
+            var removed = 0
+            scratch.listFiles()?.forEach { child ->
+                if (child.isDirectory && child.name.startsWith("round-") && child.absolutePath !in active) {
+                    if (child.deleteRecursively()) removed++
+                }
+            }
+            return removed
+        }
     }
 }

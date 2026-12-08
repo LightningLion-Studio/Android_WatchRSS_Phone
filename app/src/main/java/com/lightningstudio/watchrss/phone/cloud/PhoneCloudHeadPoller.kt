@@ -4,6 +4,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import java.io.IOException
 import kotlin.random.Random
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -49,7 +50,13 @@ internal class PhoneCloudHeadPoller(
             if (!allowed) return@collectLatest
             while (support != Support.UNSUPPORTED) {
                 delay((nextAttemptAt - elapsed()).coerceAtLeast(0))
-                if (!attempt()) delay(1_000)
+                val polled = try {
+                    attempt()
+                } catch (_: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    false
+                }
+                if (!polled) delay(1_000)
             }
         }
     }

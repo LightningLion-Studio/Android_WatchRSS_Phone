@@ -47,9 +47,12 @@ import com.lightningstudio.watchrss.phone.tips.TipManager
 import com.lightningstudio.watchrss.phone.tips.TipStateStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
 class PhoneCompanionContainer(context: Context) {
@@ -425,6 +428,7 @@ class PhoneCompanionContainer(context: Context) {
         }
     }
 
+    @OptIn(FlowPreview::class)
     val offlineDownloadManager: com.lightningstudio.watchrss.phone.offline.OfflineDownloadManager by lazy {
         val detector = com.lightningstudio.watchrss.phone.offline.OfflineCompletenessDetector(
             database = database,
@@ -443,13 +447,27 @@ class PhoneCompanionContainer(context: Context) {
             manager.bindUploadStates(cloudSyncService.uploadStates, appScope)
             appScope.launch(Dispatchers.IO) {
                 kotlinx.coroutines.flow.merge(
-                    repository.observeRssSources().map { Unit },
-                    repository.observeIndependentArticles().map { Unit },
-                    repository.observeImportedContentArticles().map { Unit },
-                    accountRepository.session.map { Unit }
-                ).collect {
-                    manager.refreshOfflineStates()
-                }
+                    repository.observeRssSources()
+                        .map { list -> list.map { it.url to it.deleted } }
+                        .distinctUntilChanged()
+                        .map { Unit },
+                    repository.observeIndependentArticles()
+                        .map { list -> list.map { Triple(it.articleId, it.contentHash, it.contentText.isNotBlank() && !it.deleted) } }
+                        .distinctUntilChanged()
+                        .map { Unit },
+                    repository.observeImportedContentArticles()
+                        .map { list -> list.map { Triple(it.articleId, it.contentHash, it.contentText.isNotBlank() && !it.deleted) } }
+                        .distinctUntilChanged()
+                        .map { Unit },
+                    accountRepository.session
+                        .map { it?.userId }
+                        .distinctUntilChanged()
+                        .map { Unit }
+                )
+                    .debounce(300L)
+                    .collect {
+                        manager.refreshOfflineStates()
+                    }
             }
             manager.refreshOfflineStates()
         }

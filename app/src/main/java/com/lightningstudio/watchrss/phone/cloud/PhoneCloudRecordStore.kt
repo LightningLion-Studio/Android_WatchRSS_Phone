@@ -198,7 +198,19 @@ internal class PhoneCloudRecordStore(private val appContext: Context) : SQLiteOp
     override fun advance(owner: String, cursor: String) {
         writableDatabase.insertWithOnConflict("cursors", null, ContentValues().apply { put("owner", owner); put("revision", cursor) }, SQLiteDatabase.CONFLICT_REPLACE)
     }
-    override fun clear(owner: String) { writableDatabase.delete("raw_document_versions","owner=?",arrayOf(owner)); writableDatabase.delete("raw_documents","owner=?",arrayOf(owner));writableDatabase.delete("pending_records","owner=?",arrayOf(owner)); writableDatabase.delete("rss_states", "owner=?", arrayOf(owner)); writableDatabase.delete("raw_records", "owner=?", arrayOf(owner)); writableDatabase.delete("quarantine", "owner=?", arrayOf(owner)); writableDatabase.delete("records", "owner=?", arrayOf(owner)); writableDatabase.delete("cursors", "owner=?", arrayOf(owner)) }
+    override fun clear(owner: String) {
+        runSafeTransaction { db ->
+            val args = arrayOf(owner)
+            db.delete("raw_document_versions", "owner=?", args)
+            db.delete("raw_documents", "owner=?", args)
+            db.delete("pending_records", "owner=?", args)
+            db.delete("rss_states", "owner=?", args)
+            db.delete("raw_records", "owner=?", args)
+            db.delete("quarantine", "owner=?", args)
+            db.delete("records", "owner=?", args)
+            db.delete("cursors", "owner=?", args)
+        }
+    }
     override fun compact(): Long {
         val file = appContext.getDatabasePath("cloud-records-v1.db")
         val before = if (file.isFile) file.length() else 0L

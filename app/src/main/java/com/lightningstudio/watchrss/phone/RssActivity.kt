@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -63,6 +64,7 @@ import com.lightningstudio.watchrss.phone.ui.LiquidGlassSegment
 import com.lightningstudio.watchrss.phone.ui.MainTab
 import com.lightningstudio.watchrss.phone.ui.GlassTopBar
 import com.lightningstudio.watchrss.phone.ui.RefreshablePageColumn
+import com.lightningstudio.watchrss.phone.ui.RefreshablePageLazyColumn
 import com.lightningstudio.watchrss.phone.ui.SupportContactBlockingAlert
 import com.lightningstudio.watchrss.phone.ui.SupportContactInlineFooter
 import com.lightningstudio.watchrss.phone.ui.TAB_BAR_HEIGHT
@@ -439,20 +441,25 @@ fun RssScreen(
                     }
                 }
                 else -> {
-                    RefreshablePageColumn(
+                    RefreshablePageLazyColumn(
                         isRefreshing = false,
                         onRefresh = {},
                         topSpacing = topBarHeight,
                         bottomSpacing = TAB_BAR_HEIGHT
                     ) {
                         if (currentArticles.isEmpty()) {
-                            Text(
-                                text = emptyText,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                            item(key = "empty") {
+                                Text(
+                                    text = emptyText,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
                         } else {
-                            currentArticles.forEach { article ->
+                            items(
+                                items = currentArticles,
+                                key = { it.articleId }
+                            ) { article ->
                                 ArticleRow(
                                     article = article,
                                     onOpenArticle = onOpenArticle,

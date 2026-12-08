@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -78,6 +79,7 @@ import com.lightningstudio.watchrss.phone.ui.GlassTabBar
 import com.lightningstudio.watchrss.phone.ui.MainTab
 import com.lightningstudio.watchrss.phone.ui.GlassTopBar
 import com.lightningstudio.watchrss.phone.ui.RefreshablePageColumn
+import com.lightningstudio.watchrss.phone.ui.RefreshablePageLazyColumn
 import com.lightningstudio.watchrss.phone.ui.TAB_BAR_HEIGHT
 import com.lightningstudio.watchrss.phone.ui.canDeleteArticle
 import com.lightningstudio.watchrss.phone.ui.theme.AppCard
@@ -463,11 +465,19 @@ fun ListPageScreen(
         else -> false
     }
 
-    val articles = when (pageType) {
-        PageType.SOURCE_ARTICLES -> uiState.rssArticles.filter { it.rssSourceUrl == sourceUrl }
-        PageType.INDEPENDENT -> uiState.independentArticles
-        PageType.IMPORTED -> uiState.importedContentArticles
-        else -> emptyList()
+    val articles = remember(
+        pageType,
+        sourceUrl,
+        uiState.rssArticles,
+        uiState.independentArticles,
+        uiState.importedContentArticles
+    ) {
+        when (pageType) {
+            PageType.SOURCE_ARTICLES -> uiState.rssArticles.filter { it.rssSourceUrl == sourceUrl }
+            PageType.INDEPENDENT -> uiState.independentArticles
+            PageType.IMPORTED -> uiState.importedContentArticles
+            else -> emptyList()
+        }
     }
 
     val title = when (pageType) {
@@ -579,7 +589,7 @@ fun ListPageScreen(
                     }
                 }
                 else -> {
-                    RefreshablePageColumn(
+                    RefreshablePageLazyColumn(
                         isRefreshing = isRefreshing,
                         onRefresh = {
                             if (pageType == PageType.SOURCE_ARTICLES && source != null) {
@@ -590,18 +600,25 @@ fun ListPageScreen(
                         bottomSpacing = TAB_BAR_HEIGHT
                     ) {
                         if (articles.isEmpty()) {
-                            if (isRefreshing) {
-                                SkeletonLoadingScreen()
-                            } else {
-                                Text(
-                                    text = emptyText,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.padding(16.dp)
-                                )
+                            item(key = "empty_or_loading") {
+                                if (isRefreshing) {
+                                    Box(modifier = Modifier.fillParentMaxSize()) {
+                                        SkeletonLoadingScreen()
+                                    }
+                                } else {
+                                    Text(
+                                        text = emptyText,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(16.dp)
+                                    )
+                                }
                             }
                         } else {
-                            articles.forEach { article ->
+                            items(
+                                items = articles,
+                                key = { it.articleId }
+                            ) { article ->
                                 ArticleRow(
                                     article = article,
                                     onOpenArticle = onOpenArticle,

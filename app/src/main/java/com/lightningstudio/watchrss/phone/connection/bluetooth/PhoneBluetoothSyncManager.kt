@@ -1102,6 +1102,9 @@ class PhoneBluetoothSyncManager(
                     bookSync.rollbackWindow = bookRollbackWindow
                     bookSync.diagnosticItem={id,result,code->trace.item("book",id,result,code)}
                     bookSync.onApplied = ::recordApplied
+                    bookSync.onProgress = { percent ->
+                        reportProgress(onProgress, PhoneBluetoothSyncStage.SYNCING_BOOKS, percent)
+                    }
                     bookSync.onIssue = { issue ->
                         trace.item("book", issue.bookIdPrefix, "rejected", issue.code, issue.title, issue.reason)
                         debugLog.appendEvent("sync.book.isolated", sessionId, fields = mapOf(

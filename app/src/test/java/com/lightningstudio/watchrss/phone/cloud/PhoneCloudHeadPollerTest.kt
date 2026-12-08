@@ -382,4 +382,127 @@ class PhoneCloudHeadPollerTest {
             Dispatchers.resetMain()
         }
     }
+
+    @Test fun headPollerSurvivesBluetoothFenceCancellingInFlightSyncAndChildCancellation() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val owner = Owner()
+            owner.lifecycle.currentState = Lifecycle.State.STARTED
+            val poller = PhoneCloudHeadPoller({ testScheduler.currentTime }, { 0L })
+            val fence = BluetoothAutomaticCloudFence()
+            val syncGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            var probes = 0
+            var syncAttempts = 0
+            var completedSyncs = 0
+            var throwChildCancellationOnce = true
+
+            val job = backgroundScope.launch {
+                poller.run(owner.lifecycle, flowOf(true)) {
+                    if (fence.active) return@run false
+                    if (throwChildCancellationOnce && completedSyncs == 1) {
+                        throwChildCancellationOnce = false
+                        // Simulate a child CancellationException leaking out of attempt() while outer coroutine is active.
+                        throw kotlinx.coroutines.CancellationException("child fence cancel")
+                    }
+                    poller.check(
+                        owner = listOf("v3", "scope", "user", "device", "epoch"),
+                        probe = {
+                            probes++
+                            CloudHeadReply.Head("seq-2", 5_000L)
+                        },
+                        sync = {
+                            syncAttempts++
+                            try {
+                                kotlinx.coroutines.coroutineScope {
+                                    val automaticJob = coroutineContext[kotlinx.coroutines.Job]
+                                    fence.started(manual = false, job = automaticJob)
+                                    try {
+                                        if (syncAttempts == 1) {
+                                            syncGate.await()
+                                        }
+                                        completedSyncs++
+                                        COMPLETE
+                                    } finally {
+                                        fence.finished(automaticJob)
+                                    }
+                                }
+                            } catch (_: Exception) {
+                                kotlinx.coroutines.currentCoroutineContext().let { ctx ->
+                                    if (!kotlinx.coroutines.Job.let { ctx[it]?.isActive != false }) {
+                                        throw kotlinx.coroutines.CancellationException("outer cancelled")
+                                    }
+                                }
+                                RETRY
+                            }
+                        },
+                        pendingLocal = { false }
+                    )
+                }
+            }
+
+            // First poll starts sync and blocks on syncGate.
+            runCurrent()
+            assertEquals(1, probes)
+            assertEquals(1, syncAttempts)
+            assertEquals(0, completedSyncs)
+
+            // Bluetooth sync starts -> fence cancels the isolated automatic child job!
+            fence.setActive(true)
+            runCurrent()
+            assertTrue(job.isActive)
+
+            // Bluetooth sync finishes -> poller MUST survive and retry the unacknowledged head!
+            fence.setActive(false)
+            advanceTimeBy(5_000)
+            runCurrent()
+            assertEquals(2, probes)
+            assertEquals(2, syncAttempts)
+            assertEquals(1, completedSyncs)
+
+            // Next tick throws a child CancellationException from attempt(); poller must still survive!
+            advanceTimeBy(5_000)
+            runCurrent()
+            assertTrue(job.isActive)
+
+            // After the 1s retry delay, polling resumes normally.
+            advanceTimeBy(1_000)
+            runCurrent()
+            assertEquals(3, probes)
+
+            owner.lifecycle.currentState = Lifecycle.State.DESTROYED
+            job.join()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun cloudRecordStoreClearDeletesOwnerAtomicallyWithoutAffectingOtherOwner() {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val store = PhoneCloudRecordStore(ctx)
+        try {
+            store.save("owner-a", "rec-1", "1", "h1")
+            store.advance("owner-a", "10")
+            store.saveDocument("owner-a", "doc-1", "1", "{}", CloudFormatAccess.WRITABLE)
+            store.pending("owner-a", "pend-1", "{}")
+            store.saveRawEnvelope("owner-a", "env-1", "{}")
+            store.quarantine("owner-a", QuarantinedCloudRecord("q-1", "1", 1, "r", "{}"))
+
+            store.save("owner-b", "rec-2", "2", "h2")
+            store.advance("owner-b", "20")
+
+            store.clear("owner-a")
+
+            assertNull(store.record("owner-a", "rec-1"))
+            assertEquals("0", store.cursor("owner-a"))
+            assertNull(store.document("owner-a", "doc-1"))
+            assertNull(store.pendingValue("owner-a", "pend-1"))
+            assertNull(store.rawEnvelope("owner-a", "env-1"))
+            assertTrue(store.quarantined("owner-a").isEmpty())
+
+            assertEquals("2" to "h2", store.record("owner-b", "rec-2"))
+            assertEquals("20", store.cursor("owner-b"))
+        } finally {
+            store.close()
+        }
+    }
 }

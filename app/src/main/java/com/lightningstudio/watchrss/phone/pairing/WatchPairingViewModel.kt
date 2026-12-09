@@ -24,6 +24,7 @@ data class PairingOwner(val userId:String,val backendBaseUrl:String,val epoch:St
 enum class PairingCameraPermission { NOT_REQUESTED, REQUEST_REQUIRED, GRANTED, DENIED, BLOCKED }
 sealed interface WatchPairingState {
     data object Idle:WatchPairingState
+    data class NeedsLogin(val message:String="请先登录腕上RSS账号"):WatchPairingState
     data object PreparingCloud:WatchPairingState
     data class NeedsKey(val existingCloud:Boolean):WatchPairingState
     data class Scanning(val permission:PairingCameraPermission):WatchPairingState
@@ -91,11 +92,13 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
     private var grant:PairingCloudGrant?=null
     private var bound=false;private var cloudReady=false;private var finished=false;private var sasConfirmed=false;private var deliverCloudKey=true
     private var universalMode=false;private var deferredCloudPreparation=false
+    private var lastDeepLinkUri:String?=null;private var pendingDeepLinkUri:String?=null;private var pendingDeepLinkRouter:UniversalQrScanRouter?=null
     private val observer=workScope.launch {
         ports.changes.collect {
             if(owner!=null && !sameOwner()) { invalidate("账号或云资料库已变化，请重新开始扫码绑定");return@collect }
             if(watchQrJob?.isActive==true && !sameWatchQrOwner()) clearWatchQrRequest()
             if(state.value is WatchPairingState.NeedsKey && work?.isActive!=true) prepareScan()
+            if(state.value is WatchPairingState.NeedsLogin && work?.isActive!=true && ports.currentOwner()!=null) resumePendingDeepLinkIfLoggedIn()
         }
     }
     private fun sameOwner():Boolean {
@@ -141,6 +144,59 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
         mutable.value = WatchPairingState.Scanning(
             if (cameraGranted) PairingCameraPermission.GRANTED else PairingCameraPermission.REQUEST_REQUIRED
         )
+    }
+    /** Direct entry from a `wrss-pair:` DeepLink without forcing camera permission first. */
+    fun startDeepLinkPairing(
+        rawUri: String,
+        router: UniversalQrScanRouter = UniversalQrScanRouter(now = now)
+    ): Boolean {
+        val normalized = WatchPairingDeepLink.normalize(rawUri) ?: return false
+        if (normalized == lastDeepLinkUri && state.value !is WatchPairingState.Idle) {
+            return false
+        }
+        resetPairing()
+        universalMode = true
+        deferredCloudPreparation = true
+        lastDeepLinkUri = normalized
+        val currentOwner = ports.currentOwner()
+        if (currentOwner == null) {
+            pendingDeepLinkUri = normalized
+            pendingDeepLinkRouter = router
+            mutable.value = WatchPairingState.NeedsLogin()
+            return true
+        }
+        owner = currentOwner
+        return when (val route = router.route(normalized)) {
+            is UniversalQrScanRoute.WatchPairing -> {
+                val descriptor = route.qr
+                launchWork { ticket ->
+                    try {
+                        qr = descriptor
+                        channel = ports.openChannel(descriptor, requireNotNull(owner))
+                        connectAndPrepare(ticket)
+                    } catch (error: Throwable) {
+                        if (qr == null) descriptor.destroy()
+                        throw error
+                    }
+                }
+                true
+            }
+            is UniversalQrScanRoute.Unsupported -> {
+                mutable.value = WatchPairingState.Failed(route.message, canRetry = true)
+                true
+            }
+        }
+    }
+    /** Resumes a DeepLink that arrived while logged out once the user finishes signing in. */
+    fun resumePendingDeepLinkIfLoggedIn(): Boolean {
+        if (state.value !is WatchPairingState.NeedsLogin) return false
+        val uri = pendingDeepLinkUri ?: return false
+        if (ports.currentOwner() == null) return false
+        val router = pendingDeepLinkRouter ?: UniversalQrScanRouter(now = now)
+        pendingDeepLinkUri = null
+        pendingDeepLinkRouter = null
+        lastDeepLinkUri = null
+        return startDeepLinkPairing(uri, router)
     }
     /** Once per retained ViewModel. Lead calls on Activity entry; camera permission remains user initiated. */
     fun onPageEntered() {
@@ -434,6 +490,7 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
     }
     fun retry(cameraPermissionGranted: Boolean = cameraGranted) {
         when(val current=state.value) {
+            is WatchPairingState.NeedsLogin -> resumePendingDeepLinkIfLoggedIn()
             is WatchPairingState.NeedsKey -> prepareScan()
             is WatchPairingState.Scanning -> if(current.permission!=PairingCameraPermission.GRANTED)mutable.value=WatchPairingState.Scanning(PairingCameraPermission.REQUEST_REQUIRED)
             is WatchPairingState.Done -> if(current.canRetry)launchWork {configure(it)}
@@ -453,6 +510,7 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
         generation.incrementAndGet();work?.cancel();work=null;release();owner=null
         bound=false;cloudReady=false;finished=false;sasConfirmed=false;deliverCloudKey=true
         universalMode=false;deferredCloudPreparation=false
+        lastDeepLinkUri=null;pendingDeepLinkUri=null;pendingDeepLinkRouter=null
         confirmationSequenceMax=PairingUxCodec.SEQUENCE_MAX;confirmationStatusCount=0
         consent=null;pendingStatus=null;accountConflict=false;replacing=false;replacementApproved=false
         mutableConfirmation.value=PairingConfirmation()

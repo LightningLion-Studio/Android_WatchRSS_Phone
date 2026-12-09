@@ -103,6 +103,12 @@
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="wrss-pair" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.OPENABLE" />
                 <data android:scheme="content" />
                 <data android:scheme="file" />
@@ -202,6 +208,7 @@
         <activity
             android:name=".WatchPairingActivity"
             android:exported="false"
+            android:launchMode="singleTop"
             android:theme="@style/Theme.WatchRSS" />
         <activity
             android:name=".DebugBluetoothSyncActivity"

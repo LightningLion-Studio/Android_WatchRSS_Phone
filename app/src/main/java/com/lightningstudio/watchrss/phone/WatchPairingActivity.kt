@@ -58,6 +58,7 @@ import com.lightningstudio.watchrss.phone.pairing.PairingCameraPermission
 import com.lightningstudio.watchrss.phone.pairing.PairingQrAnalyzer
 import com.lightningstudio.watchrss.phone.pairing.UniversalQrScanRoute
 import com.lightningstudio.watchrss.phone.pairing.UniversalQrScanRouter
+import com.lightningstudio.watchrss.phone.pairing.WatchPairingDeepLink
 import com.lightningstudio.watchrss.phone.pairing.WatchPairingState
 import com.lightningstudio.watchrss.phone.pairing.WatchPairingViewModel
 import com.lightningstudio.watchrss.phone.ui.theme.WatchRssPhoneTheme
@@ -75,20 +76,45 @@ class WatchPairingActivity : ComponentActivity() {
         }
     }
 
+    internal val pairingViewModel: WatchPairingViewModel get() = viewModel
+    private var consumedDeepLinkUri: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        consumedDeepLinkUri = savedInstanceState?.getString(KEY_CONSUMED_DEEP_LINK)
+        val initialDeepLinkUri = WatchPairingDeepLink.extractRawUri(intent)
+        if (initialDeepLinkUri != null && initialDeepLinkUri != consumedDeepLinkUri) {
+            consumedDeepLinkUri = initialDeepLinkUri
+            viewModel.startDeepLinkPairing(initialDeepLinkUri)
+        }
         val universalScannerMode = intent?.getStringExtra(EXTRA_ENTRY_MODE) == ENTRY_MODE_UNIVERSAL_SCANNER
+        val deepLinkMode = initialDeepLinkUri != null
         setContent {
             WatchRssPhoneTheme {
                 // This page also serves account-only binding. Cloud eligibility is checked during preparation.
                 WatchPairingScreen(
                     viewModel = viewModel,
                     universalScannerMode = universalScannerMode,
+                    deepLinkMode = deepLinkMode,
                     onClose = { viewModel.cancel(); finish() },
+                    onOpenLogin = { startActivity(AccountActivity.createIntent(this, finishAfterLogin = true)) },
                     onOpenCloudSync = { startActivity(AccountActivity.createIntent(this, section = AccountSection.CLOUD_SYNC, returnWhenCloudReady = true)) }
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val rawUri = WatchPairingDeepLink.extractRawUri(intent) ?: return
+        consumedDeepLinkUri = rawUri
+        viewModel.startDeepLinkPairing(rawUri)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        consumedDeepLinkUri?.let { outState.putString(KEY_CONSUMED_DEEP_LINK, it) }
+        super.onSaveInstanceState(outState)
     }
 
     override fun onStop() {
@@ -105,12 +131,16 @@ class WatchPairingActivity : ComponentActivity() {
         private const val EXTRA_ENTRY_MODE = "entry_mode"
         private const val ENTRY_MODE_WATCH_PAIRING = "watch_pairing"
         private const val ENTRY_MODE_UNIVERSAL_SCANNER = "universal_scanner"
+        private const val KEY_CONSUMED_DEEP_LINK = "consumed_deep_link_uri"
 
         fun createIntent(context: Context): Intent = Intent(context, WatchPairingActivity::class.java)
             .putExtra(EXTRA_ENTRY_MODE, ENTRY_MODE_WATCH_PAIRING)
 
         fun createUniversalScannerIntent(context: Context): Intent = Intent(context, WatchPairingActivity::class.java)
             .putExtra(EXTRA_ENTRY_MODE, ENTRY_MODE_UNIVERSAL_SCANNER)
+
+        fun createDeepLinkIntent(context: Context, rawUri: String): Intent =
+            Intent(Intent.ACTION_VIEW, Uri.parse(rawUri), context, WatchPairingActivity::class.java)
 
         internal fun launch(context: Context) {
             launchIntent(context, createIntent(context), "无法打开扫码绑定页面，请重试")
@@ -142,7 +172,9 @@ class WatchPairingActivity : ComponentActivity() {
 private fun WatchPairingScreen(
     viewModel: WatchPairingViewModel,
     universalScannerMode: Boolean,
+    deepLinkMode: Boolean,
     onClose: () -> Unit,
+    onOpenLogin: () -> Unit,
     onOpenCloudSync: () -> Unit
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -182,15 +214,18 @@ private fun WatchPairingScreen(
             viewModel.onCameraPermissionResult(true)
         // Back from recovering the cloud key: carry on to the camera instead of making the user start over.
         if (state is WatchPairingState.NeedsKey) viewModel.retry()
+        // Back from signing in: resume the pending DeepLink pairing automatically.
+        if (state is WatchPairingState.NeedsLogin) viewModel.resumePendingDeepLinkIfLoggedIn()
     }
     BackHandler(onBack = onClose)
     // Direct pairing asks the watch to show its code in the background while entering the camera immediately;
     // universal scanner also enters the camera immediately without blocking on cloud-sync detection.
+    // DeepLink mode skips camera permission and watch-QR broadcast until the user explicitly retries with camera.
     LaunchedEffect(Unit) {
-        if (!universalScannerMode) {
+        if (!deepLinkMode && !universalScannerMode) {
             viewModel.onPageEntered()
         }
-        if (state is WatchPairingState.Idle) {
+        if (!deepLinkMode && state is WatchPairingState.Idle) {
             viewModel.startUniversalScan(granted())
         }
     }
@@ -226,6 +261,12 @@ private fun WatchPairingScreen(
                         onClick = { viewModel.startUniversalScan(granted()) },
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("开始扫码") }
+                }
+                is WatchPairingState.NeedsLogin -> {
+                    Lead("请先登录账号")
+                    Muted("登录腕上RSS账号后，会自动继续绑定手表。")
+                    Button(onClick = onOpenLogin, modifier = Modifier.fillMaxWidth()) { Text("前往登录") }
+                    OutlinedButton(onClick = onClose, modifier = Modifier.fillMaxWidth()) { Text("关闭") }
                 }
                 WatchPairingState.PreparingCloud -> Progress("正在检查这台手机的云同步…")
                 is WatchPairingState.NeedsKey -> {

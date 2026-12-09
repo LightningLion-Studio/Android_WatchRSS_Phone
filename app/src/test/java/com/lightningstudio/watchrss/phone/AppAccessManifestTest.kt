@@ -18,6 +18,12 @@ class AppAccessManifestTest {
         assertEquals(listOf(".MainActivity"), exported)
         assertTrue(manifest.contains("android:name=\".HomeActivity\"\n            android:exported=\"false\""))
         assertTrue(manifest.contains("android:scheme=\"watchrss\" android:host=\"payment-return\""))
+        assertTrue(manifest.contains("<data android:scheme=\"wrss-pair\" />"))
+        assertTrue(
+            manifest.contains(
+                "android:name=\".WatchPairingActivity\"\n            android:exported=\"false\"\n            android:launchMode=\"singleTop\""
+            )
+        )
     }
 
     @Test

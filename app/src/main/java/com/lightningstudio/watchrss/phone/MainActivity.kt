@@ -40,6 +40,7 @@ import com.lightningstudio.watchrss.phone.account.RemoteEnvironment
 import com.lightningstudio.watchrss.phone.account.RemoteEnvironmentStore
 import com.lightningstudio.watchrss.phone.onboarding.OnboardingProfileBuilder
 import com.lightningstudio.watchrss.phone.onboarding.OnboardingProfileStore
+import com.lightningstudio.watchrss.phone.pairing.WatchPairingDeepLink
 import com.lightningstudio.watchrss.phone.privacy.PhonePrivacyConsentStore
 import com.lightningstudio.watchrss.phone.ui.theme.WatchRssPhoneTheme
 import kotlinx.coroutines.Job
@@ -102,6 +103,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         if (!(intent.data?.scheme == "watchrss" && intent.data?.host == "payment-return")) {
             pendingInbound = Intent(intent)
         }
@@ -140,6 +142,17 @@ class MainActivity : ComponentActivity() {
 
     private fun enterApplication() {
         val inbound = pendingInbound
+        val pairingDeepLink = WatchPairingDeepLink.extractRawUri(inbound)
+        if (pairingDeepLink != null) {
+            pendingInbound = null
+            startActivity(
+                WatchPairingActivity.createDeepLinkIntent(this, pairingDeepLink)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            )
+            finish()
+            overridePendingTransition(0, 0)
+            return
+        }
         val target = Intent(this, HomeActivity::class.java).apply {
             if (inbound != null) {
                 action = inbound.action

@@ -37,6 +37,7 @@ import com.lightningstudio.watchrss.phone.data.backup.WATCHRSS_BACKUP_MIME_TYPE
 import com.lightningstudio.watchrss.phone.data.importer.LocalFileImportTarget
 import com.lightningstudio.watchrss.phone.data.importer.classifyLocalFileImport
 import com.lightningstudio.watchrss.phone.data.note.NoteImportExportService
+import com.lightningstudio.watchrss.phone.pairing.WatchPairingDeepLink
 import com.lightningstudio.watchrss.phone.ui.MainScreen
 import com.lightningstudio.watchrss.phone.tips.TipParameters
 import com.lightningstudio.watchrss.phone.tips.TipParameterValues
@@ -678,6 +679,14 @@ class HomeActivity : ComponentActivity() {
 
     private fun handleInboundIntent(intent: Intent?) {
         if (intent == null) return
+        val pairingDeepLink = WatchPairingDeepLink.extractRawUri(intent)
+        if (pairingDeepLink != null) {
+            startActivity(
+                WatchPairingActivity.createDeepLinkIntent(this, pairingDeepLink)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            )
+            return
+        }
         val url = extractInboundUrl(intent)
         val fileUri = extractInboundFileUri(intent)
         if (fileUri != null) {

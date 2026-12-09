@@ -65,12 +65,13 @@ class UniversalQrScanRouter(
         const val WATCH_PAIRING_PREFIX = "wrss-pair:"
 
         fun watchPairingHandler(): UniversalQrScanHandler = UniversalQrScanHandler { raw, nowMillis ->
-            if (!raw.startsWith(WATCH_PAIRING_PREFIX)) return@UniversalQrScanHandler null
+            if (!raw.startsWith(WATCH_PAIRING_PREFIX, ignoreCase = true)) return@UniversalQrScanHandler null
+            val normalized = WATCH_PAIRING_PREFIX + raw.substring(WATCH_PAIRING_PREFIX.length)
             try {
-                UniversalQrScanRoute.WatchPairing(WatchPairingQr.parse(raw, nowMillis))
+                UniversalQrScanRoute.WatchPairing(WatchPairingQr.parse(normalized, nowMillis))
             } catch (error: PairingException) {
                 UniversalQrScanRoute.Unsupported(
-                    rawText = raw,
+                    rawText = normalized,
                     message = error.message?.takeIf { it.isNotBlank() }
                         ?: UniversalQrScanRoute.DEFAULT_UNSUPPORTED_MESSAGE
                 )

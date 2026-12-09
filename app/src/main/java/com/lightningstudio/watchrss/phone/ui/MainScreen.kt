@@ -1350,21 +1350,11 @@ fun MainScreen(
                                         )
                                     },
                                     onOpenImportedContent = {
-                                        val hasImportedBooks = uiState.rssSources.any {
-                                            ImportedContentIds.isImportedEpubSourceUrl(it.url) || it.url.startsWith("watchrss://book/")
-                                        }
-                                        if (uiState.importedContentArticles.isEmpty() && hasImportedBooks) {
-                                            navigateToTopLevelPage(
-                                                MainPage.IMPORTS,
-                                                usePager = !windowInfo.isMediumOrExpanded
-                                            )
-                                        } else {
-                                            navigateToContentChannel(
-                                                CONTENT_CHANNEL_IMPORTED_TEXT,
-                                                MainPage.RSS,
-                                                MainPage.DASHBOARD
-                                            )
-                                        }
+                                        navigateToContentChannel(
+                                            CONTENT_CHANNEL_IMPORTED_TEXT,
+                                            MainPage.RSS,
+                                            MainPage.DASHBOARD
+                                        )
                                     },
                                     onDismissMessage = onDismissMessage
                                 )
@@ -3003,7 +2993,7 @@ private fun DashboardImportCard(onClick: () -> Unit) {
 }
 
 @Composable
-private fun DashboardPage(
+internal fun DashboardPage(
     uiState: MainUiState,
     articlesBySource: Map<String, List<PhoneArticleEntity>>,
     contentPadding: PaddingValues,
@@ -3108,10 +3098,7 @@ private fun DashboardPage(
                                     favoriteCount = uiState.favorites.size,
                                     watchLaterCount = uiState.watchLater.size,
                                     independentCount = uiState.independentArticles.size,
-                                    importedContentCount = uiState.importedContentArticles.size +
-                                        uiState.rssSources.count {
-                                            ImportedContentIds.isImportedEpubSourceUrl(it.url) || it.url.startsWith("watchrss://book/")
-                                        },
+                                    importedContentCount = uiState.importedContentArticles.size,
                                     onOpenRss = onOpenRss,
                                     onOpenFavorites = onOpenFavorites,
                                     onOpenWatchLater = onOpenWatchLater,
@@ -3151,10 +3138,7 @@ private fun DashboardPage(
                             favoriteCount = uiState.favorites.size,
                             watchLaterCount = uiState.watchLater.size,
                             independentCount = uiState.independentArticles.size,
-                            importedContentCount = uiState.importedContentArticles.size +
-                                uiState.rssSources.count {
-                                    ImportedContentIds.isImportedEpubSourceUrl(it.url) || it.url.startsWith("watchrss://book/")
-                                },
+                            importedContentCount = uiState.importedContentArticles.size,
                             onOpenRss = onOpenRss,
                             onOpenFavorites = onOpenFavorites,
                             onOpenWatchLater = onOpenWatchLater,
@@ -3661,7 +3645,7 @@ private fun LibrarySummaryCard(
                 SummaryTile(
                     title = "导入内容",
                     value = "$importedContentCount 篇",
-                    supporting = "TXT / EPUB",
+                    supporting = "TXT",
                     icon = { Icon(Icons.Default.Description, contentDescription = null) },
                     onClick = onOpenImportedContent,
                     modifier = Modifier

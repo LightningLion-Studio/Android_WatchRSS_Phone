@@ -63,7 +63,7 @@ import java.util.concurrent.TimeUnit
 
 /** Only the HTTP service/host boundary is synthetic. All phone product components are real. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk=[35])
+@Config(sdk=[35], application=android.app.Application::class)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 class SyncV2P6ProductTest {
     private val user="12121212-1212-1212-1212-121212121212"
@@ -409,8 +409,8 @@ class SyncV2P6ProductTest {
                     val updated = async {
                         withTimeout(10_000) {
                             receiver.room.noteDao().observeNotes().first { notes ->
-                                if (notes.any { it.markdown == "before" }) initial.complete(Unit)
-                                notes.any { it.markdown == "after" }
+                                if (notes.any { it.plainText == "before" }) initial.complete(Unit)
+                                notes.any { it.plainText == "after" }
                             }
                         }
                     }
@@ -422,7 +422,8 @@ class SyncV2P6ProductTest {
                     receiver.sync()
 
                     assertEquals(checkpoints + 1, server.checkpoints)
-                    assertEquals("after", updated.await().single().markdown)
+                    assertEquals("after", updated.await().single().plainText)
+                    assertEquals("after", receiver.text())
                 }
             }
         }

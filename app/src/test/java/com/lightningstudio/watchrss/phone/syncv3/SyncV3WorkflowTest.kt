@@ -31,6 +31,9 @@ class SyncV3WorkflowTest {
             .body(body.toString().toResponseBody()).build()
     }
 
+    private fun fencedStatus(version: Long = 1) = JSONObject()
+        .put("migrationState", "migrating").put("libraryId", library).put("activeKeyVersion", version)
+
     private val Request.path get() = url.encodedPath.removePrefix("/functions/v1/sync/v3/")
     private fun Request.json() = Buffer().let {
         checkNotNull(body).writeTo(it)
@@ -291,6 +294,7 @@ class SyncV3WorkflowTest {
             paths.add(request.path)
             200 to when (request.path) {
                 "migration/begin" -> JSONObject().put("status", "granted").put("libraryId", library).put("state", "precopy")
+                "status" -> fencedStatus()
                 "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
                 "bootstrap" -> JSONObject().put("libraryId", library).put("snapshotSeq", "0").put("entities", JSONArray())
                     .put("hasMore", false)
@@ -305,10 +309,10 @@ class SyncV3WorkflowTest {
         val engine = SyncV3Engine(client, codec, State())
         val driver = SyncV3Migration(client, engine, codec, object : SyncV3Migration.Input {
             override suspend fun preCopy(library: String) { copied = library }
-            override suspend fun project(fence: JSONObject) = emptyList<SyncV3Intent>()
+            override suspend fun project(fence: JSONObject, version: Long) = emptyList<SyncV3Intent>()
         }, now = { 0L })
         val admission = SyncV3Migration.Admission(true, true, true, false, 19)
-        assertEquals("defer", driver.drive(admission, "head", 1).status)
+        assertEquals("defer", driver.drive(admission, "head").status)
         assertTrue(paths.isEmpty())
         val flag = com.lightningstudio.watchrss.phone.features.FeatureRegistry.sync3
         fun enabled(percent: Int): Boolean {
@@ -320,11 +324,11 @@ class SyncV3WorkflowTest {
                 config.rollout(flag), "install", true, 1, null
             ).enabled
         }
-        assertEquals("defer", driver.drive(admission.copy(enabled = enabled(0), charging = true), "head", 1).status)
+        assertEquals("defer", driver.drive(admission.copy(enabled = enabled(0), charging = true), "head").status)
         assertTrue(paths.isEmpty())
-        assertEquals("active", driver.drive(admission.copy(enabled = enabled(100), charging = true), "head", 1).status)
+        assertEquals("active", driver.drive(admission.copy(enabled = enabled(100), charging = true), "head").status)
         assertEquals(library, copied)
-        assertEquals(listOf("migration/begin", "migration/fence", "bootstrap", "migration/activate"), paths)
+        assertEquals(listOf("migration/begin", "migration/fence", "status", "bootstrap", "migration/activate"), paths)
     }
 
     @Test fun mismatchedV2FenceNeverImportsAndMatchingFenceActivates() = runBlocking {
@@ -335,6 +339,7 @@ class SyncV3WorkflowTest {
             calls.add(request.path)
             200 to when (request.path) {
                 "migration/begin" -> JSONObject().put("status", "granted").put("state", "precopy").put("libraryId", library)
+                "status" -> fencedStatus()
                 "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
                     .put("serverRevision", "42").put("commitOid", head)
                 "bootstrap" -> JSONObject().put("libraryId", library).put("snapshotSeq", "0")
@@ -346,18 +351,39 @@ class SyncV3WorkflowTest {
         }
         val driver = SyncV3Migration(client, SyncV3Engine(client, codec, State()), codec, object : SyncV3Migration.Input {
             override suspend fun preCopy(library: String) = Unit
-            override suspend fun project(fence: JSONObject): List<SyncV3Intent> {
+            override suspend fun project(fence: JSONObject, version: Long): List<SyncV3Intent> {
                 com.lightningstudio.watchrss.phone.syncv2.verifyV3FenceHead(fence, observedRevision, head)
                 return emptyList()
             }
         }, now = { 0L })
         val power = SyncV3Migration.Admission(true, true, true, false, 80)
-        assertEquals("retry", driver.drive(power, "head", 1).status)
-        assertEquals(listOf("migration/begin", "migration/fence", "migration/abort"), calls)
+        assertEquals("retry", driver.drive(power, "head").status)
+        assertEquals(listOf("migration/begin", "migration/fence", "status", "migration/abort"), calls)
         calls.clear()
         observedRevision = "42"
-        assertEquals("active", driver.drive(power, "head", 1).status)
-        assertEquals(listOf("migration/begin", "migration/fence", "bootstrap", "migration/activate"), calls)
+        assertEquals("active", driver.drive(power, "head").status)
+        assertEquals(listOf("migration/begin", "migration/fence", "status", "bootstrap", "migration/activate"), calls)
+    }
+
+    @Test fun migrationPropagatesV2UpgradeRequiredWithoutRetry() = runBlocking {
+        val rejection = com.lightningstudio.watchrss.phone.syncv2.SyncV2CloudError(
+            "unsupported_feature", httpStatus = 426)
+        val client = http { request ->
+            200 to when (request.path) {
+                "migration/begin" -> JSONObject().put("status", "granted").put("libraryId", library)
+                "status" -> fencedStatus()
+                "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
+                "migration/abort" -> JSONObject()
+                else -> error(request.path)
+            }
+        }
+        val driver = SyncV3Migration(client, SyncV3Engine(client, codec, State()), codec, object : SyncV3Migration.Input {
+            override suspend fun preCopy(library: String) = Unit
+            override suspend fun project(fence: JSONObject, version: Long): List<SyncV3Intent> = throw rejection
+        }, now = { 0L })
+        val failure = runCatching { driver.drive(SyncV3Migration.Admission(true, true, true, true, 100), "head") }.exceptionOrNull()
+        assertSame(rejection, failure)
+        assertTrue(com.lightningstudio.watchrss.phone.cloud.serverRequiresCloudClientUpgrade(rejection))
     }
 
     @Test fun migrationFailureLogsAndAbortsWithRealErrorCode() = runBlocking {
@@ -366,6 +392,7 @@ class SyncV3WorkflowTest {
         val client = http { request ->
             200 to when (request.path) {
                 "migration/begin" -> JSONObject().put("status", "granted").put("state", "precopy").put("libraryId", library)
+                "status" -> fencedStatus()
                 "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
                 "migration/abort" -> {
                     abortReason = request.json().getString("reason")
@@ -376,11 +403,11 @@ class SyncV3WorkflowTest {
         }
         val driver = SyncV3Migration(client, SyncV3Engine(client, codec, State()), codec, object : SyncV3Migration.Input {
             override suspend fun preCopy(library: String) = Unit
-            override suspend fun project(fence: JSONObject): List<SyncV3Intent> {
+            override suspend fun project(fence: JSONObject, version: Long): List<SyncV3Intent> {
                 throw SyncV3Error("client_blob_unavailable")
             }
         }, now = { 0L }, diagnostic = diagnostics::add)
-        val outcome = driver.drive(SyncV3Migration.Admission(true, true, true, true, 100), "head", 1)
+        val outcome = driver.drive(SyncV3Migration.Admission(true, true, true, true, 100), "head")
         assertEquals("retry", outcome.status)
         assertEquals("client_blob_unavailable", abortReason)
         assertEquals(listOf("sync_v3_migration_failed:fenced=true:error=SyncV3Error:code=client_blob_unavailable"), diagnostics)
@@ -406,9 +433,11 @@ class SyncV3WorkflowTest {
             200 to when (request.path) {
                 "migration/begin" -> JSONObject().put("status", "granted").put("state", "precopy")
                     .put("libraryId", library)
+                "status" -> fencedStatus(3)
                 "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
                 "migration/import" -> {
                     val rows = request.json().getJSONArray("ops").objects()
+                    assertTrue(rows.all { it.getLong("keyVersion") == 3L })
                     val bytes = checkNotNull(request.body).contentLength()
                     assertTrue(rows.size <= V3_OP_BATCH_COUNT)
                     assertTrue(bytes <= V3_OP_BATCH_BYTES)
@@ -431,7 +460,7 @@ class SyncV3WorkflowTest {
         val engine = SyncV3Engine(client, codec, State())
         val driver = SyncV3Migration(client, engine, codec, object : SyncV3Migration.Input {
             override suspend fun preCopy(library: String) = Unit
-            override suspend fun project(fence: JSONObject) = listOf(
+            override suspend fun project(fence: JSONObject, version: Long) = listOf(
                 intent("book_progress", "a", JSONObject().put("synthetic", "x".repeat(230_000))),
                 intent("book_progress", "b", JSONObject().put("synthetic", "x".repeat(230_000))),
                 intent("book", "a", JSONObject()),
@@ -439,7 +468,7 @@ class SyncV3WorkflowTest {
             )
         }, now = { 0L })
         val admission = SyncV3Migration.Admission(true, true, true, true, 100)
-        assertEquals("active", driver.drive(admission, "head", 1).status)
+        assertEquals("active", driver.drive(admission, "head").status)
         assertEquals(listOf(3, 1), sizes)
         assertEquals(listOf("book", "book", "book_progress", "book_progress"),
             applied.map { it.getString("entityType") })

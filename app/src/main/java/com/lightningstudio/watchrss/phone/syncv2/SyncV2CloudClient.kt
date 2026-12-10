@@ -7,6 +7,7 @@ import com.lightningstudio.watchrss.phone.cloud.CloudHeadReply
 import com.lightningstudio.watchrss.phone.cloud.CloudHeadDeviceSessionRejected
 import com.lightningstudio.watchrss.phone.cloud.isRefreshableCloudDeviceSessionError
 import com.lightningstudio.watchrss.phone.network.CloudCallCancellation
+import com.lightningstudio.watchrss.phone.network.withWatchRssAppVersionHeader
 import com.lightningstudio.watchrss.phone.network.limitToDeadline
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asContextElement
@@ -149,6 +150,8 @@ internal class SyncV2CloudClient(
     }
     private fun authenticatedRequest(session: Session, url: HttpUrl, raw: Boolean = false) =
         Request.Builder().url(url)
+            .withWatchRssAppVersionHeader()
+            .header("X-WatchRSS-Sync-Capability", "3")
             .header("Authorization", "Bearer ${session.bearer}")
             .header("apikey", session.apiKey)
             .header("x-watchrss-cloud-device-id", session.legacyDeviceId)
@@ -176,8 +179,9 @@ internal class SyncV2CloudClient(
                         val details = error.optJSONObject("details") ?: JSONObject()
                         if (cloudResetSignal(response.code, code, null, details.optJSONArray("requiredFeatures"))) {
                             onCloudReset(active().userId, response.code == 426)
-                            throw SyncV2CloudError(code, details = details)
+                            throw SyncV2CloudError(code, details = details, httpStatus = response.code)
                         }
+                        if (response.code == 426) throw SyncV2CloudError(code, details = details, httpStatus = 426)
                         throw IOException("Account head HTTP ${response.code}")
                     }
                     304 -> CloudHeadReply.Unchanged

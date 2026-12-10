@@ -47,6 +47,20 @@ class SyncV2P2HttpTest {
         assertEquals(session.legacyEpoch,request.getHeader("x-watchrss-library-epoch"));assertEquals(session.legacyGeneration,request.getHeader("x-watchrss-content-generation"))
         assertEquals(account,session.accountId)
     }
+    @Test fun sendsSyncV3CapabilityAndAppVersionOnV2Requests() {
+        val server = server { MockResponse().setResponseCode(304) }
+        client(server).use { client ->
+            client.capabilities()
+            kotlinx.coroutines.runBlocking { client.accountHead(null, null) }
+        }
+        repeat(2) {
+            val request = server.takeRequest()
+            assertEquals("3", request.getHeader("X-WatchRSS-Sync-Capability"))
+            assertEquals(com.lightningstudio.watchrss.phone.network.watchRssAppVersionHeaderValue(),
+                request.getHeader("X-WatchRSS-App-Version"))
+        }
+    }
+
     @Test fun c1SeparateDeviceAuthorizationHeaderIsPreserved() {
         val s=server{response(dto())};val c=client(s,{session.copy(deviceAuthorization="synthetic-device-session-proof")});c.capabilities()
         val r=s.takeRequest();assertEquals("synthetic-device-session-proof",r.getHeader("x-watchrss-device-authorization"));assertEquals(session.legacyDeviceId,r.getHeader("x-watchrss-cloud-device-id"))

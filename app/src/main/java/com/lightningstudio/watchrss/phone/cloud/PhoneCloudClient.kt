@@ -942,7 +942,8 @@ internal class CloudDeviceAuthorizationException : IOException("设备身份需�
 
 internal fun serverRequiresCloudClientUpgrade(error:Throwable):Boolean =
     error is com.lightningstudio.watchrss.phone.syncv3.SyncV3HttpError && error.status == 426 ||
-    error is com.lightningstudio.watchrss.phone.syncv2.SyncV2CloudError && error.code=="upgrade_required" ||
+    error is com.lightningstudio.watchrss.phone.syncv2.SyncV2CloudError &&
+        (error.httpStatus == 426 || error.code == "upgrade_required") ||
         error is CloudHttpException && error.status==426 && error.serverResponse && declaresCloudClientUpgrade(error.detail)
 
 internal fun isLegacySyncFence(error: Throwable): Boolean {

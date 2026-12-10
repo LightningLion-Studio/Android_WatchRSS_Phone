@@ -1,5 +1,6 @@
 package com.lightningstudio.watchrss.phone.syncv3
 
+import com.lightningstudio.watchrss.phone.cloud.serverRequiresCloudClientUpgrade
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
@@ -25,7 +26,7 @@ internal class SyncV3Migration(
     interface Input {
         suspend fun preCopy(library: String)
         /** Pull the fenced v2 head and include the current local dirty set in the projection. */
-        suspend fun project(fence: JSONObject): List<SyncV3Intent>
+        suspend fun project(fence: JSONObject, version: Long): List<SyncV3Intent>
     }
 
     data class Admission(val enabled: Boolean, val hasKey: Boolean, val v2Idle: Boolean,
@@ -35,7 +36,7 @@ internal class SyncV3Migration(
 
     data class Outcome(val status: String, val retryMillis: Long? = null)
 
-    suspend fun drive(admission: Admission, mode: String, version: Long): Outcome {
+    suspend fun drive(admission: Admission, mode: String): Outcome {
         require(mode in setOf("head", "local"))
         if (!admission.canDrive) return Outcome("defer")
         val lease = http.beginMigration()
@@ -64,8 +65,14 @@ internal class SyncV3Migration(
                     val remaining = minOf(300_000, frozen.getLong("fenceDeadlineMs") - now())
                     if (remaining <= 0) throw SyncV3Error("fence_expired")
                     withTimeout(remaining) {
+                        // The fence synchronizes the v3 key version with the current cloud commitments.
+                        val statusAfterFence = http.status()
+                        if (syncV3Track(statusAfterFence) != SyncV3Track.FENCED ||
+                            statusAfterFence.getString("libraryId") != library) throw SyncV3Error("library_changed")
+                        val version = statusAfterFence.getLong("activeKeyVersion")
+                        if (!codec.hasKey(version)) throw SyncV3Error("client_key_unavailable")
                         repeat(4) { round ->
-                            val intents = input.project(frozen).sortedBy { it.entity.key.order }
+                            val intents = input.project(frozen, version).sortedBy { it.entity.key.order }
                             val expected = import(library, version, intents)
                             try {
                                 val active = http.activate(expected)
@@ -91,7 +98,7 @@ internal class SyncV3Migration(
                 }
             }
             if (error is CancellationException && error !is kotlinx.coroutines.TimeoutCancellationException) throw error
-            if (error is SyncV3HttpError && error.status == 426) throw error
+            if (serverRequiresCloudClientUpgrade(error)) throw error
             val serverDelay = (error as? SyncV3HttpError)?.retryMillis
             val attempt = lease.optInt("attempt", 1).coerceIn(1, 5)
             return Outcome("retry", serverDelay ?: if (fenced.get()) 300_000L shl (attempt - 1) else 30_000L)

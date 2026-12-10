@@ -954,7 +954,7 @@ class SyncV2P6ProductTest {
         java.security.Security.removeProvider(cloudKeyProvider)
     }
 
-    @Test fun resetRoundConsumesReadyAndRevokedDeviceCanRecoverSameSyncV2Scope() = runBlocking {
+    private fun initializeInertResetWorker() {
         // The manifest is disabled in this fixture. Keep the scheduled retry inert
         // while the test drives the reset round directly through the service.
         val context = RuntimeEnvironment.getApplication()
@@ -964,6 +964,69 @@ class SyncV2P6ProductTest {
                 .setTaskExecutor { }
                 .build())
         }
+    }
+
+    @Test fun activeV3ResetRecoversWithVerifiedKeysAndKeepsPendingNote() = runBlocking {
+        initializeInertResetWorker()
+        Server().use { server -> Host(server, "v3-reset", bodyChannel = false).use { host ->
+            ServiceEntry(host).use { entry ->
+                val scope = entry.prepareResetRound()
+                entry.settings.clearResetAuthorization(scope)
+                host.note("Unsynced note from before reset")
+                entry.syncV3Status = 200
+                val status = JSONObject().put("migrationState", "v2_retired").put("accountId", user)
+                    .put("libraryId", "66666666-7777-4888-8999-aaaaaaaaaaaa").put("activeKeyVersion", 2)
+                entry.syncV3StatusBody = status
+                assertTrue(runCatching { entry.recoverResetDevice() }.exceptionOrNull() is
+                    com.lightningstudio.watchrss.phone.cloud.CloudTrustException)
+                assertNotNull(entry.settings.resetPause(scope))
+                status.put("activeKeyVersion", 1)
+                entry.recoverResetDevice()
+                assertEquals(2, entry.syncV3StatusCalls)
+                assertNull(entry.settings.resetPause(scope))
+                assertEquals(entry.settings.libraryEpoch, entry.settings.resetReady(scope))
+                assertEquals(0, server.http.requestCount)
+                assertEquals("Unsynced note from before reset", host.text())
+
+                status.put("headSeq", "0").put("writable", true)
+                val library = status.getString("libraryId")
+                val uploaded = mutableListOf<String>()
+                entry.syncV3ExtraHandler = { request ->
+                    val path = request.url.encodedPath.substringAfter("/sync/v3/")
+                    fun body() = JSONObject(okio.Buffer().also { request.body!!.writeTo(it) }.readUtf8())
+                    when {
+                        path == "bootstrap" -> 200 to JSONObject().put("libraryId", library)
+                            .put("snapshotSeq", "0").put("entities", JSONArray()).put("hasMore", false)
+                        path == "updates" -> 200 to JSONObject().put("libraryId", library)
+                            .put("nextAfter", "0").put("ops", JSONArray()).put("hasMore", false)
+                        path == "blobs/check" -> 200 to JSONObject().put("present", JSONArray())
+                            .put("missing", body().getJSONArray("cids"))
+                        path.startsWith("blobs/") && request.method == "PUT" -> 200 to JSONObject()
+                        path == "ops" -> {
+                            val ops = body().getJSONArray("ops")
+                            val results = JSONArray()
+                            for (index in 0 until ops.length()) {
+                                val op = ops.getJSONObject(index)
+                                if (op.getString("entityType") == "note") uploaded.add(op.getString("entityId"))
+                                results.put(JSONObject().put("opId", op.getString("opId"))
+                                    .put("status", "applied").put("newVersion", "1"))
+                            }
+                            200 to JSONObject().put("results", results)
+                        }
+                        else -> null
+                    }
+                }
+                assertTrue(entry.sync(manual = true).completed)
+                assertEquals(listOf("note"), uploaded)
+                assertEquals(entry.settings.libraryEpoch, entry.settings.appliedResetEpoch)
+                assertNull(entry.settings.resetReady(scope))
+                assertEquals(0, server.http.requestCount)
+            }
+        } }
+    }
+
+    @Test fun resetRoundConsumesReadyAndRevokedDeviceCanRecoverSameSyncV2Scope() = runBlocking {
+        initializeInertResetWorker()
         Server().use { server -> Host(server, "reset-device", bodyChannel = false).use { host ->
             ServiceEntry(host).use { entry ->
                 val scope = entry.prepareResetRound()

@@ -57,7 +57,7 @@ class SyncV3PhoneRecoveryTest {
     private fun status() = JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", true)
 
     private fun runtime(server: Server, diagnostic: (String) -> Unit = {}) = SyncV3PhoneRuntime(
-        server.http, room, "account", account, "phone", mapOf(1 to ByteArray(32)), scratch.root,
+        server.http, room, "account", account, "phone", mapOf(1 to ByteArray(32), 3 to ByteArray(32)), scratch.root,
         scratch.root, ImportedBookStore(room, books, null, "phone"), {}, diagnostic
     )
 
@@ -145,6 +145,8 @@ class SyncV3PhoneRecoveryTest {
         }
 
         assertEquals("active", outcome.status)
+        assertTrue(server.ops.all { it.getLong("keyVersion") == 3L })
+        assertTrue(server.blobBytes.values.all { SyncV3BlobCodec.parseHeader(it).version == 3L })
         val bookOp = server.ops.single { it.getString("entityId") == book }
         val payload = codec.open(bookOp)
         val bodyCid = payload.getString("bodyManifestCid")
@@ -221,6 +223,7 @@ class SyncV3PhoneRecoveryTest {
             }
             val reply = when {
                 path == "migration/begin" -> JSONObject().put("status", "granted").put("libraryId", library).put("state", "precopy")
+                path == "status" -> status().put("migrationState", "migrating").put("activeKeyVersion", 3)
                 path == "migration/fence" -> JSONObject().put("libraryId", library)
                     .put("fenceDeadlineMs", System.currentTimeMillis() + 120_000)
                 path == "migration/activate" -> {

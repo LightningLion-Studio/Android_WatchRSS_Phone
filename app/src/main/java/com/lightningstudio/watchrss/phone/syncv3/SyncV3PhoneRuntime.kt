@@ -125,14 +125,13 @@ internal class SyncV3PhoneRuntime(
     ): SyncV3Migration.Outcome {
         http.observeStatus(status)
         var library: String? = status.stringOrNull("libraryId")
-        val version = status.getLong("activeKeyVersion")
         return SyncV3Migration(http, engine, codec, object : SyncV3Migration.Input {
             override suspend fun preCopy(library: String) {
                 check()
                 // No bookshelf media uploads during the v2 control-plane cutover.
             }
 
-            override suspend fun project(fence: JSONObject): List<SyncV3Intent> {
+            override suspend fun project(fence: JSONObject, version: Long): List<SyncV3Intent> {
                 val frozenLibrary = fence.getString("libraryId")
                 if (library != null && library != frozenLibrary) throw SyncV3Error("library_changed")
                 library = frozenLibrary
@@ -181,7 +180,7 @@ internal class SyncV3PhoneRuntime(
                 }
                 return projected
             }
-        }, diagnostic = diagnostic, blob = { cid -> check(); localBlob(cid)?.readBytes() ?: cache.read(cid) }, canContinue = canContinue).drive(admission, "head", version)
+        }, diagnostic = diagnostic, blob = { cid -> check(); localBlob(cid)?.readBytes() ?: cache.read(cid) }, canContinue = canContinue).drive(admission, "head")
     }
 
     private fun bindLegacyCarrier(

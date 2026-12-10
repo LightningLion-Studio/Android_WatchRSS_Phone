@@ -1141,6 +1141,34 @@ class PhoneCloudSyncService(
         client.useContentGeneration(session, generation)
     }
 
+    private suspend fun hasActiveResetLibrary(session: PhoneAccountSession, bootstrap: CloudBootstrap): Boolean {
+        val status = try {
+            client.syncV3(session).status()
+        } catch (error: SyncV3HttpError) {
+            if (error.code == "device_revoked") invalidateEpoch(session, "cloud_device_revoked")
+            if (!syncV3Activated(session) && (error.status == 404 || error.status == 503 && error.reason == "disabled")) {
+                return false
+            }
+            throw error
+        }
+        checkCloudEpoch(session, bootstrap.libraryEpoch)
+        when (syncV3Track(status)) {
+            SyncV3Track.PROVISION, SyncV3Track.V2 -> return false
+            SyncV3Track.V3 -> Unit
+            else -> throw CloudResetUiFailure("云端资料库正在迁移，请稍后重试")
+        }
+
+        // Status exposes a library ID, not the cloud epoch. The committed key version
+        // increases across resets and binds this library to the verified bootstrap.
+        val library = status.getString("libraryId")
+        val version = status.getLong("activeKeyVersion")
+        if (status.getString("accountId") != session.userId ||
+            java.util.UUID.fromString(library).toString() != library ||
+            version != bootstrap.keyCommitments.maxOfOrNull { it.keyVersion }?.toLong() ||
+            version.toInt() !in keyManager.keyVersions(session.userId)) throw CloudTrustException()
+        return true
+    }
+
     private suspend fun resumeResetWithKey(session: PhoneAccountSession, bootstrap: CloudBootstrap) {
         verifyLocalKeys(session, bootstrap)
         registerCurrentDevice(session, bootstrap.libraryEpoch)
@@ -1148,10 +1176,14 @@ class PhoneCloudSyncService(
         initializingCloudReset = session.userId to bootstrap.libraryEpoch
         try {
             stageResetSources(session, bootstrap)
-            val ready = syncV2Product.sync(bootstrap.syncV2, expectedUserId = session.userId, initializeOnly = true)
-            if (!ready.enabled) throw CloudResetUiFailure("当前无法初始化新云存储，本机待同步内容已保留")
+            val activeV3 = hasActiveResetLibrary(session, bootstrap)
+            if (!activeV3) {
+                val ready = syncV2Product.sync(bootstrap.syncV2, expectedUserId = session.userId, initializeOnly = true)
+                if (!ready.enabled) throw CloudResetUiFailure("当前无法初始化新云存储，本机待同步内容已保留")
+            }
             synchronized(syncStateLock) {
                 checkCloudEpoch(session, bootstrap.libraryEpoch)
+                if (activeV3) keyManager.syncV2Write(session.userId, "sync-v3-active", "1")
                 settings.setResetReady(client.scopeId(session), bootstrap.libraryEpoch)
                 settings.setResetPause(client.scopeId(session), null)
             }
@@ -2221,6 +2253,10 @@ class PhoneCloudSyncService(
                     if (!adopted) {
                         update(CloudSyncPhase.IDLE, "本机备忘录有未同步修改，云端资料库暂未接入", ready.member)
                         return@SyncV3DualTrack
+                    }
+                    if (ready.syncV2ResetScope != null) synchronized(syncStateLock) {
+                        checkCloudEpoch(session, ready.libraryEpoch)
+                        settings.completeResetSync(scope, ready.libraryEpoch)
                     }
                     settings.formatUpgradeRequiredVersion = 0
                     _formatStatus.value = _formatStatus.value.copy(upgradeRequired = false)

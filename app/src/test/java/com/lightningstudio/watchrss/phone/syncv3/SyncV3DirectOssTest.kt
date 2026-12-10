@@ -898,6 +898,8 @@ class SyncV3DirectOssTest {
                     }
                     jsonResponse(req, 200, JSONObject().put("results", results))
                 }
+                "status" -> jsonResponse(req, 200, statusJson(directUpload = true, directDownload = true)
+                    .put("migrationState", "migrating"))
                 "migration/begin" -> jsonResponse(
                     req, 200, JSONObject().put("status", "granted").put("state", "precopy").put("libraryId", library)
                 )
@@ -952,7 +954,7 @@ class SyncV3DirectOssTest {
             codec = opCodec,
             input = object : SyncV3Migration.Input {
                 override suspend fun preCopy(library: String) = Unit
-                override suspend fun project(fence: JSONObject) = listOf(
+                override suspend fun project(fence: JSONObject, version: Long) = listOf(
                     SyncV3Intent(
                         SyncV3Entity(SyncV3EntityKey("note", "n-mig"), "0", hlc, JSONObject().put("noteId", "n-mig")),
                         "0",
@@ -965,7 +967,7 @@ class SyncV3DirectOssTest {
         )
         assertEquals(
             "active",
-            migration.drive(SyncV3Migration.Admission(true, true, true, true, 100), "head", 1).status
+            migration.drive(SyncV3Migration.Admission(true, true, true, true, 100), "head").status
         )
         assertEquals(2, intentCalls.get())
         assertEquals(2, commitCalls.get())

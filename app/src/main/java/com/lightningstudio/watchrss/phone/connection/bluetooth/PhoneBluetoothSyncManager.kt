@@ -322,14 +322,15 @@ class PhoneBluetoothSyncManager(
             fields = mapOf("reusableSession" to (reusableSession != null), "hintAddress" to selectedAddress)
         )
         return OpenPairingRequest(
-            selectTarget = {
+            selectTargets = {
                 withContext(Dispatchers.IO) {
-                    client.pairingTarget(reusableSession?.device?.bluetoothAddress).also {
-                        selectedAddress = it.address
-                    }
+                    // An open session reaches one watch only. It has no other candidate to fall back to.
+                    client.pairingTargets(reusableSession?.device?.bluetoothAddress, sessionId)
+                        .let { if (reusableSession == null) it else it.take(1) }
                 }
             },
             exchange = { target, request ->
+                selectedAddress = target.address
                 withContext(Dispatchers.IO) {
                     (reusableSession?.exchange(request, sessionId) ?: client.exchange(request,
                         deviceAddress = target.address, sessionId = sessionId, rememberDeviceOnSuccess = false)).response

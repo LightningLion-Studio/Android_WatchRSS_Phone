@@ -615,21 +615,35 @@ class PhoneBluetoothSyncClient(
     fun capabilitiesFor(deviceAddress: String): PhoneWatchCapabilities? =
         synchronized(capabilitiesByAddress) { capabilitiesByAddress[deviceAddress] }
 
-    /** Inspect only: never launch a permission request or Bluetooth enable/pairing UI. */
+    /**
+     * Inspect only: never launch a permission request or Bluetooth enable/pairing UI.
+     * A pinned address yields that watch alone. Otherwise connected watches lead the bonded candidates.
+     */
     @SuppressLint("MissingPermission")
-    internal fun pairingTarget(deviceAddress: String? = null): PhoneBluetoothWatchDevice {
+    internal suspend fun pairingTargets(
+        deviceAddress: String? = null,
+        sessionId: String = BluetoothDebugLog.newSessionId("openPairing")
+    ): List<PhoneBluetoothWatchDevice> {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && ContextCompat.checkSelfPermission(
                 context, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
             throw WatchQrUnavailable(WatchQrNotOpenedReason.PERMISSION_MISSING)
-        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
+        val bluetoothManager = context.getSystemService(BluetoothManager::class.java)
+        val adapter = bluetoothManager?.adapter
             ?: throw WatchQrUnavailable(WatchQrNotOpenedReason.BLUETOOTH_OFF)
         if (!adapter.isEnabled) throw WatchQrUnavailable(WatchQrNotOpenedReason.BLUETOOTH_OFF)
-        val device = try {
-            selectBondedWatchDevice(adapter.bondedDevices.orEmpty(), deviceAddress, null)
+        val bondedDevices = adapter.bondedDevices.orEmpty()
+        val candidates = try {
+            bondedWatchCandidates(
+                bondedDevices, deviceAddress, null,
+                if (deviceAddress.isNullOrBlank()) {
+                    activeWatchDeviceAddresses(bluetoothManager, adapter, bondedDevices, sessionId)
+                } else emptySet()
+            )
         } catch (_: IllegalStateException) {
-            throw WatchQrUnavailable(WatchQrNotOpenedReason.NOT_PAIRED)
+            emptyList()
         }
-        return device.toWatchDevice()
+        if (candidates.isEmpty()) throw WatchQrUnavailable(WatchQrNotOpenedReason.NOT_PAIRED)
+        return candidates.map { it.toWatchDevice() }
     }
     @SuppressLint("MissingPermission")
     internal suspend fun probeLibrarySyncDevices(
@@ -2857,12 +2871,22 @@ class PhoneBluetoothSyncClient(
         }
     }
 
-    @SuppressLint("MissingPermission")
     private fun selectBondedWatchDevice(
         devices: Set<BluetoothDevice>,
         deviceAddress: String?,
         deviceNameHint: String?
-    ): BluetoothDevice {
+    ): BluetoothDevice =
+        bondedWatchCandidates(devices, deviceAddress, deviceNameHint, emptySet()).firstOrNull()
+            ?: error("未找到已配对手表蓝牙设备")
+
+    /** A pinned address yields that device alone. Otherwise the name hint leads the probe order. */
+    @SuppressLint("MissingPermission")
+    private fun bondedWatchCandidates(
+        devices: Set<BluetoothDevice>,
+        deviceAddress: String?,
+        deviceNameHint: String?,
+        activeWatchAddresses: Set<String>
+    ): List<BluetoothDevice> {
         devices.forEach { device ->
             Log.i(
                 TAG,
@@ -2871,18 +2895,13 @@ class PhoneBluetoothSyncClient(
         }
         val normalizedAddress = deviceAddress?.trim()?.uppercase()
         if (!normalizedAddress.isNullOrEmpty()) {
-            return devices.firstOrNull { it.address.uppercase() == normalizedAddress }
-                ?: error("未找到指定蓝牙设备：$deviceAddress")
+            return listOf(devices.firstOrNull { it.address.uppercase() == normalizedAddress }
+                ?: error("未找到指定蓝牙设备：$deviceAddress"))
         }
         val hint = deviceNameHint?.trim()?.lowercase().orEmpty()
-        if (hint.isNotEmpty()) {
-            devices.firstOrNull { it.name.orEmpty().lowercase().contains(hint) }?.let { return it }
-        }
-        cachedDeviceAddress()?.let { cachedAddress ->
-            devices.firstOrNull { it.address.equals(cachedAddress, ignoreCase = true) }?.let { return it }
-        }
-        return sortedWatchDevices(devices).firstOrNull()
-            ?: error("未找到已配对手表蓝牙设备")
+        val hinted = if (hint.isEmpty()) null else devices.firstOrNull { it.name.orEmpty().lowercase().contains(hint) }
+        return (listOfNotNull(hinted) + probeCandidateWatchDevices(devices, activeWatchAddresses))
+            .distinctBy { it.address.uppercase() }
     }
 
     @SuppressLint("MissingPermission")
@@ -2904,15 +2923,9 @@ class PhoneBluetoothSyncClient(
                 watchDevices.add(0, cachedDevice)
             }
         }
-        return watchDevices
-            .distinctBy { it.address.uppercase() }
-            .sortedBy { device ->
-                when {
-                    device.address.uppercase() in activeWatchAddresses -> 0
-                    cachedAddress != null && device.address.equals(cachedAddress, ignoreCase = true) -> 1
-                    else -> 2
-                }
-            }
+        return orderWatchCandidates(
+            watchDevices.distinctBy { it.address.uppercase() }, activeWatchAddresses, cachedAddress
+        ) { it.address }
     }
 
     @SuppressLint("MissingPermission")
@@ -3876,6 +3889,20 @@ internal fun pendingLateIpUpgradeDeviceId(
     ipUpgradeExpected &&
         it.isNotEmpty() &&
         transportOwner == "rfcomm"
+}
+
+/** Connected watches first, then the last synced watch. The given order breaks ties. */
+internal fun <T> orderWatchCandidates(
+    candidates: List<T>,
+    activeWatchAddresses: Set<String>,
+    cachedWatchAddress: String?,
+    address: (T) -> String
+): List<T> = candidates.sortedBy { candidate ->
+    when {
+        address(candidate).uppercase() in activeWatchAddresses -> 0
+        cachedWatchAddress != null && address(candidate).equals(cachedWatchAddress, ignoreCase = true) -> 1
+        else -> 2
+    }
 }
 
 internal fun shouldRetainProbeSession(

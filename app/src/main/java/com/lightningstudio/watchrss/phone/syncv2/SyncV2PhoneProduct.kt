@@ -65,6 +65,9 @@ internal class SyncV2RoundBudget(millis: Long) {
 
 private const val MAX_ARTICLE_MARKER_BYTES = 256
 
+// Persisted v2 work that a v3 fence would strand.
+private val V3_FENCE_BLOCKERS = listOf("pendingChoice", "pendingPublish", "pendingAccountAction")
+
 // The SQL probe must keep the same blank-text semantics as Kotlin's reader.
 private val articleBodyWhitespace = buildString {
     for (character in Char.MIN_VALUE..Char.MAX_VALUE) {
@@ -227,7 +230,44 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
         val assets: Map<String, SyncV2BodyCodec.MigrationCarrier> = emptyMap()
     )
 
+    /** In-memory idleness only. [settleBeforeV3Fence] covers the persisted v2 work. */
     internal val migrationIdle get() = !mutex.isLocked
+
+    private fun fenceRuntime(syncV2: JSONObject, userId: String): Runtime {
+        val account = current()?.takeIf { it.userId == userId } ?: SyncV2Codec.fail("authentication_required")
+        if (runtime?.account?.owner() != account.owner()) release()
+        announcement = JSONObject(syncV2.toString())
+        val live = runtime ?: open(account, syncV2, allowCreate = false)
+        live.life.check()
+        live.keys.refreshAuthenticated(keys, account.userId) { verifyKeys(account, it) }
+        return live
+    }
+
+    /**
+     * A v3 fence freezes v2 publication, so persisted v2 work must settle before the fence is requested.
+     * Reconciles a persisted signed publish. Returns null once nothing blocks the fence. Otherwise
+     * returns the blocking state field or the error code, and the ordinary v2 round reports it.
+     */
+    internal suspend fun settleBeforeV3Fence(
+        syncV2: JSONObject, userId: String, roundBudget: SyncV2RoundBudget? = null
+    ): String? = withContext(Dispatchers.IO) {
+        suspend fun settle() = mutex.withLock {
+            SyncV2CloudClient.runCancellable {
+                val live = fenceRuntime(syncV2, userId)
+                live.cloud.resumePublish()
+                val state = live.projection.state().body
+                // The round budget carries non-null results only.
+                V3_FENCE_BLOCKERS.firstOrNull { !state.isNull(it) }.orEmpty()
+            }
+        }
+        try {
+            (if (roundBudget == null) settle() else roundBudget.run { settle() }).ifEmpty { null }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            syncV2ErrorCode(error) ?: error.javaClass.simpleName.ifBlank { "unknown" }
+        }
+    }
 
     /** Read the authenticated v2 control head under the product's own lock. No v2 publication. */
     internal suspend fun followV3Fence(
@@ -235,14 +275,9 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
     ): V3FenceHead = withContext(Dispatchers.IO) {
         mutex.withLock {
             SyncV2CloudClient.runCancellable {
-                val account = current()?.takeIf { it.userId == userId } ?: SyncV2Codec.fail("authentication_required")
-                if (runtime?.account?.owner() != account.owner()) release()
-                announcement = JSONObject(syncV2.toString())
-                val live = runtime ?: open(account, syncV2, allowCreate = false)
-                live.life.check()
-                live.keys.refreshAuthenticated(keys, account.userId) { verifyKeys(account, it) }
+                val live = fenceRuntime(syncV2, userId)
                 val before = live.projection.state().body
-                if (listOf("pendingChoice", "pendingPublish", "pendingAccountAction").any { !before.isNull(it) })
+                if (V3_FENCE_BLOCKERS.any { !before.isNull(it) })
                     SyncV2Codec.fail("client_migration_v2_busy")
 
                 val head = fence.opt("commitOid") as? String

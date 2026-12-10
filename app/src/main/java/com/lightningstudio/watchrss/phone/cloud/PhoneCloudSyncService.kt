@@ -2275,6 +2275,13 @@ class PhoneCloudSyncService(
                 if (!admission.canDrive) return@migrate false
                 val announcement = bootstrap.syncV2 ?: return@migrate false
                 if (cloudResetPaused(session)) return@migrate false
+                // An existing fence already froze v2. Its driver aborts with client_migration_v2_busy.
+                if (syncV3Track(status) == SyncV3Track.V2) {
+                    product.settleBeforeV3Fence(announcement, session.userId, budget)?.let { blocker ->
+                        traceSync("sync_v3_migration_deferred:code=$blocker")
+                        return@migrate false
+                    }
+                }
                 val ready = prepareCloudSyncKeys(session, bootstrap)
                 val outcome = try {
                     openSyncV3(session, ready, canContinue = { manual || !bluetoothFence.active }).use { runtime ->

@@ -581,6 +581,24 @@ class SyncV2P6ProductTest {
             }finally{server.unblock.countDown();executor.shutdownNow()}
         }}}
     }
+    @Test fun persistedPublishSettlesBeforeTheV3FenceInsteadOfBlockingIt() {
+        Server().use {server->Host(server,"a").use {h->
+            h.note();server.dropPublish=true;server.failQuery=true
+            assertNotNull(runCatching{h.sync()}.exceptionOrNull());assertEquals(1,server.publishes)
+            fun fence()=JSONObject().put("serverRevision",server.account.getString("revision")).put("commitOid",server.account.get("commitOid"))
+            fun follow()=runCatching{runBlocking{h.product.followV3Fence(server.announcement,user,fence())}}
+            fun settle()=runBlocking{h.product.settleBeforeV3Fence(server.announcement,user)}
+            // The signed attempt survives a restart. The in-memory lock alone reports an idle product.
+            h.product.release();assertTrue(h.product.migrationIdle)
+            assertEquals("client_migration_v2_busy",(follow().exceptionOrNull() as SyncV2ProtocolError).code)
+            // An unknown outcome keeps the migration deferred and the attempt intact.
+            assertEquals("temporarily_unavailable",settle());assertEquals(1,server.publishes)
+            server.failQuery=false
+            assertNull(settle());assertEquals(1,server.publishes);assertTrue(server.queries>0)
+            assertTrue(follow().exceptionOrNull().toString(),follow().isSuccess)
+            assertEquals("local",server.values().single().getString("markdown"))
+        }}
+    }
     @Test fun unknownPublishWithChangedSourceNeverResendsOldSnapshot() {
         Server().use {server->Host(server,"a").use {h->
             h.note();server.dropPublish=true;server.failQuery=true

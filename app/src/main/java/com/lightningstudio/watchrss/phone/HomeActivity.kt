@@ -120,7 +120,9 @@ class HomeActivity : ComponentActivity() {
 
     private val bluetoothPermissionsLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-            if (result.values.all { it }) {
+            if (result.isNotEmpty() && result.all { (permission, granted) ->
+                    granted || permission == android.Manifest.permission.BLUETOOTH_SCAN
+                }) {
                 pendingBluetoothAction?.invoke()
             }
             pendingBluetoothAction = null
@@ -527,6 +529,7 @@ class HomeActivity : ComponentActivity() {
         val permissions = buildList {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
                 add(android.Manifest.permission.BLUETOOTH_CONNECT)
+                add(android.Manifest.permission.BLUETOOTH_SCAN)
                 add(android.Manifest.permission.BLUETOOTH_ADVERTISE)
             }
         }

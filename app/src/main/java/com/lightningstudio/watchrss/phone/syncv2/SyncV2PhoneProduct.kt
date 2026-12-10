@@ -227,7 +227,36 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
         val assets: Map<String, SyncV2BodyCodec.MigrationCarrier> = emptyMap()
     )
 
-    internal val migrationIdle get() = !mutex.isLocked
+    // Reopen the authenticated projection on a cold start. A free mutex says
+    // nothing about operations that survived the previous process.
+    internal suspend fun readyForV3Migration(syncV2: JSONObject, userId: String): Boolean = withContext(Dispatchers.IO) {
+        if (!mutex.tryLock()) return@withContext false
+        try {
+            SyncV2CloudClient.runCancellable { !hasPendingMigrationWork(migrationRuntime(syncV2, userId)) }
+        } catch (error: SyncV2CloudError) {
+            if (error.code !in setOf("current_library_missing", "feature_disabled")) throw error
+            false
+        } finally {
+            mutex.unlock()
+        }
+    }
+
+    private fun hasPendingMigrationWork(live: Runtime): Boolean {
+        val state = live.projection.state().body
+        return !state.isNull("pendingChoice") || !state.isNull("pendingPublish") || !state.isNull("pendingAccountAction")
+    }
+
+    private fun migrationRuntime(syncV2: JSONObject, userId: String): Runtime {
+        val account = current()?.takeIf { it.userId == userId } ?: SyncV2Codec.fail("authentication_required")
+        if (runtime?.account?.owner() != account.owner()) release()
+        if (runtime?.serviceAnnouncement?.let { it != SyncV2Codec.canonical(syncV2) } == true)
+            throw SyncV2CloudError("service_key_changed")
+        announcement = JSONObject(syncV2.toString())
+        val live = runtime ?: open(account, syncV2, allowCreate = false)
+        live.life.check()
+        live.keys.refreshAuthenticated(keys, account.userId) { verifyKeys(account, it) }
+        return live
+    }
 
     /** Read the authenticated v2 control head under the product's own lock. No v2 publication. */
     internal suspend fun followV3Fence(
@@ -235,14 +264,8 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
     ): V3FenceHead = withContext(Dispatchers.IO) {
         mutex.withLock {
             SyncV2CloudClient.runCancellable {
-                val account = current()?.takeIf { it.userId == userId } ?: SyncV2Codec.fail("authentication_required")
-                if (runtime?.account?.owner() != account.owner()) release()
-                announcement = JSONObject(syncV2.toString())
-                val live = runtime ?: open(account, syncV2, allowCreate = false)
-                live.life.check()
-                live.keys.refreshAuthenticated(keys, account.userId) { verifyKeys(account, it) }
-                val before = live.projection.state().body
-                if (listOf("pendingChoice", "pendingPublish", "pendingAccountAction").any { !before.isNull(it) })
+                val live = migrationRuntime(syncV2, userId)
+                if (hasPendingMigrationWork(live))
                     SyncV2Codec.fail("client_migration_v2_busy")
 
                 val head = fence.opt("commitOid") as? String

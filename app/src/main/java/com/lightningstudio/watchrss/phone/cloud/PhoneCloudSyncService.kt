@@ -2099,6 +2099,7 @@ class PhoneCloudSyncService(
                 PhoneCloudSyncWorker.scheduleFollowUp(appContext)
             } else if (_state.value.phase !in setOf(CloudSyncPhase.NEEDS_RECOVERY,CloudSyncPhase.ERROR)) {
                 val code = when {
+                    error is com.lightningstudio.watchrss.phone.syncv2.SyncV2ProtocolError -> error.code
                     error is SyncV2CloudError -> error.code
                     error is SyncV3HttpError -> error.code
                     error is com.lightningstudio.watchrss.phone.syncv3.SyncV3Error -> error.code
@@ -2270,12 +2271,14 @@ class PhoneCloudSyncService(
                     syncV3Track(status) == SyncV3Track.FENCED && status.isNull("libraryId")) return@migrate false
                 val battery = appContext.getSystemService(android.os.BatteryManager::class.java)
                 val admission = SyncV3Migration.Admission(enabled = syncV3MigrationEnabled(), hasKey = hasTrustedCloudKey(session),
-                    v2Idle = !bluetoothFence.active && product.migrationIdle, charging = battery?.isCharging == true,
+                    v2Idle = !bluetoothFence.active, charging = battery?.isCharging == true,
                     batteryPercent = battery?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 0)
                 if (!admission.canDrive) return@migrate false
                 val announcement = bootstrap.syncV2 ?: return@migrate false
                 if (cloudResetPaused(session)) return@migrate false
                 val ready = prepareCloudSyncKeys(session, bootstrap)
+                if (!budget.run { product.readyForV3Migration(announcement, session.userId) } || bluetoothFence.active)
+                    return@migrate false
                 val outcome = try {
                     openSyncV3(session, ready, canContinue = { manual || !bluetoothFence.active }).use { runtime ->
                         runtime.migration(status, admission) { fence -> product.followV3Fence(announcement, session.userId, fence) }

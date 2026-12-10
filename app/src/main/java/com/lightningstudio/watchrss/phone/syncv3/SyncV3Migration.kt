@@ -113,6 +113,7 @@ internal class SyncV3Migration(
                 error.code.takeIf(String::isNotBlank),
                 error.reason?.takeIf(String::isNotBlank)
             ).joinToString(":")
+            is com.lightningstudio.watchrss.phone.syncv2.SyncV2ProtocolError -> error.code
             is com.lightningstudio.watchrss.phone.syncv2.SyncV2CloudError -> error.code
             is kotlinx.coroutines.TimeoutCancellationException -> "fence_timeout"
             is CancellationException -> "migration_cancelled"

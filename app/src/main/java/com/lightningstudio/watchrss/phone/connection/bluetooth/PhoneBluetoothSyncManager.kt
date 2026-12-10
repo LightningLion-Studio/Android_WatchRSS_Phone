@@ -322,16 +322,14 @@ class PhoneBluetoothSyncManager(
             fields = mapOf("reusableSession" to (reusableSession != null), "hintAddress" to selectedAddress)
         )
         return OpenPairingRequest(
-            selectTarget = {
-                withContext(Dispatchers.IO) {
-                    client.pairingTarget(reusableSession?.device?.bluetoothAddress).also {
-                        selectedAddress = it.address
-                    }
-                }
+            selectTargets = {
+                withContext(Dispatchers.IO) { client.pairingTargets(sessionId, reusableSession?.device?.bluetoothAddress) }
             },
             exchange = { target, request ->
+                selectedAddress = target.address
                 withContext(Dispatchers.IO) {
-                    (reusableSession?.exchange(request, sessionId) ?: client.exchange(request,
+                    val session = reusableSession?.takeIf { it.device.bluetoothAddress.equals(target.address, ignoreCase = true) }
+                    (session?.exchange(request, sessionId) ?: client.exchange(request,
                         deviceAddress = target.address, sessionId = sessionId, rememberDeviceOnSuccess = false)).response
                 }
             }

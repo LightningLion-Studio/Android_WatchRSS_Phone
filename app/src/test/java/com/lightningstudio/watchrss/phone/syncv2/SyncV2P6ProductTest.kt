@@ -230,6 +230,27 @@ class SyncV2P6ProductTest {
         fun sync()=runBlocking{product.sync(server.announcement)}
         override fun close(){product.release();room.close();root.deleteRecursively()}
     }
+    @Test fun migrationAdmissionChecksDurableWorkAfterRestart() = runBlocking {
+        Server().use { server -> Host(server,"a").use { host ->
+            host.note()
+            host.sync()
+            for (pending in listOf("pendingChoice", "pendingPublish", "pendingAccountAction")) {
+                host.product.action(requireNotNull(host.product.uiPort.value), refresh = false) { live ->
+                    live.projection.accountWriter(live.projection.state().version) { it.body.put(pending, JSONObject()) }
+                }
+                host.product.release()
+                assertFalse(pending, host.product.readyForV3Migration(server.announcement, user))
+                assertEquals("local", host.text())
+                host.product.action(requireNotNull(host.product.uiPort.value), refresh = false) { live ->
+                    assertFalse(live.projection.state().body.isNull(pending))
+                    live.projection.accountWriter(live.projection.state().version) { it.body.remove(pending) }
+                }
+                assertTrue(host.product.readyForV3Migration(server.announcement, user))
+            }
+            assertEquals(1, server.publishes)
+        }}
+    }
+
     @Test fun announcedButClosedServerGateDoesNotFailTheLegacyCloudPass() {
         Server().use {server->Host(server,"a").use{h->
             server.readGate=false;h.note()

@@ -1,8 +1,8 @@
 package com.lightningstudio.watchrss.phone.connection.bluetooth
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.TimeSource
 import org.json.JSONObject
 
 sealed interface WatchQrRequest {
@@ -23,17 +23,36 @@ internal class WatchQrUnavailable(val reason: WatchQrNotOpenedReason) : IllegalS
 
 /** Optional notification only. This action deliberately carries no account or QR secrets. */
 internal class OpenPairingRequest(
-    private val selectTarget: suspend () -> PhoneBluetoothWatchDevice,
+    private val selectTargets: suspend () -> List<PhoneBluetoothWatchDevice>,
     private val exchange: suspend (PhoneBluetoothWatchDevice, JSONObject) -> JSONObject
 ) {
     suspend fun send(): WatchQrRequest = try {
-        withTimeout(TIMEOUT_MS) {
-            val target = selectTarget()
+        withTimeoutOrNull(TIMEOUT_MS) {
+            val started = TimeSource.Monotonic.markNow()
+            val targets = selectTargets()
+            if (targets.isEmpty()) return@withTimeoutOrNull WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NOT_PAIRED)
             val request = JSONObject().put("version", 1).put("action", BluetoothSyncProtocol.ACTION_OPEN_PAIRING)
-            parseResponse(exchange(target, request))
-        }
-    } catch (_: TimeoutCancellationException) {
-        WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NO_RESPONSE)
+            var reason = WatchQrNotOpenedReason.NO_RESPONSE
+            for ((index, target) in targets.withIndex()) {
+                val remaining = TIMEOUT_MS - started.elapsedNow().inWholeMilliseconds
+                val slice = if (index == targets.lastIndex) TIMEOUT_MS else remaining / (targets.size - index)
+                val result = try {
+                    withTimeoutOrNull(slice) { parseResponse(exchange(target, request)) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (denied: SecurityException) {
+                    throw denied
+                } catch (unavailable: WatchQrUnavailable) {
+                    throw unavailable
+                } catch (_: Exception) {
+                    null
+                }
+                if (result == WatchQrRequest.Opened) return@withTimeoutOrNull result
+                if (result == WatchQrRequest.NotOpened(WatchQrNotOpenedReason.UNSUPPORTED_WATCH))
+                    reason = WatchQrNotOpenedReason.UNSUPPORTED_WATCH
+            }
+            WatchQrRequest.NotOpened(reason)
+        } ?: WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NO_RESPONSE)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (unavailable: WatchQrUnavailable) {

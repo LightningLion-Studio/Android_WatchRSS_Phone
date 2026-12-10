@@ -387,30 +387,33 @@ class SyncV3WorkflowTest {
     }
 
     @Test fun migrationFailureLogsAndAbortsWithRealErrorCode() = runBlocking {
-        var abortReason: String? = null
-        val diagnostics = mutableListOf<String>()
-        val client = http { request ->
-            200 to when (request.path) {
-                "migration/begin" -> JSONObject().put("status", "granted").put("state", "precopy").put("libraryId", library)
-                "status" -> fencedStatus()
-                "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
-                "migration/abort" -> {
-                    abortReason = request.json().getString("reason")
-                    JSONObject().put("status", "aborted")
+        for (rejection in listOf(SyncV3Error("client_blob_unavailable"),
+            com.lightningstudio.watchrss.phone.syncv2.SyncV2ProtocolError("client_migration_v2_busy"))) {
+            var abortReason: String? = null
+            val diagnostics = mutableListOf<String>()
+            val client = http { request ->
+                200 to when (request.path) {
+                    "migration/begin" -> JSONObject().put("status", "granted").put("state", "precopy").put("libraryId", library)
+                    "status" -> fencedStatus()
+                    "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
+                    "migration/abort" -> {
+                        abortReason = request.json().getString("reason")
+                        JSONObject().put("status", "aborted")
+                    }
+                    else -> error(request.path)
                 }
-                else -> error(request.path)
             }
+            val driver = SyncV3Migration(client, SyncV3Engine(client, codec, State()), codec, object : SyncV3Migration.Input {
+                override suspend fun preCopy(library: String) = Unit
+                override suspend fun project(fence: JSONObject, version: Long): List<SyncV3Intent> {
+                    throw rejection
+                }
+            }, now = { 0L }, diagnostic = diagnostics::add)
+            val outcome = driver.drive(SyncV3Migration.Admission(true, true, true, true, 100), "head")
+            assertEquals("retry", outcome.status)
+            assertEquals(rejection.message, abortReason)
+            assertEquals(listOf("sync_v3_migration_failed:fenced=true:error=${rejection.javaClass.simpleName}:code=${rejection.message}"), diagnostics)
         }
-        val driver = SyncV3Migration(client, SyncV3Engine(client, codec, State()), codec, object : SyncV3Migration.Input {
-            override suspend fun preCopy(library: String) = Unit
-            override suspend fun project(fence: JSONObject, version: Long): List<SyncV3Intent> {
-                throw SyncV3Error("client_blob_unavailable")
-            }
-        }, now = { 0L }, diagnostic = diagnostics::add)
-        val outcome = driver.drive(SyncV3Migration.Admission(true, true, true, true, 100), "head")
-        assertEquals("retry", outcome.status)
-        assertEquals("client_blob_unavailable", abortReason)
-        assertEquals(listOf("sync_v3_migration_failed:fenced=true:error=SyncV3Error:code=client_blob_unavailable"), diagnostics)
     }
 
     @Test fun unavailableV3StatusKeepsExistingV2OnlyUntilV3WasObserved() = runBlocking {

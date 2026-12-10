@@ -138,7 +138,8 @@ class SyncV3PhoneRoomTest {
 
         assertEquals("Book", JSONObject(db.v3Rows("SELECT stateJson FROM imported_books").single().getString("stateJson")).getString("title"))
         assertEquals(99_999, db.v3Rows("SELECT chapterIndex FROM imported_book_reading").single().getInt("chapterIndex"))
-        assertEquals(feed, db.v3Rows("SELECT url FROM phone_rss_sources").single().getString("url"))
+        assertEquals(setOf(feed, "watchrss://book/$book"),
+            db.v3Rows("SELECT url FROM phone_rss_sources").map { it.getString("url") }.toSet())
         assertTrue(db.v3Rows("SELECT favoriteSaved FROM phone_articles").single().flag("favoriteSaved"))
         assertEquals(text, db.v3Rows("SELECT markdown FROM notes").single().getString("markdown"))
         assertTrue(store.pending().isEmpty())

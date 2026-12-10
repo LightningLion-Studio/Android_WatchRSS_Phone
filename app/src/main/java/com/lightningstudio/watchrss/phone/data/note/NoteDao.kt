@@ -70,6 +70,15 @@ interface NoteDao {
     """)
     suspend fun syncNoteHeader(id: String): NoteEntity?
 
+    // A single SELECT sees a committed snapshot without reserving the WAL writer.
+    // Larger rows keep the segmented, transactional reader to fit Android cursor windows.
+    @Query("""
+        SELECT * FROM notes WHERE noteId=:id AND length(CAST(markdown AS BLOB)) +
+            length(CAST(baseMarkdown AS BLOB)) + length(CAST(plainText AS BLOB)) +
+            length(CAST(title AS BLOB)) <= 65536
+    """)
+    suspend fun smallNoteSnapshot(id: String): NoteEntity?
+
     @Query("""
         SELECT substr(CAST(COALESCE(CASE :field WHEN 0 THEN markdown WHEN 1 THEN baseMarkdown ELSE plainText END, '') AS BLOB),
             :offset, 65536) FROM notes WHERE noteId = :id

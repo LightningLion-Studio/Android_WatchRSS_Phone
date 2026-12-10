@@ -29,6 +29,7 @@ class NoteRepository(
         emitAll(dao.observeUnresolvedConflicts())
     }
     internal suspend fun syncNoteMetadata(): List<NoteEntity> = dao.syncNoteMetadata()
+    internal suspend fun noteForExport(id: String): NoteEntity? = dao.smallNoteSnapshot(id) ?: dao.readSyncNote(id)
     internal suspend fun syncNote(id: String): NoteEntity? = dao.readSyncNote(id)
     suspend fun allNotes(): List<NoteEntity> = dao.allNotes()
     suspend fun note(noteId:String):NoteEntity? = dao.readSyncNote(noteId)

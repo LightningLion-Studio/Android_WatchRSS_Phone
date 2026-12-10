@@ -17,7 +17,7 @@ internal class SyncV3Migration(
     private val engine: SyncV3Engine,
     private val codec: SyncV3OpCodec,
     private val input: Input,
-    private val now: () -> Long = System::currentTimeMillis,
+    private val now: () -> Long = android.os.SystemClock::elapsedRealtime,
     private val diagnostic: (String) -> Unit = {},
     private val blob: (String) -> ByteArray? = { null },
     private val canContinue: () -> Boolean = { true }
@@ -56,19 +56,20 @@ internal class SyncV3Migration(
                 }
                 try {
                     if (!fenced.get()) input.preCopy(library)
-                    if (fenced.get() && lease.getLong("fenceDeadlineMs") - now() < 60_000)
-                        throw SyncV3Error("fence_expired")
+                    val resumedFence = fenced.get()
                     // The backend's fence operation is idempotent for the elected driver.
                     val frozen = http.fence(mode)
                     fenced.set(true)
                     if (frozen.getString("libraryId") != library) throw SyncV3Error("library_changed")
-                    val remaining = minOf(300_000, frozen.getLong("fenceDeadlineMs") - now())
-                    if (remaining <= 0) throw SyncV3Error("fence_expired")
-                    withTimeout(remaining) {
-                        // The fence synchronizes the v3 key version with the current cloud commitments.
-                        val statusAfterFence = http.status()
-                        if (syncV3Track(statusAfterFence) != SyncV3Track.FENCED ||
-                            statusAfterFence.getString("libraryId") != library) throw SyncV3Error("library_changed")
+                    val statusStarted = now()
+                    val statusAfterFence = http.status()
+                    if (syncV3Track(statusAfterFence) != SyncV3Track.FENCED ||
+                        statusAfterFence.getString("libraryId") != library) throw SyncV3Error("library_changed")
+                    // Both timestamps come from the backend. Charge the full status RTT conservatively.
+                    val remaining = frozen.getLong("fenceDeadlineMs") - statusAfterFence.getLong("serverTimeMs") -
+                        (now() - statusStarted)
+                    if (remaining <= 0 || resumedFence && remaining < 60_000) throw SyncV3Error("fence_expired")
+                    withTimeout(minOf(remaining, 300_000)) {
                         val version = statusAfterFence.getLong("activeKeyVersion")
                         if (!codec.hasKey(version)) throw SyncV3Error("client_key_unavailable")
                         repeat(4) { round ->

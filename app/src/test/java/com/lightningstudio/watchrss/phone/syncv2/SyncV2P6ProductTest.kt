@@ -608,8 +608,16 @@ class SyncV2P6ProductTest {
             assertNotNull(runCatching{h.sync()}.exceptionOrNull());assertEquals(1,server.publishes)
             h.room.openHelper.writableDatabase.execSQL("UPDATE notes SET markdown='new local source',plainText='new local source',updatedAt=updatedAt+1 WHERE noteId='note'")
             server.failQuery=false;server.results.clear()
-            assertEquals("source_changed",runCatching{h.sync()}.exceptionOrNull()?.message)
-            assertEquals(1,server.publishes);assertEquals("new local source",h.text())
+            h.product.release()
+            val resumed = h.sync()
+            assertEquals("new local source",h.text())
+            val port = requireNotNull(h.product.uiPort.value)
+            runBlocking { h.product.action(port, refresh = false) { live ->
+                assertNull(live.projection.pendingPublish())
+                assertEquals("source_changed", live.projection.state().body.getJSONObject("lastSupersededPublish").getString("reason"))
+            } }
+            if (resumed.awaitingChoice) assertEquals(1, server.publishes)
+            else assertEquals("new local source", server.values().single().getString("markdown"))
         }}
     }
 
@@ -2287,6 +2295,46 @@ class SyncV2P6ProductTest {
                 assertEquals(v3BootstrapsBefore + 1, bootstrapV3Calls)
             }
         } }
+    }
+
+
+    @Test fun retiredFollowerRecordsEveryPendingCombinationAcrossRestart() = runBlocking {
+        Server().use { server -> Host(server, "a").use { host ->
+            host.note()
+            host.sync()
+            val fields = listOf("pendingChoice", "pendingPublish", "pendingAccountAction", "pendingAppliedAck")
+            for (mask in 0 until (1 shl fields.size)) {
+                host.product.readyForV3Migration(server.announcement, user)
+                host.product.action(requireNotNull(host.product.uiPort.value), refresh = false) { live ->
+                    live.projection.accountWriter(live.projection.state().version) { state ->
+                        state.body.remove("v3Retirement")
+                        for ((i, field) in fields.withIndex()) {
+                            state.body.remove(field)
+                            if (mask and (1 shl i) == 0) continue
+                            val device = live.client.deviceId
+                            val request = JSONObject().put("id", "d1".repeat(16)).put("publicationAttempted", false)
+                                .put("account", JSONObject().put("body", JSONObject().put("requestId", "d2".repeat(16))))
+                                .put("device", JSONObject().put("body", JSONObject().put("ref", "refs/devices/$device/index")))
+                            state.body.put(field, request)
+                        }
+                    }
+                }
+                host.product.release()
+                val retired = host.product.settleRetiredRepository(user, null)
+                assertEquals("mask=$mask", mask and 7 != 0, retired.needsReview)
+                assertEquals(retired, host.product.settleRetiredRepository(user, server.announcement))
+                assertEquals("local", host.text())
+                assertTrue(host.product.readyForV3Migration(server.announcement, user))
+                host.product.action(requireNotNull(host.product.uiPort.value), refresh = false) { live ->
+                    val body = live.projection.state().body
+                    fields.forEachIndexed { i, field ->
+                        assertTrue(body.isNull(field))
+                        if (mask and (1 shl i) != 0) assertFalse(body.getJSONObject("v3Retirement").isNull(field))
+                    }
+                }
+            }
+            assertEquals(1, server.publishes)
+        }}
     }
 
 }

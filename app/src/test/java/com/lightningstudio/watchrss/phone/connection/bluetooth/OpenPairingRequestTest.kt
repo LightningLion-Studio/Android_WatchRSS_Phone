@@ -59,15 +59,14 @@ class OpenPairingRequestTest {
             assertEquals(1, sends)
         }
     }
-    @Test fun triesRemainingWatchesAfterConnectionFailureTimeoutOrUnsupportedReceipt() = runTest {
+    @Test fun triesRemainingWatchesAfterQuickFailureOrUnsupportedReceipt() = runTest {
         val other = target.copy(address = "00:00:00:00:00:03")
-        for (failure in listOf("timeout", "io", "unsupported", "invalid")) {
+        for (failure in listOf("io", "unsupported", "invalid")) {
             val attempts = mutableListOf<String>()
             val result = OpenPairingRequest({ listOf(target, other) }) { device, _ ->
                 attempts += device.address
                 when {
                     device == other -> opened()
-                    failure == "timeout" -> awaitCancellation()
                     failure == "io" -> throw IOException()
                     failure == "unsupported" -> JSONObject().put("errorCode", "unsupported_action")
                     else -> JSONObject()
@@ -110,4 +109,28 @@ class OpenPairingRequestTest {
         val job = launch { result = OpenPairingRequest({ listOf(target) }) { _, _ -> awaitCancellation() }.send() }
         runCurrent(); job.cancelAndJoin(); assertNull(result)
     }
+
+    @Test fun cachedWatchGetsEntireRemainingBudgetAfterSlowSelection() = runTest {
+        val attempts = mutableListOf<String>()
+        val result = OpenPairingRequest({ delay(750); listOf(target, target.copy(address = "other")) }) { device, _ ->
+            attempts += device.address
+            delay(5_200)
+            opened()
+        }.send()
+        assertEquals(WatchQrRequest.Opened, result)
+        assertEquals(listOf(target.address), attempts)
+        assertEquals(5_950L, currentTime)
+    }
+
+    @Test fun stalledFirstWatchUsesDeadlineWithoutStartingSecondSocket() = runTest {
+        val attempts = mutableListOf<String>()
+        val result = OpenPairingRequest({ listOf(target, target.copy(address = "other")) }) { device, _ ->
+            attempts += device.address
+            awaitCancellation()
+        }.send()
+        assertEquals(unavailable(WatchQrNotOpenedReason.NO_RESPONSE), result)
+        assertEquals(listOf(target.address), attempts)
+        assertEquals(6_000L, currentTime)
+    }
+
 }

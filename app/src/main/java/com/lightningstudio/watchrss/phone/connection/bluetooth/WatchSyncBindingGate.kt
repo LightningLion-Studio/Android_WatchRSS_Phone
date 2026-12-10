@@ -23,6 +23,8 @@ class WatchSyncBlocked(val event: WatchSyncBindingEvent) : IllegalStateException
 
 /** Absent fields belong to older watches. Malformed new fields are protocol errors, never 'unbound'. */
 internal fun requireWatchSyncBinding(response: JSONObject, phoneUserId: String) {
+    if (response.optString("error") == "library_owner_mismatch" || response.optString("errorCode") == "library_owner_mismatch")
+        throw IllegalStateException(watchBluetoothFailureMessage(response))
     if (!response.has("account") || response.isNull("account")) return
     val account = response.getJSONObject("account")
     if (!account.has("bound") || account.isNull("bound")) return

@@ -31,7 +31,7 @@ class SyncV3WorkflowTest {
             .body(body.toString().toResponseBody()).build()
     }
 
-    private fun fencedStatus(version: Long = 1) = JSONObject()
+    private fun fencedStatus(version: Long = 1) = JSONObject().put("serverTimeMs", 1000L)
         .put("migrationState", "migrating").put("libraryId", library).put("activeKeyVersion", version)
 
     private val Request.path get() = url.encodedPath.removePrefix("/functions/v1/sync/v3/")
@@ -505,4 +505,32 @@ class SyncV3WorkflowTest {
         assertEquals("5", update.expectedVersion)
         assertEquals(4, update.references.size)
     }
+
+    private fun fenceBoundary(resumed: Boolean, ttl: Long, latency: Long, expected: String) = runBlocking {
+        var elapsed = 8_000_000_000L
+        val server = 1_000_000L
+        val client = http { req -> 200 to when (req.path) {
+            "migration/begin" -> JSONObject().put("status", if (resumed) "resumed" else "granted")
+                .put("state", if (resumed) "fenced" else "precopy").put("libraryId", library)
+                .put("fenceDeadlineMs", server + ttl)
+            "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", server + ttl)
+            "status" -> { elapsed += latency; fencedStatus().put("serverTimeMs", server) }
+            "bootstrap" -> JSONObject().put("libraryId", library).put("snapshotSeq", "0")
+                .put("entities", JSONArray()).put("hasMore", false)
+            "migration/activate" -> JSONObject().put("status", "active").put("libraryId", library)
+            "migration/abort" -> { assertEquals("fence_expired", req.json().getString("reason")); JSONObject() }
+            else -> error(req.path)
+        } }
+        val driver = SyncV3Migration(client, SyncV3Engine(client, codec, State()), codec, object : SyncV3Migration.Input {
+            override suspend fun preCopy(library: String) { assertFalse(resumed) }
+            override suspend fun project(fence: JSONObject, version: Long) = emptyList<SyncV3Intent>()
+        }, now = { elapsed })
+        assertEquals(expected, driver.drive(SyncV3Migration.Admission(true, true, true, true, 80), "head").status)
+    }
+
+    @Test fun freshFenceSurvivesArbitraryMonotonicOrigin() = fenceBoundary(false, 600_000, 1, "active")
+    @Test fun freshFenceExpiresAtResponseBoundary() = fenceBoundary(false, 500, 500, "retry")
+    @Test fun resumedFenceKeepsExactlyOneMinute() = fenceBoundary(true, 60_123, 123, "active")
+    @Test fun resumedFenceBelowOneMinuteAborts() = fenceBoundary(true, 60_123, 124, "retry")
+
 }

@@ -243,6 +243,21 @@ internal class PhoneCloudRecordStore(private val appContext: Context) : SQLiteOp
             db.delete("cursors", "owner=?", args)
         }
     }
+    /** Serialize the blocker check with record writers throughout retired-cache maintenance. */
+    internal fun pruneRetired(owner: String, clearRecords: Boolean, prune: () -> Long): Long {
+        var deleted = 0
+        val freed = runSafeTransaction { db ->
+            if (hasCycleBlockers(owner)) return@runSafeTransaction 0L
+            val bytes = prune()
+            if (clearRecords) {
+                for (table in listOf("raw_document_versions", "raw_documents", "rss_states", "raw_records", "records", "cursors"))
+                    deleted += db.delete(table, "owner=?", arrayOf(owner))
+            }
+            bytes
+        }
+        return freed + if (deleted > 0) compact() else 0L
+    }
+
     override fun compact(): Long {
         val file = appContext.getDatabasePath("cloud-records-v1.db")
         val before = if (file.isFile) file.length() else 0L

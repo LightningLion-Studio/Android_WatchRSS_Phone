@@ -241,6 +241,57 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
         }
     }
 
+    data class RetiredRepository(val cacheName: String? = null, val needsReview: Boolean = false)
+
+    internal suspend fun settleRetiredRepository(userId: String, service: JSONObject?): RetiredRepository =
+        mutex.withLock {
+            release()
+            val account = current()?.takeIf { it.userId == userId } ?: SyncV2Codec.fail("authentication_required")
+            fun checkOwner() {
+                if (current()?.owner() != account.owner()) SyncV2Codec.fail("authentication_required")
+            }
+            fun record(name: String) = keys.syncV2Read(userId, name)?.let(::JSONObject)
+            fun scoped(name: String) = account.resetScope?.let { "$name/$it" } ?: name
+            if (record(scoped("secret/pending")) != null) return@withLock RetiredRepository(needsReview = true)
+            val pin = record(scoped("pin")) ?: return@withLock RetiredRepository()
+            val scope = SyncV2Codec.scope(pin.getJSONObject("scope"))
+            if (account.resetScope != null && account.resetScope != scope) SyncV2Codec.fail("scope_mismatch")
+            val repo = JSONObject(scope).getString("repoId")
+            val key = record("local/$repo")?.getString("key")?.let { SyncV2Codec.unhex(it, 32) }
+                ?: return@withLock RetiredRepository(needsReview = true)
+            // Pin installation precedes creation of the encrypted projection on first bootstrap.
+            try {
+                val clean = SyncV2CloudClient.runCancellable {
+                    val db = database().openHelper.writableDatabase
+                    val hasState = db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='syncv2_state'").use { it.moveToFirst() } &&
+                        db.query("SELECT 1 FROM syncv2_state WHERE scope=?", arrayOf(scope)).use { it.moveToFirst() }
+                    if (!hasState) return@runCancellable false
+                    SyncV2UnconfirmedWrite.recoverExisting(db, scope)
+                    SyncV2Retirement(db, scope, account.accountId,
+                        pin.getString("descriptorOid"), key).settle(::checkOwner) { device, request ->
+                        val pinned = record("service-pin") ?: SyncV2Codec.fail("identity_conflict")
+                        val trust = SyncV2ServiceTrust.fromBootstrap(account.accountId, service ?: pinned, pinned) {}
+                        try {
+                            SyncV2CloudClient(SyncV2Origin.endpoint(account.backendBaseUrl), {
+                                val a = current()?.takeIf { it.owner() == account.owner() }
+                                    ?: SyncV2Codec.fail("authentication_required")
+                                SyncV2CloudClient.Session(a.userId, a.legacyDeviceId, a.epoch, a.generation, scope,
+                                    device, a.bearer, a.apiKey, a.deviceAuthorization)
+                            }, trust, true, authenticatedBackend = account.backendBaseUrl.toHttpUrl(),
+                                onAuthenticationResponse = onAuthenticationResponse).use { client ->
+                                client.capabilities()
+                                client.requestResult(request)
+                            }
+                        } catch (error: SyncV2CloudError) {
+                            if (error.code != "feature_disabled") throw error
+                            JSONObject().put("status", "unavailable")
+                        }
+                    }
+                }
+                RetiredRepository(syncV2CacheName(account.backendBaseUrl, account.accountId, repo), !clean)
+            } finally { key.fill(0) }
+        }
+
     private fun hasPendingMigrationWork(live: Runtime): Boolean {
         val state = live.projection.state().body
         return !state.isNull("pendingChoice") || !state.isNull("pendingPublish") || !state.isNull("pendingAccountAction")
@@ -441,7 +492,7 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
             val recovery=capsule?:SyncV2Wire.parse(discovery.recovery(recoveryOid),8192,true)
             val identity=life.guard {life.own(store.install(descriptor.getJSONObject("descriptor"),recovery,descriptor.getString("descriptorOid"),recoveryOid,ring))}
             val local=life.guard {store.localKey(identity.repoId).also{raw->life.own(AutoCloseable{raw.fill(0)})}}
-            val path=SyncV2Codec.hash(JSONObject().put("backend",account.backendBaseUrl).put("account",account.accountId).put("repo",identity.repoId))
+            val path=syncV2CacheName(account.backendBaseUrl, account.accountId, identity.repoId)
             val vault=life.guard {life.own(SyncV2SigningVault(store,identity.repoId,File(context.noBackupFilesDir,"syncv2/$path.sequence"),life,aliases.installed(identity.repoId)))}
             if(vault.signerOrNull()!=null)aliases.reconcile(vault,descriptor.getJSONObject("descriptor")) {author->
                 client(identity.scope,author.deviceId).use {probe->

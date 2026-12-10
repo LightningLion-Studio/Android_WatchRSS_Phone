@@ -1178,3 +1178,12 @@ internal fun SupportSQLiteDatabase.v3Rows(query: String, vararg args: Any): List
 internal fun JSONObject.stringOrNull(key: String): String? = opt(key) as? String
 internal fun JSONObject.flag(key: String): Boolean = optBoolean(key) || optLong(key) == 1L
 internal fun stampTime(value: String): Long = value.take(13).toLongOrNull() ?: 0
+
+internal fun hasAdoptedCleanLibrary(db: SupportSQLiteDatabase, scope: String, library: String): Boolean =
+    db.query("""SELECT 1 FROM syncv3_cursor c WHERE c.scope=? AND c.library=? AND c.seq!=''
+        AND NOT EXISTS (SELECT 1 FROM syncv3_meta WHERE scope=c.scope AND needsBootstrap!=0)
+        AND NOT EXISTS (SELECT 1 FROM sync3_quarantine WHERE scope=c.scope)
+        AND NOT EXISTS (SELECT 1 FROM sync3_publish_quarantine WHERE scope=c.scope)
+        AND NOT EXISTS (SELECT 1 FROM syncv3_pending_body WHERE scope=c.scope)
+        AND NOT EXISTS (SELECT 1 FROM syncv3_pending_hlc WHERE scope=c.scope)""",
+        arrayOf(scope, library)).use { it.moveToFirst() }

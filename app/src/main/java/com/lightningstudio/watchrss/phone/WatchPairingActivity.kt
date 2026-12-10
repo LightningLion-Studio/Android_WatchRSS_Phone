@@ -188,6 +188,20 @@ private fun WatchPairingScreen(
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         viewModel.onCameraPermissionResult(ok, activity?.shouldShowRequestPermissionRationale(Manifest.permission.CAMERA) ?: true)
     }
+    val bluetoothLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) viewModel.onBluetoothPermissionGranted()
+        else Toast.makeText(context, "请在系统设置中允许「附近的设备」，或在手表上手动打开配对二维码", Toast.LENGTH_LONG).show()
+    }
+    val retryWatchQr: () -> Unit = {
+        if (watchQr == WatchQrRequest.NotOpened(WatchQrNotOpenedReason.PERMISSION_MISSING) &&
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED)
+                viewModel.onBluetoothPermissionGranted()
+            else bluetoothLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        } else if (!viewModel.requestWatchQrAgain()) {
+            Toast.makeText(context, "请在上次请求 10 秒后重试", Toast.LENGTH_SHORT).show()
+        }
+    }
     val requestCameraPermission = {
         try {
             permissionLauncher.launch(Manifest.permission.CAMERA)
@@ -254,7 +268,7 @@ private fun WatchPairingScreen(
                         Muted("当前支持扫描手表配对码")
                     } else {
                         Lead("扫描手表上的二维码")
-                        WatchQrStatus(watchQr, onAgain = { viewModel.requestWatchQrAgain() })
+                        WatchQrStatus(watchQr, onAgain = retryWatchQr)
                         Muted("绑定后，手表会登录当前账号。两台设备会显示同一组 8 位数字供你核对。")
                     }
                     Button(
@@ -288,7 +302,7 @@ private fun WatchPairingScreen(
                             Muted("当前支持扫描手表配对码")
                             Muted("双指缩放取景，点按画面对焦。")
                         } else {
-                            WatchQrStatus(watchQr, onAgain = { viewModel.requestWatchQrAgain() })
+                            WatchQrStatus(watchQr, onAgain = retryWatchQr)
                             Muted("双指缩放取景，点按画面对焦。二维码只在当前配对页面有效，请勿分享。")
                         }
                     }
@@ -504,7 +518,7 @@ private fun WatchQrStatus(request: WatchQrRequest?, onAgain: () -> Unit) {
         } + manual, style = MaterialTheme.typography.bodyLarge)
         null -> Muted("如果手表没有弹出二维码，$manual")
     }
-    if (request is WatchQrRequest.NotOpened) TextButton(onClick = onAgain) { Text("重新让手表弹出二维码") }
+    if (request is WatchQrRequest.NotOpened) TextButton(onClick = onAgain) { Text(if (request.reason == WatchQrNotOpenedReason.PERMISSION_MISSING) "授予蓝牙权限" else "重新让手表弹出二维码") }
 }
 
 @Composable private fun Lead(text: String) = Text(text, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)

@@ -1939,4 +1939,81 @@ class CloudContentRebuildIntegrationTest {
         }
     }
 
+
+    @Test fun legacyCleanupRequiresLocalAdoptionAndGuardsEntireScope() = runBlocking {
+        val f = fixture()
+        val user = f.accountSession.userId
+        val scope = f.client.scopeId(f.accountSession)
+        f.client.useEpoch(f.accountSession, epoch)
+        f.state.observeContentGeneration(f.generation, false) {}
+        f.client.useContentGeneration(f.accountSession, f.generation)
+        f.recordStore.close()
+        f.service = PhoneCloudSyncService(f.context, f.account, f.backup, f.repository, notes(f), "phone", f.client,
+            keyManager = f.keys, settings = f.state, cache = f.cache, syncV2Database = { f.db },
+            formatWritePolicy = CloudFormatWritePolicy(true, false),
+            migrationPreferences = CloudMigrationPreferences(null, f.migrationPreferences))
+        val db = f.db.openHelper.writableDatabase
+        val store = com.lightningstudio.watchrss.phone.syncv3.SyncV3RoomStore(f.db, scope,
+            com.lightningstudio.watchrss.phone.syncv3.SyncV3Keys("11111111-2222-4333-8444-555555555555") { ByteArray(32) },
+            "phone", {})
+        assertNull(store.cursor())
+        db.execSQL("INSERT INTO syncv3_cursor(scope,library,seq) VALUES(?,?,'0')", arrayOf(scope, "fixture-library"))
+        val cacheName = "a".repeat(64)
+        val root = java.io.File(f.context.filesDir, "syncv2")
+        val local = root.resolve("$cacheName/blob").apply { parentFile!!.mkdirs(); writeText("local") }
+        val foreign = root.resolve("${"b".repeat(64)}/blob").apply { parentFile!!.mkdirs(); writeText("foreign") }
+        f.keys.syncV2Write(user, "sync-v3-active", "1")
+        val receipt = JSONObject().put("scope", scope).put("epoch", epoch).put("generation", f.generation)
+            .put("cacheName", cacheName).put("libraryId", "fixture-library").put("needsReview", false)
+        f.cache.clearPendingManifest(scope, "11111111-1111-4111-8111-111111111119")
+        f.recordStore.release(scope, "old-quarantine")
+        for (invalid in listOf(null, JSONObject(receipt.toString()).put("epoch", "other"),
+            JSONObject(receipt.toString()).put("scope", "other"),
+            JSONObject(receipt.toString()).put("generation", "other"),
+            JSONObject(receipt.toString()).put("libraryId", "previous-library"),
+            JSONObject(receipt.toString()).put("needsReview", true))) {
+            f.keys.syncV2Write(user, "sync-v3-adopted", invalid?.toString())
+            assertEquals(0L, f.service.cleanRetiredLegacyCache())
+            assertTrue(local.exists())
+            assertNotNull(f.recordStore.record(scope, "stale-cas"))
+        }
+        f.keys.syncV2Write(user, "sync-v3-adopted", receipt.toString())
+        f.recordStore.pending(scope, "draft", "keep")
+        assertEquals(0L, f.service.cleanRetiredLegacyCache())
+        assertEquals("keep", f.recordStore.pendingValue(scope, "draft"))
+        assertTrue(local.exists())
+        f.recordStore.pending(scope, "draft", null)
+        f.recordStore.quarantine(scope, QuarantinedCloudRecord("q", "7", 3, "isolated", "{}"))
+        assertEquals(0L, f.service.cleanRetiredLegacyCache())
+        assertTrue(local.exists())
+        assertEquals("q", f.recordStore.quarantined(scope).single().id)
+        f.recordStore.release(scope, "q")
+        for ((table, fields) in mapOf(
+            "syncv3_pending_body" to "'note','hash'",
+            "syncv3_pending_hlc" to "'note','id','token','hlc'",
+            "sync3_quarantine" to "'note','id','1','isolated',1,0",
+            "sync3_publish_quarantine" to "'note','id','token','isolated',1,0,1,0,''"
+        )) {
+            db.execSQL("INSERT INTO $table VALUES(?,$fields)", arrayOf(scope))
+            assertEquals(table, 0L, f.service.cleanRetiredLegacyCache())
+            assertTrue(table, local.exists())
+            assertNotNull(table, f.recordStore.record(scope, "stale-cas"))
+            db.execSQL("DELETE FROM $table WHERE scope=?", arrayOf(scope))
+        }
+        f.recordStore.save("another-account", "row", "1", "hash")
+        for (name in listOf("oid.part", "oid.object.bad", "oid.local2-0", "metadata.next")) {
+            val unfinished = local.parentFile!!.resolve(name).apply { writeText("held") }
+            assertEquals(0L, f.service.cleanRetiredLegacyCache())
+            assertEquals("held", unfinished.readText())
+            assertNotNull(f.recordStore.record(scope, "stale-cas"))
+            unfinished.delete()
+        }
+        assertTrue(f.service.cleanRetiredLegacyCache() >= 5)
+        assertFalse(local.exists())
+        assertEquals("foreign", foreign.readText())
+        assertNotNull(f.recordStore.record("another-account", "row"))
+        assertNull(f.recordStore.record(scope, "stale-cas"))
+        assertEquals(0L, f.service.cleanRetiredLegacyCache())
+    }
+
 }

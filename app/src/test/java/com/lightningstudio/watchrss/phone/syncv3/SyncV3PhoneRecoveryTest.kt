@@ -223,7 +223,7 @@ class SyncV3PhoneRecoveryTest {
             }
             val reply = when {
                 path == "migration/begin" -> JSONObject().put("status", "granted").put("libraryId", library).put("state", "precopy")
-                path == "status" -> status().put("migrationState", "migrating").put("activeKeyVersion", 3)
+                path == "status" -> status().put("serverTimeMs", System.currentTimeMillis()).put("migrationState", "migrating").put("activeKeyVersion", 3)
                 path == "migration/fence" -> JSONObject().put("libraryId", library)
                     .put("fenceDeadlineMs", System.currentTimeMillis() + 120_000)
                 path == "migration/activate" -> {

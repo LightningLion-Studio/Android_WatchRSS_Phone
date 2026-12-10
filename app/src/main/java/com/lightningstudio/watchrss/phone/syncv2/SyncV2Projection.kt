@@ -642,6 +642,20 @@ internal class SyncV2Projection(
         st.body.remove("pendingPublishHeldOriginals");st.body.remove("pendingPublishHeldBooks")
         st.body.remove("pendingPublishHeldBaselines")
     }
+    fun archivePublish(request: JSONObject, reason: String, observed: JSONObject) = writer { st ->
+        if (SyncV2Codec.canonical(st.body.optJSONObject("pendingPublish")) != SyncV2Codec.canonical(request))
+            SyncV2Codec.fail("choice_stale")
+        val held = originalIds(st.body, "pendingPublishHeldOriginals") + originalIds(st.body, "pendingPublishHeldBooks")
+        st.body.optJSONObject("pendingPublishHeldBaselines")?.let { rememberHeldBaselines(st, it) }
+        if (held.isNotEmpty()) st.body.put("heldOriginals", JSONArray((heldOriginals(st) + held).sorted()))
+        val archive = JSONObject().put("reason", reason).put("observedAccount", observed)
+        for (field in listOf("pendingPublish", "pendingPublishLocalRevision", "pendingPublishHeldOriginals",
+                "pendingPublishHeldBooks", "pendingPublishHeldBaselines")) {
+            st.body.remove(field)?.let { archive.put(field, it) }
+        }
+        st.body.put("lastSupersededPublish", archive)
+    }
+
     fun confirmPublish(request:JSONObject,response:JSONObject) = writer { st ->
         val pending=st.body.optJSONObject("pendingPublish")?:SyncV2Codec.fail("choice_stale")
         if(SyncV2Codec.canonical(pending)!=SyncV2Codec.canonical(request))SyncV2Codec.fail("choice_stale")

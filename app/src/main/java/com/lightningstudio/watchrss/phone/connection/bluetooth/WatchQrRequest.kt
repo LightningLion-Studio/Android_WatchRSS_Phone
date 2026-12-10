@@ -2,7 +2,6 @@ package com.lightningstudio.watchrss.phone.connection.bluetooth
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.time.TimeSource
 import org.json.JSONObject
 
 sealed interface WatchQrRequest {
@@ -28,16 +27,13 @@ internal class OpenPairingRequest(
 ) {
     suspend fun send(): WatchQrRequest = try {
         withTimeoutOrNull(TIMEOUT_MS) {
-            val started = TimeSource.Monotonic.markNow()
             val targets = selectTargets()
             if (targets.isEmpty()) return@withTimeoutOrNull WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NOT_PAIRED)
             val request = JSONObject().put("version", 1).put("action", BluetoothSyncProtocol.ACTION_OPEN_PAIRING)
             var reason = WatchQrNotOpenedReason.NO_RESPONSE
-            for ((index, target) in targets.withIndex()) {
-                val remaining = TIMEOUT_MS - started.elapsedNow().inWholeMilliseconds
-                val slice = if (index == targets.lastIndex) TIMEOUT_MS else remaining / (targets.size - index)
+            for (target in targets) {
                 val result = try {
-                    withTimeoutOrNull(slice) { parseResponse(exchange(target, request)) }
+                    parseResponse(exchange(target, request))
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (denied: SecurityException) {

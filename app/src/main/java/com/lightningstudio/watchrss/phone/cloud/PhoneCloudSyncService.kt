@@ -2145,26 +2145,25 @@ class PhoneCloudSyncService(
             _restoreWarnings.value.any { !it.permanent }) return@runCatching 0L
         checkApprovalOwner(session)
         val scope = client.scopeId(session)
-        var freed = cache.pruneRetiredChunks(scope, System.currentTimeMillis() - TransferTemporaryFiles.GRACE_MILLIS) {
-            !migrationPreferences.hasPending(migrationContext()) &&
-                !recordStore.hasCycleBlockers(scope) &&
-                (v3Live || syncV2Product.headOwner(session.userId) != null)
+        val ctx = migrationContext()
+        val receipt = keyManager.syncV2Read(session.userId, "sync-v3-adopted")?.let(::JSONObject)
+        val adopted = receipt != null && receipt.optString("scope") == scope &&
+            receipt.optString("epoch") == ctx.epoch && receipt.optString("generation") == ctx.generation &&
+            receipt.opt("needsReview") == false && syncV2Database?.invoke()?.let { database ->
+                com.lightningstudio.watchrss.phone.syncv3.hasAdoptedCleanLibrary(
+                    database.openHelper.readableDatabase, scope, receipt.getString("libraryId"))
+            } == true
+        if ((v3Live && !adopted) || migrationPreferences.hasPending(ctx) || cache.hasPendingManifest(scope))
+            return@runCatching 0L
+        val cacheName = receipt?.optString("cacheName").orEmpty()
+        if (v3Live && hasRetiredRecoveryFiles(appContext.filesDir, cacheName)) return@runCatching 0L
+        recordStore.pruneRetired(scope, v3Live && adopted) {
+            checkApprovalOwner(session)
+            check(ctx == migrationContext() && !migrationPreferences.hasPending(ctx) && !cache.hasPendingManifest(scope))
+            val freed = cache.pruneRetiredChunks(scope, System.currentTimeMillis() - TransferTemporaryFiles.GRACE_MILLIS) { true }
+            freed + if (v3Live && adopted)
+                pruneRetiredRepository(appContext.filesDir, cacheName) else 0L
         }
-        if (v3Live) {
-            // Sync v3 is active: retired Sync v1 record store and Sync v2 local object cache are no longer needed.
-            runCatching {
-                recordStore.clear(scope)
-                freed += recordStore.compact()
-            }
-            val syncV2Dir = java.io.File(appContext.filesDir, "syncv2")
-            if (syncV2Dir.exists()) {
-                val before = syncV2Dir.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
-                syncV2Dir.deleteRecursively()
-                val after = if (syncV2Dir.exists()) syncV2Dir.walkBottomUp().filter { it.isFile }.sumOf { it.length() } else 0L
-                freed += (before - after).coerceAtLeast(0L)
-            }
-        }
-        freed
     }.getOrDefault(0L)
 
     private var migrationRetryScope: String? = null
@@ -2231,12 +2230,25 @@ class PhoneCloudSyncService(
                     throw SyncV2CloudError("feature_disabled")
             },
             v3 = { status ->
+                checkApprovalOwner(session)
+                keyManager.syncV2Write(session.userId, "sync-v3-adopted", null)
+                // A routing fence for older installations. Only the local adoption receipt permits cleanup.
+                if (!syncV3Activated(session)) keyManager.syncV2Write(session.userId, "sync-v3-active", "1")
                 val ready = prepareCloudSyncKeys(session,
                     if (bootstrap.syncV2 == null) validatedBootstrap(session) else bootstrap)
                 if (!cloudResetPaused(session)) {
                     checkApprovalOwner(session)
-                    if (!syncV3Activated(session)) keyManager.syncV2Write(session.userId, "sync-v3-active", "1")
-                    product.release()
+                    val ctx = migrationContext()
+                    val retirement = try {
+                        product.settleRetiredRepository(session.userId, ready.syncV2)
+                    } catch (error: java.io.IOException) {
+                        if (error is SyncV2CloudError && !error.retryable &&
+                            error.httpStatus !in setOf(408, 429, 500, 502, 503, 504)) throw error
+                        // A retired v2 reader can be temporarily offline while v3 is fully available.
+                        // Retain the original attempt and retry lookup on the next round.
+                        traceSync("v3-follow:v2-receipt-deferred")
+                        null
+                    }
                     val adopted = priorityGate.withCatalogOrForeground {
                         try {
                             openSyncV3(session, ready, canContinue = { manual || !bluetoothFence.active }).use { runtime ->
@@ -2255,13 +2267,22 @@ class PhoneCloudSyncService(
                         update(CloudSyncPhase.IDLE, "本机备忘录有未同步修改，云端资料库暂未接入", ready.member)
                         return@SyncV3DualTrack
                     }
+                    checkApprovalOwner(session)
+                    checkCloudEpoch(session, ready.libraryEpoch)
+                    check(ctx == migrationContext())
+                    if (retirement != null) keyManager.syncV2Write(session.userId, "sync-v3-adopted", JSONObject()
+                        .put("scope", scope).put("epoch", ctx.epoch).put("generation", ctx.generation)
+                        .put("libraryId", status.getString("libraryId")).put("cacheName", retirement.cacheName.orEmpty())
+                        .put("needsReview", retirement.needsReview).toString())
                     if (ready.syncV2ResetScope != null) synchronized(syncStateLock) {
                         checkCloudEpoch(session, ready.libraryEpoch)
                         settings.completeResetSync(scope, ready.libraryEpoch)
                     }
                     settings.formatUpgradeRequiredVersion = 0
                     _formatStatus.value = _formatStatus.value.copy(upgradeRequired = false)
-                    update(CloudSyncPhase.COMPLETE, if (restoreCurrent) "当前云端资料库已恢复" else "云同步完成", ready.member,
+                    update(CloudSyncPhase.COMPLETE, if (retirement == null) "云同步完成，旧版同步回执将在下次同步时核对"
+                        else if (retirement.needsReview) "云同步完成，旧版同步操作已保留，请核对本机资料"
+                        else if (restoreCurrent) "当前云端资料库已恢复" else "云同步完成", ready.member,
                         completedAt = maxOf(System.currentTimeMillis(), _state.value.lastCompletedAt + 1))
                     onSyncV3CatalogSynced()
                 }
@@ -3585,4 +3606,46 @@ internal fun syncV3HeadReply(status: JSONObject): CloudHeadReply {
         .takeIf { it > 0L }
         ?: SYNC_V3_HEAD_POLL_INTERVAL_MS
     return CloudHeadReply.Head(etag = tag, pollAfterMs = pollAfterMs)
+}
+
+// Retained RFCOMM custody copies, incomplete transfers and quarantined bytes can be the last local copy.
+private fun hasRetiredRecoveryFiles(files: java.io.File, cacheName: String): Boolean {
+    if (!cacheName.matches(Regex("[0-9a-f]{64}"))) return false
+    val parent = files.toPath().resolve("syncv2")
+    val repo = parent.resolve(cacheName)
+    if (!java.nio.file.Files.isDirectory(parent, java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
+        !java.nio.file.Files.isDirectory(repo, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return false
+    return java.nio.file.Files.walk(repo).use { paths ->
+        paths.anyMatch {
+            val name = it.fileName.toString()
+            name.endsWith(".bad") || name.endsWith(".part") || name.endsWith(".next") ||
+                name.contains(".local-") || name.contains(".local2-")
+        }
+    }
+}
+
+/** The directory name comes from the authenticated v2 account and repository pin.
+ * Never follow links, including a link replacing the shared parent. */
+internal fun pruneRetiredRepository(files: java.io.File, cacheName: String): Long {
+    if (!cacheName.matches(Regex("[0-9a-f]{64}"))) return 0L
+    val parent = files.toPath().resolve("syncv2")
+    val repo = parent.resolve(cacheName)
+    val noLinks = java.nio.file.LinkOption.NOFOLLOW_LINKS
+    if (!java.nio.file.Files.isDirectory(parent, noLinks) || !java.nio.file.Files.isDirectory(repo, noLinks)) return 0L
+    var freed = 0L
+    java.nio.file.Files.walkFileTree(repo, object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+        override fun visitFile(path: java.nio.file.Path, attrs: java.nio.file.attribute.BasicFileAttributes):
+            java.nio.file.FileVisitResult {
+            java.nio.file.Files.delete(path)
+            if (attrs.isRegularFile) freed += attrs.size()
+            return java.nio.file.FileVisitResult.CONTINUE
+        }
+
+        override fun postVisitDirectory(path: java.nio.file.Path, failure: java.io.IOException?): java.nio.file.FileVisitResult {
+            if (failure != null) throw failure
+            java.nio.file.Files.delete(path)
+            return java.nio.file.FileVisitResult.CONTINUE
+        }
+    })
+    return freed
 }

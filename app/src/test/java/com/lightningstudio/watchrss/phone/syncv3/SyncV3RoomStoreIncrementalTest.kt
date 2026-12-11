@@ -68,6 +68,36 @@ class SyncV3RoomStoreIncrementalTest {
         )
 
     @Test
+    fun noteRecoveryIsScopedAndOnlyRetriesTransientOrAvailableKeyFailures() {
+        fun pending() = hasPendingSyncV3NoteRecovery(db, "account-inc")
+        val note = SyncV3EntityKey("note", "n1")
+        store.releasePullQuarantineOnKeyRingChange(1) { true }
+        store.quarantinePull(note, "1", "client_aead_invalid", 1)
+        assertFalse(pending())
+        assertFalse(store.releasePullQuarantineOnKeyRingChange(2) { true })
+        store.quarantinePull(note, "1", "client_key_unavailable", 2)
+        assertTrue(pending())
+        assertFalse(hasPendingSyncV3NoteRecovery(db, "other-account"))
+        assertFalse(store.releasePullQuarantineOnKeyRingChange(2) { false })
+        assertTrue(store.releasePullQuarantineOnKeyRingChange(2) { it == 2L })
+        assertTrue(store.adopt("lib", "1", listOf(noteEntity("n1", "Recovered")), false, true))
+        assertFalse(pending())
+        store.quarantinePull(note, "2", "SocketTimeoutException", 2)
+        assertTrue(pending())
+        assertTrue(store.releasePullQuarantineOnKeyRingChange(2) { true })
+        assertTrue(store.adopt("lib", "2", listOf(noteEntity("n1", "Retried", revision = "2")), false, true))
+        assertFalse(pending())
+        val body = noteEntity("n2", "local").also {
+            it.payload.put("contentSha256", v3Cid("pending".toByteArray())).put("contentCid", "a".repeat(64))
+        }
+        store.apply("lib", "3", listOf(body))
+        assertTrue(pending())
+        store.rememberNote(body.payload.getString("contentSha256"), "pending")
+        store.applyHydratedNote(body)
+        assertFalse(pending())
+    }
+
+    @Test
     fun incrementalApplyUpdatesScopedEntitiesAndCascadesFolderDelete() {
         val folder = folderEntity("f1", "Work", revision = "1")
         val note1 = noteEntity("n1", "hello 1", folderId = "f1", revision = "1")

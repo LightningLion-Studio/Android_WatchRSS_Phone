@@ -16,6 +16,7 @@ import com.lightningstudio.watchrss.phone.syncv3.SyncV3Migration
 import com.lightningstudio.watchrss.phone.syncv3.SyncV3PhoneRuntime
 import com.lightningstudio.watchrss.phone.syncv3.SyncV3RepackWorker
 import com.lightningstudio.watchrss.phone.syncv3.SyncV3Track
+import com.lightningstudio.watchrss.phone.syncv3.hasPendingSyncV3NoteRecovery
 import com.lightningstudio.watchrss.phone.syncv3.syncV3Track
 import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.currentCoroutineContext
@@ -1806,23 +1807,31 @@ class PhoneCloudSyncService(
         withContext(Dispatchers.IO + operationGeneration.asContextElement(accountGeneration)) {
             syncMutex.run(false, { false }) {
                 val session = accountRepository.session.value ?: return@run false
-                if (!enabled() || !session.isUsableForAuthentication || accountRepository.cloudSessionChanging ||
-                    !usesSyncV2 || paused.value || cloudResetPaused(session) || bluetoothFence.active || libraryOwnerConflict(session.userId)
-                ) return@run false
-                val bootstrap = trustedBootstrap?.takeIf { it.member.readable } ?: return@run false
-                if (syncV3Activated(session)) {
-                    if (!hasTrustedCloudKey(session)) return@run false
-                    val registered = bootstrap.devices.any { it.deviceId == deviceId && it.revokedAt == null }
-                    if (!registered) return@run false
-                    return@run pollSyncV3Head(poller, session, bootstrap, enabled)
+                fun allowed() = enabled() && session.isUsableForAuthentication && accountRepository.hasUsableSession &&
+                    !accountRepository.cloudSessionChanging && accountRepository.session.value?.userId == session.userId &&
+                    usesSyncV2 && !paused.value && !cloudResetPaused(session) && !bluetoothFence.active &&
+                    !libraryOwnerConflict(session.userId) && canOpenCloudSync()
+                if (!allowed()) return@run false
+                suspend fun recover() = poller.recoverRuntime {
+                    if (!allowed()) return@recoverRuntime false
+                    syncUnderLock(manual = false, restoreCurrent = false, expectedUserId = session.userId)
+                    if (!allowed()) return@recoverRuntime false
+                    if (syncV3Activated(session)) hasSyncV3HeadRuntime(session)
+                    else syncV2Product.headOwner(session.userId) != null
                 }
+                val bootstrap = trustedBootstrap ?: return@run recover()
+                if (!bootstrap.member.readable || bootstrap.devices.any { it.deviceId == deviceId && it.revokedAt != null })
+                    return@run false
+                if (syncV3Activated(session)) {
+                    if (!hasSyncV3HeadRuntime(session)) return@run recover()
+                    return@run pollSyncV3Head(poller, session, bootstrap, ::allowed)
+                }
+                val owner = syncV2Product.headOwner(session.userId) ?: return@run recover()
                 val approved = bootstrap.devices.any {
                     it.deviceId == deviceId && it.revokedAt == null && deviceAuthenticated(session, bootstrap, it)
                 }
                 if (!approved) return@run false
-                val owner = syncV2Product.headOwner(session.userId) ?: return@run false
-                fun eligible() = enabled() && !paused.value && !bluetoothFence.active &&
-                    syncV2Product.headOwner(session.userId) == owner
+                fun eligible() = allowed() && syncV2Product.headOwner(session.userId) == owner
                 poller.check(
                     owner = owner,
                     probe = headProbe@{ etag ->
@@ -1890,9 +1899,7 @@ class PhoneCloudSyncService(
         enabled: () -> Boolean
     ): Boolean {
         val owner = listOf("v3", client.scopeId(session), session.userId, deviceId, bootstrap.libraryEpoch)
-        fun eligible() = enabled() && !paused.value && !bluetoothFence.active && !cloudResetPaused(session) &&
-            syncV3Activated(session) && hasTrustedCloudKey(session) &&
-            accountRepository.session.value?.userId == session.userId &&
+        fun eligible() = enabled() && hasSyncV3HeadRuntime(session) &&
             trustedBootstrap?.libraryEpoch == bootstrap.libraryEpoch
         return poller.check(
             owner = owner,
@@ -1957,7 +1964,17 @@ class PhoneCloudSyncService(
                     CloudHeadSyncOutcome.RETRY
                 }
             },
-            pendingLocal = { false }
+            pendingLocal = {
+                eligible() && poller.recoveryDue(owner) {
+                    try {
+                        val database = requireNotNull(syncV2Database).invoke()
+                        hasPendingSyncV3NoteRecovery(database.openHelper.readableDatabase, client.scopeId(session))
+                    } catch (_: android.database.sqlite.SQLiteException) {
+                        // A busy database must not end the foreground polling coroutine.
+                        false
+                    }
+                }
+            }
         )
     }
 

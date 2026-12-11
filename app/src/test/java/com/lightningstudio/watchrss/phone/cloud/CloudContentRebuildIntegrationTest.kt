@@ -11,6 +11,10 @@ import com.lightningstudio.watchrss.phone.data.note.*
 import com.lightningstudio.watchrss.phone.data.reader.ReaderPresetRepository
 import com.lightningstudio.watchrss.phone.data.repo.PhoneCompanionRepository
 import com.lightningstudio.watchrss.phone.testing.MemoryPreferences
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3EntityKey
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3Keys
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3OpCodec
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3RoomStore
 import kotlinx.coroutines.*
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
@@ -152,6 +156,7 @@ class CloudContentRebuildIntegrationTest {
         var deduplicateStoredChunks=false
         var failAck=false
         var failBootstrap=false
+        var v3Snapshot: JSONArray? = null
         var failed=false
         var putCount=0
         val requestPaths=mutableListOf<String>()
@@ -207,6 +212,13 @@ class CloudContentRebuildIntegrationTest {
                         .body("""{"error":"missing_device_authorization"}""".toResponseBody()).build()
                 }
                 val result=if(formatFloor && request.method!="GET" && (path.endsWith("/records") || path.endsWith("/reserve") || path.endsWith("/complete") || path.contains("/uploads/")) && request.header("x-watchrss-r48-write-v1")!="1"){code=426;JSONObject().put("error","cloud_format_upgrade_required")}else if(!omitGeneration&&isCloudContentWrite(request.method,path)&&request.header("x-watchrss-content-generation")!=generation){code=409;JSONObject().put("error","cloud_content_rebuild_required")}else when {
+                    v3Snapshot != null && path.endsWith("/sync/v3/status") -> JSONObject()
+                        .put("libraryId", after).put("migrationState", "v3_ready").put("headSeq", "1")
+                        .put("activeKeyVersion", 1).put("writable", false)
+                    v3Snapshot != null && path.endsWith("/sync/v3/bootstrap") -> JSONObject()
+                        .put("libraryId", after).put("snapshotSeq", "1").put("entities", v3Snapshot).put("hasMore", false)
+                    v3Snapshot != null && path.endsWith("/sync/v3/updates") -> JSONObject()
+                        .put("libraryId", after).put("nextAfter", "1").put("ops", JSONArray()).put("hasMore", false)
                     path.endsWith("/bootstrap") -> {
                         if (failBootstrap) throw java.io.IOException("fixture bootstrap crash")
                         val status = releaseBootstrapStatus
@@ -1939,6 +1951,90 @@ class CloudContentRebuildIntegrationTest {
         }
     }
 
+
+    private suspend fun liveFixture(): Fixture {
+        val f = Fixture(accountSession = session.copy(userId = before))
+        fixtures += f
+        f.initialize()
+        f.recordStore.close()
+        f.service = PhoneCloudSyncService(f.context, f.account, f.backup, f.repository, notes(f), "phone", f.client,
+            keyManager = f.keys, settings = f.state, cache = f.cache, syncV2Database = { f.db },
+            migrationPreferences = CloudMigrationPreferences(null, f.migrationPreferences))
+        // Exercise the production track even when the default debug build disables it.
+        val product = PhoneCloudSyncService::class.java.getDeclaredField("syncV2Product\$delegate")
+            .apply { isAccessible = true }.get(f.service) as Lazy<*>
+        org.robolectric.util.ReflectionHelpers.setField(product.value, "enabled", { true })
+        f.keys.syncV2Write(before, "sync-v3-active", "1")
+        f.v3Snapshot = JSONArray()
+        return f
+    }
+
+    @Test fun foregroundRetriesFailedBootstrapOnlyWhileAutomaticSyncAllowed() = runBlocking {
+        val f = liveFixture()
+        val poller = PhoneCloudHeadPoller({ 0L }, { 0L })
+        f.failBootstrap = true
+        assertTrue(runCatching { f.service.syncNow() }.isFailure)
+        assertFalse(f.service.hasCloudHeadRuntime())
+        val paths = f.requestPaths.toList()
+        assertTrue(paths.any { it.endsWith("/cloud/bootstrap") })
+        assertFalse(f.service.pollCloudHead(poller) { false })
+        f.sessionStore.save(f.accountSession.copy(expiresAtMillis = 1L))
+        assertFalse(f.service.pollCloudHead(poller) { true })
+        f.sessionStore.save(f.accountSession)
+        val scope = f.client.scopeId(f.accountSession)
+        f.state.setResetPause(scope, "recovery")
+        assertFalse(f.service.pollCloudHead(poller) { true })
+        f.state.setResetPause(scope, null)
+        f.service.setSyncPaused(true, before)
+        assertFalse(f.service.pollCloudHead(poller) { true })
+        f.service.setSyncPaused(false, before)
+        f.service.setBluetoothSyncActive(true)
+        assertFalse(f.service.pollCloudHead(poller) { true })
+        f.service.setBluetoothSyncActive(false)
+        f.state.ownerUserId = "another-account"
+        assertFalse(f.service.pollCloudHead(poller) { true })
+        f.state.ownerUserId = before
+        assertEquals(paths, f.requestPaths)
+        f.failBootstrap = false
+        assertTrue(f.service.pollCloudHead(poller) { true })
+        assertTrue(f.service.hasCloudHeadRuntime())
+        assertTrue(f.service.pollCloudHead(poller) { true })
+        assertTrue(poller.available.value)
+    }
+
+    @Test fun unchangedV3HeadCompensatesForRecoverableNotesOnly() = runBlocking {
+        val f = liveFixture()
+        val scope = f.client.scopeId(f.accountSession)
+        val ring = SyncV3Keys(before) { key }
+        val store = SyncV3RoomStore(f.db, scope, ring, "phone", {})
+        var now = 0L
+        val poller = PhoneCloudHeadPoller({ now }, { 0L })
+        assertTrue(f.service.syncNow().completed)
+        assertTrue(f.service.pollCloudHead(poller) { true })
+        val bad = SyncV3EntityKey("note", "corrupt")
+        val good = SyncV3EntityKey("note", "recoverable")
+        store.quarantinePull(bad, "1", "client_aead_invalid", 1)
+        val snapshot = requireNotNull(f.v3Snapshot)
+        snapshot.put(JSONObject().put("entityType", "note").put("entityId", bad.id).put("revision", "1"))
+        fun snapshots() = f.requestPaths.count { it.endsWith("/sync/v3/bootstrap") }
+        val initial = snapshots()
+        now += 600_000
+        assertTrue(f.service.pollCloudHead(poller) { true })
+        assertEquals(initial, snapshots())
+        snapshot.put(SyncV3OpCodec(ring).seal("note", good.id, 1, "1735689600000-0000-watch",
+            JSONObject().put("noteId", good.id).put("title", "Recovered").put("contentBytes", 0)
+                .put("contentSha256", com.lightningstudio.watchrss.phone.syncv3.v3Cid(byteArrayOf())), false)
+            .put("revision", "1").put("deleted", false))
+        store.quarantinePull(good, "1", "client_key_unavailable", 1)
+        now += 600_000
+        assertTrue(f.service.pollCloudHead(poller) { true })
+        assertEquals(initial + 1, snapshots())
+        assertEquals("Recovered", notes(f).note(good.id)?.title)
+        assertEquals(listOf(bad), store.pullQuarantined().map { it.key })
+        now += 600_000
+        assertTrue(f.service.pollCloudHead(poller) { true })
+        assertEquals(initial + 1, snapshots())
+    }
 
     @Test fun legacyCleanupRequiresLocalAdoptionAndGuardsEntireScope() = runBlocking {
         val f = fixture()

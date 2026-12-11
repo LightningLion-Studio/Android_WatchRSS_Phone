@@ -28,9 +28,7 @@ internal class PhoneCloudHeadPoller(
     private val elapsed: () -> Long,
     private val jitter: () -> Long = { Random.nextLong(-MAX_POLL_JITTER_MS, 1L) }
 ) {
-    private enum class Support { UNKNOWN, AVAILABLE, UNSUPPORTED }
-
-    @Volatile private var support = Support.UNKNOWN
+    private var unsupportedOwner: List<String>? = null
     private val _available = MutableStateFlow(false)
     val available = _available.asStateFlow()
 
@@ -40,6 +38,9 @@ internal class PhoneCloudHeadPoller(
     private var intervalMs = DEFAULT_INTERVAL_MS
     private var retryMs = 0L
     private var nextAttemptAt = 0L
+    private var recoveryOwner: List<String>? = null
+    private var nextRecoveryAt = 0L
+    private var recoveryDelayMs = 0L
 
     suspend fun run(
         lifecycle: Lifecycle,
@@ -48,7 +49,7 @@ internal class PhoneCloudHeadPoller(
     ) = lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
         enabled.distinctUntilChanged().collectLatest { allowed ->
             if (!allowed) return@collectLatest
-            while (support != Support.UNSUPPORTED) {
+            while (true) {
                 delay((nextAttemptAt - elapsed()).coerceAtLeast(0))
                 val polled = try {
                     attempt()
@@ -61,6 +62,43 @@ internal class PhoneCloudHeadPoller(
         }
     }
 
+    /** The service already holds the automatic sync lock. Never wait for it again here. */
+    suspend fun recoverRuntime(initialize: suspend () -> Boolean): Boolean {
+        if (elapsed() < nextAttemptAt) return false
+        _available.value = false
+        observedHead = null
+        val ready = try {
+            initialize()
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            false
+        }
+        if (ready) {
+            retryMs = 0
+            nextAttemptAt = elapsed()
+        } else {
+            backOff(null)
+        }
+        return true
+    }
+
+    // Recovery can fetch a whole snapshot. Throttle it independently of fast status probes.
+    fun recoveryDue(owner: List<String>, pending: () -> Boolean): Boolean {
+        val now = elapsed()
+        if (owner != recoveryOwner) {
+            recoveryOwner = owner
+            recoveryDelayMs = 0
+        } else if (now < nextRecoveryAt) return false
+        if (!pending()) {
+            recoveryDelayMs = 0
+            nextRecoveryAt = now + DEFAULT_INTERVAL_MS
+            return false
+        }
+        recoveryDelayMs = (recoveryDelayMs * 2).coerceIn(DEFAULT_INTERVAL_MS, MAX_RETRY_MS)
+        nextRecoveryAt = now + recoveryDelayMs
+        return true
+    }
+
     /** Call under the same admission lock as a full sync. False means no head request was sent. */
     suspend fun check(
         owner: List<String>,
@@ -69,7 +107,8 @@ internal class PhoneCloudHeadPoller(
         pendingLocal: suspend () -> Boolean,
         awaitingChoice: () -> Boolean = { false }
     ): Boolean {
-        if (support == Support.UNSUPPORTED) return false
+        if (unsupportedOwner == owner && elapsed() < nextAttemptAt) return false
+        unsupportedOwner = null
         var previous = observedHead?.takeIf { it.owner == owner }
         if (previous?.awaitingChoice == true && !awaitingChoice()) {
             // A choice can be applied without changing the remote ETag.
@@ -93,12 +132,8 @@ internal class PhoneCloudHeadPoller(
         }
 
         when (reply) {
-            CloudHeadReply.Unsupported -> {
-                support = Support.UNSUPPORTED
-                _available.value = false
-            }
-            CloudHeadReply.Disabled -> {
-                support = Support.UNKNOWN
+            CloudHeadReply.Unsupported, CloudHeadReply.Disabled -> {
+                if (reply == CloudHeadReply.Unsupported) unsupportedOwner = owner
                 _available.value = false
                 observedHead = null
                 retryMs = 0
@@ -111,6 +146,7 @@ internal class PhoneCloudHeadPoller(
             }
             is CloudHeadReply.Head -> {
                 accept(reply.pollAfterMs ?: DEFAULT_INTERVAL_MS)
+                if (reply.etag != etag) recoveryOwner = null
                 if (reply.etag != etag || (previous?.awaitingChoice != true && pendingLocal())) {
                     syncHead(reply.etag)
                 }
@@ -120,7 +156,6 @@ internal class PhoneCloudHeadPoller(
     }
 
     private fun accept(interval: Long) {
-        support = Support.AVAILABLE
         _available.value = true
         retryMs = 0
         intervalMs = interval.coerceIn(2_001L, Long.MAX_VALUE / 2)

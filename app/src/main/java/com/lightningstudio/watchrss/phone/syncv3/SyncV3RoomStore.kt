@@ -358,23 +358,19 @@ internal class SyncV3RoomStore(
                 }
             }
             val keyVersionChanged = prevKeyVersion != 0L && prevKeyVersion != activeKeyVersion
-            val pullRecords = db.query(
-                "SELECT entityType,entityId,keyVersion,reason FROM sync3_quarantine WHERE scope=?",
+            val hasReleasablePull = db.query(
+                "SELECT entityType,keyVersion,reason FROM sync3_quarantine WHERE scope=?",
                 arrayOf(scope)
             ).use { rows ->
-                buildList {
-                    while (rows.moveToNext()) {
-                        add(Triple(SyncV3EntityKey(rows.getString(0), rows.getString(1)), rows.getLong(2), rows.getString(3)))
-                    }
+                while (rows.moveToNext()) {
+                    val reason = rows.getString(2)
+                    val version = rows.getLong(1).takeUnless { it == 0L } ?: activeKeyVersion
+                    if (reason == "client_key_unavailable" && hasKey(version)) return@use true
+                    if (rows.getString(0) == "note") {
+                        if (reason in TRANSIENT_NOTE_FAILURES) return@use true
+                    } else if (keyVersionChanged) return@use true
                 }
-            }
-            var hasReleasablePull = false
-            for ((_, kv, reason) in pullRecords) {
-                val keyRelated = reason == "client_key_unavailable"
-                if (keyVersionChanged || (keyRelated && ((kv > 0L && hasKey(kv)) || (kv == 0L && hasKey(activeKeyVersion))))) {
-                    hasReleasablePull = true
-                    break
-                }
+                false
             }
             val nextNeedsBootstrap = currentNeedsBootstrap || hasReleasablePull
             if (prevKeyVersion != activeKeyVersion || nextNeedsBootstrap != currentNeedsBootstrap) {
@@ -1206,6 +1202,35 @@ internal class SyncV3RoomStore(
         private const val EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         internal const val BASE_SHELVE_BACKOFF_MS = 60_000L
         internal const val MAX_SHELVE_BACKOFF_MS = 24L * 60L * 60L * 1000L
+    }
+}
+
+// Decode failures persist their protocol code or exception class. Malformed payloads
+// wait for a new revision. A missing key may arrive through the next authenticated bootstrap.
+private val TRANSIENT_NOTE_FAILURES = setOf(
+    "IOException", "SocketTimeoutException", "UnknownHostException", "ConnectException",
+    "client_blob_unavailable", "service_unavailable", "sync_timeout"
+)
+
+internal fun hasPendingSyncV3NoteRecovery(db: SupportSQLiteDatabase, scope: String): Boolean {
+    // These tables are installed together when the first v3 runtime opens.
+    val installed = db.query(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync3_quarantine'"
+    ).use { it.moveToFirst() }
+    if (!installed) return false
+    val pending = db.query(
+        """SELECT 1 FROM syncv3_meta WHERE scope=? AND needsBootstrap!=0
+           UNION ALL SELECT 1 FROM syncv3_pending_body WHERE scope=? LIMIT 1""",
+        arrayOf(scope, scope)
+    ).use { it.moveToFirst() }
+    if (pending) return true
+    return db.query("SELECT reason FROM sync3_quarantine WHERE scope=? AND entityType='note'",
+        arrayOf(scope)).use { rows ->
+        while (rows.moveToNext()) {
+            val reason = rows.getString(0)
+            if (reason == "client_key_unavailable" || reason in TRANSIENT_NOTE_FAILURES) return@use true
+        }
+        false
     }
 }
 

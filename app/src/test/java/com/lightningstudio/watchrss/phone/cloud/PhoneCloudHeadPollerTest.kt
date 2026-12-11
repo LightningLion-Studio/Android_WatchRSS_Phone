@@ -155,6 +155,89 @@ class PhoneCloudHeadPollerTest {
         }
     }
 
+    @Test fun foregroundInitializationBacksOffUntilRuntimeIsReadyAndResumesFastPolling() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val owner = Owner()
+            owner.lifecycle.currentState = Lifecycle.State.STARTED
+            val poller = PhoneCloudHeadPoller({ testScheduler.currentTime }, { 0 })
+            var ready = false
+            val retries = mutableListOf<Long>()
+            val probes = mutableListOf<Long>()
+            val job = backgroundScope.launch {
+                poller.run(owner.lifecycle, flowOf(true)) {
+                    if (!ready) poller.recoverRuntime {
+                        retries += testScheduler.currentTime
+                        if (retries.size == 1) throw IOException("offline")
+                        ready = retries.size == 7
+                        ready
+                    } else poller.check(listOf("account"), {
+                        probes += testScheduler.currentTime
+                        CloudHeadReply.Head("ready", 5_000)
+                    }, { COMPLETE }, { false })
+                }
+            }
+            advanceTimeBy(905_000)
+            runCurrent()
+            assertEquals(listOf(0L, 20_000, 60_000, 140_000, 300_000, 600_000, 900_000), retries)
+            assertEquals(listOf(900_000L, 905_000L), probes)
+            assertTrue(poller.available.value)
+            owner.lifecycle.currentState = Lifecycle.State.DESTROYED
+            job.join()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun compensationBackoffIsIndependentOfHeadCadenceAndAccount() {
+        var now = 0L
+        val poller = PhoneCloudHeadPoller({ now }, { 0 })
+        fun due(account: String = "first") = poller.recoveryDue(listOf(account)) { true }
+        assertTrue(due())
+        now = 5_000
+        assertFalse(due())
+        now = 20_000
+        assertTrue(due())
+        now = 59_999
+        assertFalse(due())
+        now++
+        assertTrue(due())
+        assertTrue(due("second"))
+    }
+
+    @Test fun unsupportedReprobesWithFreshTagWithoutLeavingForeground() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val owner = Owner()
+            owner.lifecycle.currentState = Lifecycle.State.STARTED
+            val poller = PhoneCloudHeadPoller({ testScheduler.currentTime }, { 0 })
+            val tags = mutableListOf<String?>()
+            var syncs = 0
+            val job = backgroundScope.launch {
+                poller.run(owner.lifecycle, flowOf(true)) {
+                    poller.check(listOf("account"), {
+                        tags += it
+                        if (tags.size == 2) CloudHeadReply.Unsupported else CloudHeadReply.Head("tag", 5_000)
+                    }, { syncs++; COMPLETE }, { false })
+                }
+            }
+            advanceTimeBy(5_000)
+            runCurrent()
+            assertFalse(poller.available.value)
+            advanceTimeBy(599_999)
+            assertEquals(listOf(null, "tag"), tags)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(listOf(null, "tag", null), tags)
+            assertTrue(poller.available.value)
+            assertEquals(2, syncs)
+            owner.lifecycle.currentState = Lifecycle.State.DESTROYED
+            job.join()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
     @Test fun failedRoundDoesNotAcknowledgeNewTagAndTagIsAccountScoped() = runTest {
         val poller = PhoneCloudHeadPoller({ 0 }, { 0 })
         suspend fun check(account: String, expectedTag: String?, completed: Boolean) =

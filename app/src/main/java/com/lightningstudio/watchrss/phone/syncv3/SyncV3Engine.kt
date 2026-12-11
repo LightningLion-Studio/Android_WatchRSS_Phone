@@ -17,13 +17,16 @@ internal data class SyncV3EntityKey(val type: String, val id: String) {
 
 internal data class SyncV3Entity(
     val key: SyncV3EntityKey, val version: String, val hlc: String, val payload: JSONObject,
-    val deleted: Boolean = payload.optBoolean("deleted")
+    val deleted: Boolean = payload.optBoolean("deleted"),
+    val opId: String? = null
 )
 
 internal data class SyncV3Intent(
     val entity: SyncV3Entity, val expectedVersion: String,
     val references: List<String> = emptyList(), val legacyCarriers: List<String> = emptyList(),
-    val localToken: String? = null, val rebasing: Boolean = false
+    val localToken: String? = null, val rebasing: Boolean = false,
+    // Local-only three-way merge input. Never include it in the encrypted payload.
+    val noteBase: JSONObject? = null
 ) {
     fun write(codec: SyncV3OpCodec, keyVersion: Long): JSONObject {
         val payload = if (entity.deleted) compactTombstone(entity.key.type, entity.payload, entity.hlc) else entity.payload
@@ -69,6 +72,8 @@ internal interface SyncV3Store {
     fun pending(): List<SyncV3Intent>
     /** Stop retrying a captured edit whose body cannot be rebuilt after a library change. */
     fun dropMissingLocalBody(intent: SyncV3Intent)
+    fun recordNoteCommits(library: String, batch: List<Pair<SyncV3Intent, JSONObject>>) {}
+    fun isOwnNoteCommit(library: String, remote: SyncV3Entity): Boolean = false
     /** Acknowledge only the captured edit, preserving later local edits. */
     fun acknowledge(original: SyncV3Intent, uploaded: SyncV3Entity)
     fun saveConflictCopy(intent: SyncV3Intent)
@@ -130,7 +135,7 @@ internal class SyncV3Engine(
         }
         val hlc = envelope.getString("hlc")
         store.observeRemoteHlc(hlc)
-        return SyncV3Entity(key, envelope.getString("revision"), hlc, payload, envelopeDeleted)
+        return SyncV3Entity(key, envelope.getString("revision"), hlc, payload, envelopeDeleted, envelope.getString("opId"))
     }
 
     private fun decodeOrQuarantine(envelopes: List<JSONObject>, clearOnSuccess: Boolean = true): DecodedBatch {
@@ -470,6 +475,7 @@ internal class SyncV3Engine(
                 }
             }
             val ops = batch.map { it.second }
+            store.recordNoteCommits(library, batch)
             val response = try {
                 http.ops(library, ops)
             } catch (error: SyncV3HttpError) {
@@ -626,6 +632,7 @@ internal class SyncV3Engine(
                 activeTrackedId = nextTrackedId
                 refreshBlobs(library, intent.references)
                 val op = intent.write(codec, keyVersion)
+                store.recordNoteCommits(library, listOf(intent to op))
                 val response = try {
                     http.ops(library, listOf(op))
                 } catch (error: SyncV3HttpError) {
@@ -691,7 +698,9 @@ internal class SyncV3Engine(
         val resolution = SyncV3Merge.resolve(
             local.key.type, base, remote.payload, local.hlc,
             remote.hlc, syncV3ConflictId(original, witness = original.localToken),
-            if (local.key.type == "channel_cursor") store.itemTimes(local.key.id) else emptyMap()
+            if (local.key.type == "channel_cursor") store.itemTimes(local.key.id) else emptyMap(),
+            noteBase = if (local.key.type == "note" && store.isOwnNoteCommit(library, remote)) remote.payload
+                else original.noteBase
         )
         val mergedHlc = store.nextHlc()?.let { maxOf(it, local.hlc, remote.hlc) } ?: maxOf(local.hlc, remote.hlc)
         resolution.copy?.let { copy ->

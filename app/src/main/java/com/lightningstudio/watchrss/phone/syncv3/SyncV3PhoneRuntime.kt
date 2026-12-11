@@ -2,6 +2,7 @@ package com.lightningstudio.watchrss.phone.syncv3
 
 import com.lightningstudio.watchrss.phone.BuildConfig
 import com.lightningstudio.watchrss.phone.connection.bluetooth.NoteAssetSyncPayload
+import com.lightningstudio.watchrss.phone.connection.bluetooth.NoteSyncPayload
 import com.lightningstudio.watchrss.phone.data.book.ImportedBookStore
 import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
@@ -244,7 +245,7 @@ internal class SyncV3PhoneRuntime(
                 }
             }
             val note = database.noteDao().note(id) ?: throw SyncV3Error("client_local_edit_changed")
-            val stillPendingPlaceholder = store.isNotePendingHydration(id) && note.markdown.isEmpty()
+            val stillPendingPlaceholder = store.isNotePendingHydration(id) && NoteSyncPayload.isUnhydratedPlaceholder(note)
             if (stillPendingPlaceholder) {
                 // Never treat an unhydrated placeholder note as a user-edited empty body.
                 // Preserve authenticated remote contentCid/bodyManifestCid, contentSha256, and attachments.

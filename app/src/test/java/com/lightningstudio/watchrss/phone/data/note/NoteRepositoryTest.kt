@@ -12,6 +12,15 @@ import org.junit.Assert.assertSame
 import org.junit.Test
 
 class NoteRepositoryTest {
+    @Test fun unchangedSaveKeepsRevisionButRecordsEditorPreference() = runBlocking {
+        val dao = FakeNoteDao()
+        val repo = NoteRepository(dao, "phone", now = { 100L })
+        val first = repo.save(title = "Title", markdown = "A")
+        assertEquals(first, repo.save(first.noteId, " Title ", "A", editorSourceMode = true))
+        assertEquals(true, repo.editorSourceMode(first.noteId))
+        assertEquals(101L, repo.save(first.noteId, "Title", "A", pinned = true).updatedAt)
+    }
+
     @Test fun `derived repository title preserves complete Unicode and shared words`() = runBlocking {
         val repository = NoteRepository(FakeNoteDao(), deviceId = "phone", now = { 123L })
         assertEquals(".".repeat(79) + "😀", repository.save(title = "", markdown = ".".repeat(79) + "😀").title)

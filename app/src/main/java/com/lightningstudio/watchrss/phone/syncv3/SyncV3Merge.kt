@@ -399,10 +399,16 @@ internal object SyncV3Merge {
             .put("extraReadItemIds", JSONArray(extra)).put("itemStamps", stamps)
     }
 
+    private fun JSONObject.noteMetadata(field: String): Any = when (field) {
+        "pinned" -> flag(field)
+        "title" -> optString(field)
+        else -> stringOrNull(field) ?: JSONObject.NULL
+    }
+
     data class Resolution(val original: JSONObject, val copy: JSONObject? = null)
 
     fun resolve(type: String, local: JSONObject, remote: JSONObject, localHlc: String, remoteHlc: String,
-                copyId: String, itemTimes: Map<String, Long> = emptyMap()): Resolution {
+                copyId: String, itemTimes: Map<String, Long> = emptyMap(), noteBase: JSONObject? = null): Resolution {
         val winner = latest(local, remote, localHlc, remoteHlc)
         val mergeHlc = maxOf(localHlc, remoteHlc)
         val merged = when (type) {
@@ -445,6 +451,20 @@ internal object SyncV3Merge {
                             .put("conflictOfNoteId", remote.optString("noteId").ifEmpty { local.getString("noteId") })
                             .put("deleted", false)
                         return Resolution(tombstone, copy)
+                    }
+                    noteBase != null && !noteBase.optBoolean("deleted") &&
+                        remote.getString("contentSha256") == noteBase.stringOrNull("contentSha256") &&
+                        local.getString("contentSha256") != remote.getString("contentSha256") -> {
+                        // Keep the edited body's locators and attachments together. Merge each
+                        // metadata field separately, using HLC only for competing metadata edits.
+                        local.copyJson().apply {
+                            for (field in listOf("title", "folderId", "pinned")) {
+                                val before = noteBase.noteMetadata(field)
+                                val theirs = remote.noteMetadata(field)
+                                val ours = local.noteMetadata(field)
+                                if (theirs != before && (ours == before || winner === remote)) put(field, theirs)
+                            }
+                        }
                     }
                     local.getString("contentSha256") != remote.getString("contentSha256") -> {
                         return Resolution(

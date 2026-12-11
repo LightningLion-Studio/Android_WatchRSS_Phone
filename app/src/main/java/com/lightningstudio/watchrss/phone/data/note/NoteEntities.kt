@@ -70,7 +70,10 @@ data class NoteConflictEntity(
     val resolvedAt: Long = 0L
 )
 
-/** Local-only, exact remote snapshot receipts. Never exported on the wire. */
+// Hex snapshot digests and prefixed ancestor keys share the account-local receipt lifecycle.
+internal fun noteAncestorPrefix(noteId: String) = "ancestor:" + MarkdownNoteCodec.sha256(noteId) + ":"
+
+/** Local-only receipts. Never exported on the wire. */
 @Entity(tableName = "note_remote_receipts")
 data class NoteRemoteReceiptEntity(@PrimaryKey val snapshotHash: String, val noteId: String)
 

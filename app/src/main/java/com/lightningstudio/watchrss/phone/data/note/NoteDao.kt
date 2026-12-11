@@ -21,7 +21,7 @@ interface NoteDao {
 
     @Transaction
     suspend fun upsertEditorNote(expected: NoteEntity?, note: NoteEntity, installationId: String, sourceMode: Boolean): Boolean {
-        if (!commitNote(note.noteId, expected, note)) return false
+        if (!commitNote(note.noteId, expected, note.takeUnless { it == expected })) return false
         writeEditorSourceMode(note.noteId, installationId, sourceMode)
         return true
     }

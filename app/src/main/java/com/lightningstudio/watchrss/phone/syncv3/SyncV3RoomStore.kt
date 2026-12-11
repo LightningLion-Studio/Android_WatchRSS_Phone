@@ -3,6 +3,7 @@ package com.lightningstudio.watchrss.phone.syncv3
 import android.database.Cursor
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
+import com.lightningstudio.watchrss.phone.syncv2.SyncV2Codec
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct
 import kotlinx.coroutines.CancellationException
 import org.json.JSONException
@@ -59,6 +60,10 @@ internal class SyncV3RoomStore(
             db.execSQL("""CREATE TABLE IF NOT EXISTS syncv3_pending_body (
                 scope TEXT NOT NULL, noteId TEXT NOT NULL, contentSha256 TEXT NOT NULL,
                 PRIMARY KEY(scope,noteId))""")
+            db.execSQL("""CREATE TABLE IF NOT EXISTS syncv3_note_commit (
+                scope TEXT NOT NULL, library TEXT NOT NULL, noteId TEXT NOT NULL, opId TEXT NOT NULL,
+                baseVersion TEXT NOT NULL, contentHash TEXT NOT NULL, localToken TEXT NOT NULL,
+                PRIMARY KEY(scope,library,noteId,opId))""")
             db.execSQL("""CREATE TABLE IF NOT EXISTS syncv3_pending_hlc (
                 scope TEXT NOT NULL, type TEXT NOT NULL, id TEXT NOT NULL,
                 localToken TEXT NOT NULL, hlc TEXT NOT NULL,
@@ -484,6 +489,7 @@ internal class SyncV3RoomStore(
                 db.execSQL("INSERT OR IGNORE INTO syncv3_rebase VALUES(?,?,?,NULL)", arrayOf(scope, key.type, key.id))
             }
         }
+        db.execSQL("DELETE FROM syncv3_note_commit WHERE scope=?", arrayOf(scope))
         db.execSQL("DELETE FROM syncv3_cursor WHERE scope=?", arrayOf(scope))
         db.execSQL("DELETE FROM syncv3_pending_body WHERE scope=?", arrayOf(scope))
         db.execSQL("DELETE FROM syncv3_pending_hlc WHERE scope=?", arrayOf(scope))
@@ -559,8 +565,7 @@ internal class SyncV3RoomStore(
         val hash = p.stringOrNull("contentSha256") ?: return false
         val expectsNonEmptyBody = p.optLong("contentBytes", -1L) != 0L && hash != EMPTY_SHA256
         val bodyMissing = expectsNonEmptyBody && hash !in markdown && p.stringOrNull("contentCid") != null &&
-            db.v3Rows("SELECT markdown,contentHash FROM notes WHERE noteId=?", entity.key.id)
-                .singleOrNull()?.let { it.stringOrNull("contentHash") == hash && it.optString("markdown").isNotEmpty() } != true
+            !hasNoteBody(entity.key.id, hash)
         if (bodyMissing) return true
         for (attachment in p.optJSONArray("attachments")?.objects().orEmpty()) {
             val cid = attachment.stringOrNull("manifestCid") ?: continue
@@ -569,19 +574,18 @@ internal class SyncV3RoomStore(
         return false
     }
 
+    private fun hasNoteBody(id: String, hash: String): Boolean =
+        db.query("""SELECT 1 FROM notes WHERE noteId=? AND
+            ((contentHash=? AND length(markdown)>0) OR (baseContentHash=? AND length(baseMarkdown)>0))""",
+            arrayOf(id, hash, hash)).use { it.moveToFirst() }
+
     private fun isNoteHydratedOnDisk(entity: SyncV3Entity): Boolean {
         if (entity.key.type != "note" || entity.deleted) return true
         val p = entity.payload
         val hash = p.stringOrNull("contentSha256") ?: return true
         val expectsNonEmptyBody = p.optLong("contentBytes", -1L) != 0L && hash != EMPTY_SHA256
         if (expectsNonEmptyBody && p.stringOrNull("contentCid") != null) {
-            val row = db.v3Rows(
-                "SELECT markdown,baseMarkdown,contentHash,baseContentHash FROM notes WHERE noteId=?",
-                entity.key.id
-            ).singleOrNull() ?: return false
-            val bodySaved = (row.stringOrNull("contentHash") == hash && row.optString("markdown").isNotEmpty()) ||
-                (row.stringOrNull("baseContentHash") == hash && row.optString("baseMarkdown").isNotEmpty())
-            if (!bodySaved) return false
+            if (!hasNoteBody(entity.key.id, hash)) return false
         }
         for (attachment in p.optJSONArray("attachments")?.objects().orEmpty()) {
             val cid = attachment.stringOrNull("manifestCid") ?: continue
@@ -689,6 +693,7 @@ internal class SyncV3RoomStore(
             model.capture(effective, pageKeys).associateBy { it.entity.key }
         }
         val changed = mutableSetOf<SyncV3EntityKey>()
+        val rebasedNotes = mutableSetOf<SyncV3EntityKey>()
         val quarantinedKeys = if (snapshot) {
             db.query(
                 "SELECT entityType,entityId FROM sync3_quarantine WHERE scope=?",
@@ -757,10 +762,15 @@ internal class SyncV3RoomStore(
             if (!snapshot && !rollback && effective[key]?.let { revision(entity) <= revision(it) } == true) continue
             if (model.ownerDeleted(entity, effective)) continue
             val candidate = local[key]
-            val localHash = if (initial && key.type == "note") model.unsyncedNoteHash(key.id) else null
+            val unsynced = if (initial && key.type == "note") model.unsyncedNote(key.id) else null
+            val localHash = unsynced?.stringOrNull("contentHash")
             val localNote = candidate?.entity?.payload
             val remote = entity.payload
-            val divergentNote = localHash != null && localNote != null && (
+            val ownToken = if (dirty(candidate, prior)) ownNoteCommitToken(library, entity) else null
+            val ancestor = unsynced?.stringOrNull("baseContentHash")
+            val unilateral = !entity.deleted && !ancestor.isNullOrEmpty() && ancestor == remote.stringOrNull("contentSha256")
+            val rebaseNote = unilateral || (ownToken != null && ownToken != candidate?.localToken)
+            val divergentNote = !unilateral && ownToken == null && localHash != null && localNote != null && (
                 entity.deleted || localHash != remote.stringOrNull("contentSha256") ||
                     localNote.optString("title") != remote.optString("title") ||
                     localNote.stringOrNull("folderId") != remote.stringOrNull("folderId") ||
@@ -791,9 +801,16 @@ internal class SyncV3RoomStore(
             else dirty(candidate, prior)
             // Retain the old CAS base. The server will return the newer version when
             // the dirty intent submits, so state registers and concurrent notes can merge.
-            if (preserve) continue
+            if (preserve && !rebaseNote && ownToken == null) continue
             try {
-                model.apply(entity, effective, markdown, assets)
+                if (rebaseNote) {
+                    // Adopt only the wire base. Never mark a later edit clean, even when
+                    // a folder tombstone in this page also touched the same note.
+                    model.applyHydratedBody(entity, markdown, assets)
+                    rebasedNotes.add(key)
+                } else {
+                    model.apply(entity, effective, markdown, assets)
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: SyncV3Error) {
@@ -814,7 +831,8 @@ internal class SyncV3RoomStore(
             )
             clearRebase(key)
             clearPendingHlc(key)
-            changed.add(key)
+            clearNoteCommits(key)
+            if (!rebaseNote) changed.add(key)
             effective[key] = entity
             save(entity, null)
             if (key.type == "note") {
@@ -846,6 +864,7 @@ internal class SyncV3RoomStore(
                 model.capture(effective, changed).associateBy { it.entity.key }
             }
             for (key in changed) {
+                if (key in rebasedNotes) continue
                 val entity = effective[key] ?: continue
                 save(entity, projected[key]?.localToken)
             }
@@ -1043,11 +1062,48 @@ internal class SyncV3RoomStore(
         }
     }
 
+    override fun recordNoteCommits(library: String, batch: List<Pair<SyncV3Intent, JSONObject>>) {
+        val notes = batch.filter { (intent, _) -> intent.entity.key.type == "note" && !intent.entity.deleted }
+        if (notes.isEmpty()) return
+        transaction {
+            for ((intent, op) in notes) {
+                val id = intent.entity.key.id
+                val hash = intent.entity.payload.stringOrNull("contentSha256") ?: continue
+                // An ambiguous transport error must survive process death and a subsequent edit.
+                db.execSQL("INSERT INTO syncv3_note_commit VALUES(?,?,?,?,?,?,?)",
+                    arrayOf(scope, library, id, op.getString("opId"), intent.expectedVersion, hash, intent.localToken.orEmpty()))
+                db.execSQL("""DELETE FROM syncv3_note_commit WHERE rowid IN (
+                    SELECT rowid FROM syncv3_note_commit WHERE scope=? AND library=? AND noteId=?
+                    ORDER BY rowid DESC LIMIT -1 OFFSET 16)""", arrayOf(scope, library, id))
+            }
+        }
+    }
+
+    private fun ownNoteCommitToken(library: String, remote: SyncV3Entity): String? {
+        if (remote.key.type != "note" || remote.deleted) return null
+        val opId = remote.opId ?: return null
+        val hash = remote.payload.stringOrNull("contentSha256") ?: return null
+        return db.query("""SELECT baseVersion,localToken FROM syncv3_note_commit
+            WHERE scope=? AND library=? AND noteId=? AND opId=? AND contentHash=?""",
+            arrayOf(scope, library, remote.key.id, opId, hash)).use { row ->
+            if (row.moveToFirst() && revision(remote) > SyncV2Codec.d64(row.getString(0)))
+                row.getString(1) else null
+        }
+    }
+
+    override fun isOwnNoteCommit(library: String, remote: SyncV3Entity): Boolean =
+        transaction { ownNoteCommitToken(library, remote) != null }
+
+    private fun clearNoteCommits(key: SyncV3EntityKey) {
+        if (key.type == "note") db.execSQL("DELETE FROM syncv3_note_commit WHERE scope=? AND noteId=?", arrayOf(scope, key.id))
+    }
+
     private fun dirty(candidate: SyncV3Intent?, saved: Saved?): Boolean =
         candidate != null && (saved?.conflict == true || candidate.localToken != saved?.baseline) &&
             !(saved?.entity?.deleted == true && candidate.entity.key.type in OWNERS)
 
     override fun acknowledge(original: SyncV3Intent, uploaded: SyncV3Entity) = transaction {
+        clearNoteCommits(uploaded.key)
         val (own, current) = savedContext(uploaded)
         val captured = model.capture(current, uploaded.key).singleOrNull()
         // WorkManager submits a CAS against the wire state. It may run after a local rename.
@@ -1062,7 +1118,13 @@ internal class SyncV3RoomStore(
             clearPendingHlc(uploaded.key)
         } else {
             // Acknowledge the uploaded version without covering a later edit.
+            if (uploaded.key.type == "note" && !uploaded.deleted) model.applyHydratedBody(uploaded, markdown, assets)
             save(uploaded, own?.baseline)
+        }
+        if (uploaded.key.type == "note" && !uploaded.deleted) {
+            // A later local body may have been uploaded while the recovered base was offline.
+            db.execSQL("DELETE FROM syncv3_pending_body WHERE scope=? AND noteId=? AND contentSha256<>?",
+                arrayOf(scope, uploaded.key.id, uploaded.payload.getString("contentSha256")))
         }
         if (uploaded.deleted) {
             when (uploaded.key.type) {
@@ -1137,7 +1199,7 @@ internal class SyncV3RoomStore(
                 entity.payload.toString(), entity.deleted, baseline, conflict))
     }
 
-    private fun revision(entity: SyncV3Entity) = com.lightningstudio.watchrss.phone.syncv2.SyncV2Codec.d64(entity.version)
+    private fun revision(entity: SyncV3Entity) = SyncV2Codec.d64(entity.version)
 
     companion object {
         private val OWNERS = setOf("book", "channel", "folder")

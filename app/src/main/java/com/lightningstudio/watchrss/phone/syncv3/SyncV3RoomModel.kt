@@ -10,6 +10,7 @@ import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
 import com.lightningstudio.watchrss.phone.data.note.MarkdownNoteCodec
 import com.lightningstudio.watchrss.phone.data.note.NoteAssetFiles
+import com.lightningstudio.watchrss.phone.data.note.noteAncestorPrefix
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneApply
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct
 import org.json.JSONArray
@@ -149,12 +150,14 @@ internal class SyncV3RoomModel(
         val channels = mutableMapOf<String, SyncV3Intent>()
         val knownBookmarks = known.values.filter { it.key.type == "bookmark" }.associateBy { it.payload.stringOrNull("articleId") }
         val knownChannels = known.values.filter { it.key.type == "channel" }.associateBy { url(it.payload) }
-        fun add(type: String, id: String, clock: Long, payload: JSONObject, token: JSONObject = payload): SyncV3Intent {
+        fun add(type: String, id: String, clock: Long, payload: JSONObject, token: JSONObject = payload,
+                noteBase: JSONObject? = null): SyncV3Intent {
             val key = SyncV3EntityKey(type, id)
             val deleted = payload.flag("deleted")
             val projected = SyncV3Payload.overlay(type, payload, known[key]?.payload, null, hlc(clock))
             val intent = SyncV3Intent(SyncV3Entity(key, known[key]?.version ?: "0", hlc(clock), projected, deleted),
-                known[key]?.version ?: "0", localToken = v3Cid(jsonBytes(token)))
+                known[key]?.version ?: "0", localToken = v3Cid(jsonBytes(token)),
+                noteBase = noteBase)
             if (onlyKeys == null || key in onlyKeys) add(intent)
             return intent
         }
@@ -302,14 +305,19 @@ internal class SyncV3RoomModel(
         }
         // Query note metadata only. Read large Markdown by id outside the Room write transaction.
         if (wants("note")) for (row in selected("notes",
-            "noteId,folderId,title,pinned,createdAt,updatedAt,deleted,deletedAt,contentHash", "noteId", "note")) {
+            "noteId,folderId,title,pinned,createdAt,updatedAt,deleted,deletedAt,contentHash,baseContentHash", "noteId", "note")) {
             val id = row.getString("noteId")
             val prior = known[SyncV3EntityKey("note", id)]?.payload
             val payload = (prior?.copyJson() ?: JSONObject()).put("noteId", id)
                 .put("folderId", row.opt("folderId")).put("title", row.getString("title")).put("pinned", row.flag("pinned"))
                 .put("createdAtMs", row.getLong("createdAt")).put("updatedAtMs", row.getLong("updatedAt"))
                 .put("deletedAtMs", row.getLong("deletedAt")).put("deleted", row.flag("deleted"))
-            add("note", id, at(row, "updatedAt", "deletedAt"), payload, row)
+            // Keep the existing local token stable. A first CAS can race a cloud insert
+            // even when the bootstrap snapshot did not yet contain this note.
+            val ancestor = row.remove("baseContentHash") as? String
+            val base = prior ?: ancestor?.takeIf { it.isNotEmpty() && it != row.stringOrNull("contentHash") }
+                ?.let { JSONObject().put("contentSha256", it) }
+            add("note", id, at(row, "updatedAt", "deletedAt"), payload, row, base)
         }
     }
 
@@ -317,9 +325,9 @@ internal class SyncV3RoomModel(
         FROM phone_articles a WHERE rssSourceUrl=? AND (isRead=1 OR readingPositionChangedAt>0)
         AND NOT EXISTS(SELECT 1 FROM imported_book_chapters c WHERE c.articleId=a.articleId)""", url)
 
-    fun unsyncedNoteHash(id: String): String? = db.v3Rows(
-        "SELECT contentHash FROM notes WHERE noteId=? AND deleted=0 AND contentHash IS NOT baseContentHash", id
-    ).singleOrNull()?.getString("contentHash")
+    fun unsyncedNote(id: String): JSONObject? = db.v3Rows(
+        "SELECT contentHash,baseContentHash FROM notes WHERE noteId=? AND deleted=0 AND contentHash IS NOT baseContentHash", id
+    ).singleOrNull()
 
     fun noteMarkdown(id: String): String {
         val exists = db.v3Rows("SELECT noteId FROM notes WHERE noteId=?", id)
@@ -504,6 +512,7 @@ internal class SyncV3RoomModel(
                     val folder = p.stringOrNull("folderId")?.takeUnless { known[SyncV3EntityKey("folder", it)]?.deleted == true }
                     val hash = p.getString("contentSha256")
                     val text = markdown[hash]
+                    rememberPreviousBase(id, hash)
                     fields.put("folderId", folder ?: JSONObject.NULL).put("title", p.optString("title"))
                         .put("pinned", p.flag("pinned")).put("createdAt", p.optLong("createdAtMs"))
                     if (text != null) {
@@ -513,7 +522,8 @@ internal class SyncV3RoomModel(
                         val existing = db.v3Rows("SELECT contentHash FROM notes WHERE noteId=?", id)
                             .singleOrNull()
                         if (existing != null && existing.stringOrNull("contentHash") == hash) {
-                            fields.put("baseContentHash", hash).put("contentHash", hash)
+                            db.execSQL("UPDATE notes SET baseMarkdown=markdown,baseContentHash=contentHash WHERE noteId=?",
+                                arrayOf(id))
                         } else {
                             val excerpt = p.optString("excerpt")
                             fields.put("markdown", "").put("plainText", excerpt).put("baseMarkdown", "")
@@ -529,6 +539,20 @@ internal class SyncV3RoomModel(
         }
     }
 
+    // Called in the same Room transaction as the base change. Keep only the last eight
+    // distinct ancestors per note, without reading large Markdown into a cursor window.
+    private fun rememberPreviousBase(id: String, nextHash: String) {
+        val previous = db.v3Rows("SELECT baseContentHash FROM notes WHERE noteId=? AND deleted=0", id)
+            .singleOrNull()?.stringOrNull("baseContentHash") ?: return
+        if (previous == nextHash || previous.isEmpty()) return
+        val prefix = noteAncestorPrefix(id)
+        db.execSQL("INSERT OR REPLACE INTO note_remote_receipts(snapshotHash,noteId) VALUES(?,?)",
+            arrayOf(prefix + previous, id))
+        db.execSQL("""DELETE FROM note_remote_receipts WHERE rowid IN (
+            SELECT rowid FROM note_remote_receipts WHERE snapshotHash GLOB ?
+            ORDER BY rowid DESC LIMIT -1 OFFSET 8)""", arrayOf(prefix + "*"))
+    }
+
     fun applyHydratedBody(
         entity: SyncV3Entity,
         markdown: Map<String, String>,
@@ -541,6 +565,7 @@ internal class SyncV3RoomModel(
         val hash = p.stringOrNull("contentSha256")
         val text = hash?.let { markdown[it] }
         if (hash != null && text != null) {
+            rememberPreviousBase(id, hash)
             val existing = db.v3Rows("SELECT length(markdown) AS markdownLength, contentHash FROM notes WHERE noteId=?", id).singleOrNull()
             if (existing != null) {
                 if (existing.optLong("markdownLength", 0L) == 0L && existing.stringOrNull("contentHash") == hash) {

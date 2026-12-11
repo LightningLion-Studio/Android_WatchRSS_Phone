@@ -52,6 +52,14 @@ class NoteRepository(
             "笔记不能为空"
         }
         val previous = if (noteId == null) null else dao.readSyncNote(noteId)
+        val normalizedTitle = title.trim().ifBlank { deriveNoteTitle(MarkdownNoteCodec.titlePlainText(markdown)) }
+        if (previous != null && !previous.deleted && previous.markdown == markdown &&
+            previous.title == normalizedTitle && previous.folderId == folderId && previous.pinned == pinned) {
+            if (editorSourceMode != null) {
+                check(dao.upsertEditorNote(previous, previous, editorPreferenceOwner, editorSourceMode)) { "notes_stale" }
+            }
+            return previous
+        }
         val instant = nextTime(previous)
         // Preserve authoritative body bytes; retain this branch's monotonic clock and CAS.
         val canonical = markdown
@@ -59,7 +67,7 @@ class NoteRepository(
         val saved = NoteEntity(
             noteId = previous?.noteId ?: noteId ?: UUID.randomUUID().toString(),
             folderId = folderId,
-            title = title.trim().ifBlank { deriveNoteTitle(MarkdownNoteCodec.titlePlainText(canonical)) },
+            title = normalizedTitle,
             markdown = canonical,
             plainText = MarkdownNoteCodec.toPlainText(canonical),
             contentHash = hash,
@@ -162,6 +170,14 @@ class NoteRepository(
         repeat(8) {
             val local = if (segmentedReads) dao.readSyncNote(remote.noteId) else dao.note(remote.noteId)
             if (local != null && dao.hasRemoteReceipt(receipt.snapshotHash)) return NoteRemoteApplyResult(MarkdownMergeResult.Merged(local.markdown))
+            // Legacy peers can echo a previously confirmed body long after v3 moved the base.
+            // Hash the actual bytes. An explicit edit from our current body (including a revert)
+            // must still go through the normal three-way merge.
+            if (local != null && !local.deleted && !remote.deleted && local.markdown != remote.markdown &&
+                remote.baseMarkdown != local.markdown &&
+                dao.hasRemoteReceipt(noteAncestorPrefix(remote.noteId) + MarkdownNoteCodec.sha256(remote.markdown))) {
+                return NoteRemoteApplyResult(MarkdownMergeResult.Merged(local.markdown))
+            }
             if (local == remote) {
                 if (commit(local, null, null, receipt) != null) {
                     return NoteRemoteApplyResult(MarkdownMergeResult.Merged(remote.markdown))

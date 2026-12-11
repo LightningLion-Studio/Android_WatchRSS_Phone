@@ -899,7 +899,7 @@ class SyncV3DirectOssTest {
                     jsonResponse(req, 200, JSONObject().put("results", results))
                 }
                 "status" -> jsonResponse(req, 200, statusJson(directUpload = true, directDownload = true)
-                    .put("migrationState", "migrating"))
+                    .put("serverTimeMs", nowMs).put("migrationState", "migrating"))
                 "migration/begin" -> jsonResponse(
                     req, 200, JSONObject().put("status", "granted").put("state", "precopy").put("libraryId", library)
                 )

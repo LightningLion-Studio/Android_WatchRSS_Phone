@@ -65,7 +65,6 @@ internal class SyncV2RoundBudget(millis: Long) {
 
 private const val MAX_ARTICLE_MARKER_BYTES = 256
 
-// Persisted v2 work that a v3 fence would strand.
 private val V3_FENCE_BLOCKERS = listOf("pendingChoice", "pendingPublish", "pendingAccountAction")
 
 // The SQL probe must keep the same blank-text semantics as Kotlin's reader.
@@ -230,12 +229,81 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
         val assets: Map<String, SyncV2BodyCodec.MigrationCarrier> = emptyMap()
     )
 
-    /** In-memory idleness only. [settleBeforeV3Fence] covers the persisted v2 work. */
-    internal val migrationIdle get() = !mutex.isLocked
+    // Reopen the authenticated projection on a cold start. A free mutex says
+    // nothing about operations that survived the previous process.
+    internal suspend fun readyForV3Migration(syncV2: JSONObject, userId: String): Boolean = withContext(Dispatchers.IO) {
+        if (!mutex.tryLock()) return@withContext false
+        try {
+            SyncV2CloudClient.runCancellable { migrationBlocker(migrationRuntime(syncV2, userId)) == null }
+        } catch (error: SyncV2CloudError) {
+            if (error.code !in setOf("current_library_missing", "feature_disabled")) throw error
+            false
+        } finally {
+            mutex.unlock()
+        }
+    }
 
-    private fun fenceRuntime(syncV2: JSONObject, userId: String): Runtime {
+    data class RetiredRepository(val cacheName: String? = null, val needsReview: Boolean = false)
+
+    internal suspend fun settleRetiredRepository(userId: String, service: JSONObject?): RetiredRepository =
+        mutex.withLock {
+            release()
+            val account = current()?.takeIf { it.userId == userId } ?: SyncV2Codec.fail("authentication_required")
+            fun checkOwner() {
+                if (current()?.owner() != account.owner()) SyncV2Codec.fail("authentication_required")
+            }
+            fun record(name: String) = keys.syncV2Read(userId, name)?.let(::JSONObject)
+            fun scoped(name: String) = account.resetScope?.let { "$name/$it" } ?: name
+            if (record(scoped("secret/pending")) != null) return@withLock RetiredRepository(needsReview = true)
+            val pin = record(scoped("pin")) ?: return@withLock RetiredRepository()
+            val scope = SyncV2Codec.scope(pin.getJSONObject("scope"))
+            if (account.resetScope != null && account.resetScope != scope) SyncV2Codec.fail("scope_mismatch")
+            val repo = JSONObject(scope).getString("repoId")
+            val key = record("local/$repo")?.getString("key")?.let { SyncV2Codec.unhex(it, 32) }
+                ?: return@withLock RetiredRepository(needsReview = true)
+            // Pin installation precedes creation of the encrypted projection on first bootstrap.
+            try {
+                val clean = SyncV2CloudClient.runCancellable {
+                    val db = database().openHelper.writableDatabase
+                    val hasState = db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='syncv2_state'").use { it.moveToFirst() } &&
+                        db.query("SELECT 1 FROM syncv2_state WHERE scope=?", arrayOf(scope)).use { it.moveToFirst() }
+                    if (!hasState) return@runCancellable false
+                    SyncV2UnconfirmedWrite.recoverExisting(db, scope)
+                    SyncV2Retirement(db, scope, account.accountId,
+                        pin.getString("descriptorOid"), key).settle(::checkOwner) { device, request ->
+                        val pinned = record("service-pin") ?: SyncV2Codec.fail("identity_conflict")
+                        val trust = SyncV2ServiceTrust.fromBootstrap(account.accountId, service ?: pinned, pinned) {}
+                        try {
+                            SyncV2CloudClient(SyncV2Origin.endpoint(account.backendBaseUrl), {
+                                val a = current()?.takeIf { it.owner() == account.owner() }
+                                    ?: SyncV2Codec.fail("authentication_required")
+                                SyncV2CloudClient.Session(a.userId, a.legacyDeviceId, a.epoch, a.generation, scope,
+                                    device, a.bearer, a.apiKey, a.deviceAuthorization)
+                            }, trust, true, authenticatedBackend = account.backendBaseUrl.toHttpUrl(),
+                                onAuthenticationResponse = onAuthenticationResponse).use { client ->
+                                client.capabilities()
+                                client.requestResult(request)
+                            }
+                        } catch (error: SyncV2CloudError) {
+                            if (error.code != "feature_disabled") throw error
+                            JSONObject().put("status", "unavailable")
+                        }
+                    }
+                }
+                RetiredRepository(syncV2CacheName(account.backendBaseUrl, account.accountId, repo), !clean)
+            } finally { key.fill(0) }
+        }
+
+    private fun migrationBlocker(live: Runtime): String? {
+        val state = live.projection.state().body
+        return V3_FENCE_BLOCKERS.firstOrNull { !state.isNull(it) }
+    }
+
+    private fun migrationRuntime(syncV2: JSONObject, userId: String): Runtime {
         val account = current()?.takeIf { it.userId == userId } ?: SyncV2Codec.fail("authentication_required")
         if (runtime?.account?.owner() != account.owner()) release()
+        if (runtime?.serviceAnnouncement?.let { it != SyncV2Codec.canonical(syncV2) } == true)
+            throw SyncV2CloudError("service_key_changed")
         announcement = JSONObject(syncV2.toString())
         val live = runtime ?: open(account, syncV2, allowCreate = false)
         live.life.check()
@@ -251,13 +319,17 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
     internal suspend fun settleBeforeV3Fence(
         syncV2: JSONObject, userId: String, roundBudget: SyncV2RoundBudget? = null
     ): String? = withContext(Dispatchers.IO) {
-        suspend fun settle() = mutex.withLock {
-            SyncV2CloudClient.runCancellable {
-                val live = fenceRuntime(syncV2, userId)
-                live.cloud.resumePublish()
-                val state = live.projection.state().body
-                // The round budget carries non-null results only.
-                V3_FENCE_BLOCKERS.firstOrNull { !state.isNull(it) }.orEmpty()
+        suspend fun settle(): String {
+            if (!mutex.tryLock()) return "client_migration_v2_busy"
+            try {
+                return SyncV2CloudClient.runCancellable {
+                    val live = migrationRuntime(syncV2, userId)
+                    live.cloud.resumePublish()
+                    // The round budget carries non-null results only.
+                    migrationBlocker(live).orEmpty()
+                }
+            } finally {
+                mutex.unlock()
             }
         }
         try {
@@ -275,9 +347,8 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
     ): V3FenceHead = withContext(Dispatchers.IO) {
         mutex.withLock {
             SyncV2CloudClient.runCancellable {
-                val live = fenceRuntime(syncV2, userId)
-                val before = live.projection.state().body
-                if (V3_FENCE_BLOCKERS.any { !before.isNull(it) })
+                val live = migrationRuntime(syncV2, userId)
+                if (migrationBlocker(live) != null)
                     SyncV2Codec.fail("client_migration_v2_busy")
 
                 val head = fence.opt("commitOid") as? String
@@ -453,7 +524,7 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
             val recovery=capsule?:SyncV2Wire.parse(discovery.recovery(recoveryOid),8192,true)
             val identity=life.guard {life.own(store.install(descriptor.getJSONObject("descriptor"),recovery,descriptor.getString("descriptorOid"),recoveryOid,ring))}
             val local=life.guard {store.localKey(identity.repoId).also{raw->life.own(AutoCloseable{raw.fill(0)})}}
-            val path=SyncV2Codec.hash(JSONObject().put("backend",account.backendBaseUrl).put("account",account.accountId).put("repo",identity.repoId))
+            val path=syncV2CacheName(account.backendBaseUrl, account.accountId, identity.repoId)
             val vault=life.guard {life.own(SyncV2SigningVault(store,identity.repoId,File(context.noBackupFilesDir,"syncv2/$path.sequence"),life,aliases.installed(identity.repoId)))}
             if(vault.signerOrNull()!=null)aliases.reconcile(vault,descriptor.getJSONObject("descriptor")) {author->
                 client(identity.scope,author.deviceId).use {probe->

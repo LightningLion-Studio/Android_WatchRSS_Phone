@@ -31,7 +31,7 @@ class SyncV3WorkflowTest {
             .body(body.toString().toResponseBody()).build()
     }
 
-    private fun fencedStatus(version: Long = 1) = JSONObject()
+    private fun fencedStatus(version: Long = 1) = JSONObject().put("serverTimeMs", 1000L)
         .put("migrationState", "migrating").put("libraryId", library).put("activeKeyVersion", version)
 
     private val Request.path get() = url.encodedPath.removePrefix("/functions/v1/sync/v3/")
@@ -387,30 +387,33 @@ class SyncV3WorkflowTest {
     }
 
     @Test fun migrationFailureLogsAndAbortsWithRealErrorCode() = runBlocking {
-        var abortReason: String? = null
-        val diagnostics = mutableListOf<String>()
-        val client = http { request ->
-            200 to when (request.path) {
-                "migration/begin" -> JSONObject().put("status", "granted").put("state", "precopy").put("libraryId", library)
-                "status" -> fencedStatus()
-                "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
-                "migration/abort" -> {
-                    abortReason = request.json().getString("reason")
-                    JSONObject().put("status", "aborted")
+        for (rejection in listOf(SyncV3Error("client_blob_unavailable"),
+            com.lightningstudio.watchrss.phone.syncv2.SyncV2ProtocolError("client_migration_v2_busy"))) {
+            var abortReason: String? = null
+            val diagnostics = mutableListOf<String>()
+            val client = http { request ->
+                200 to when (request.path) {
+                    "migration/begin" -> JSONObject().put("status", "granted").put("state", "precopy").put("libraryId", library)
+                    "status" -> fencedStatus()
+                    "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
+                    "migration/abort" -> {
+                        abortReason = request.json().getString("reason")
+                        JSONObject().put("status", "aborted")
+                    }
+                    else -> error(request.path)
                 }
-                else -> error(request.path)
             }
+            val driver = SyncV3Migration(client, SyncV3Engine(client, codec, State()), codec, object : SyncV3Migration.Input {
+                override suspend fun preCopy(library: String) = Unit
+                override suspend fun project(fence: JSONObject, version: Long): List<SyncV3Intent> {
+                    throw rejection
+                }
+            }, now = { 0L }, diagnostic = diagnostics::add)
+            val outcome = driver.drive(SyncV3Migration.Admission(true, true, true, true, 100), "head")
+            assertEquals("retry", outcome.status)
+            assertEquals(rejection.message, abortReason)
+            assertEquals(listOf("sync_v3_migration_failed:fenced=true:error=${rejection.javaClass.simpleName}:code=${rejection.message}"), diagnostics)
         }
-        val driver = SyncV3Migration(client, SyncV3Engine(client, codec, State()), codec, object : SyncV3Migration.Input {
-            override suspend fun preCopy(library: String) = Unit
-            override suspend fun project(fence: JSONObject, version: Long): List<SyncV3Intent> {
-                throw SyncV3Error("client_blob_unavailable")
-            }
-        }, now = { 0L }, diagnostic = diagnostics::add)
-        val outcome = driver.drive(SyncV3Migration.Admission(true, true, true, true, 100), "head")
-        assertEquals("retry", outcome.status)
-        assertEquals("client_blob_unavailable", abortReason)
-        assertEquals(listOf("sync_v3_migration_failed:fenced=true:error=SyncV3Error:code=client_blob_unavailable"), diagnostics)
     }
 
     @Test fun migrationAbortPreservesV2ProtocolErrorCode() = runBlocking {
@@ -529,4 +532,32 @@ class SyncV3WorkflowTest {
         assertEquals("5", update.expectedVersion)
         assertEquals(4, update.references.size)
     }
+
+    private fun fenceBoundary(resumed: Boolean, ttl: Long, latency: Long, expected: String) = runBlocking {
+        var elapsed = 8_000_000_000L
+        val server = 1_000_000L
+        val client = http { req -> 200 to when (req.path) {
+            "migration/begin" -> JSONObject().put("status", if (resumed) "resumed" else "granted")
+                .put("state", if (resumed) "fenced" else "precopy").put("libraryId", library)
+                .put("fenceDeadlineMs", server + ttl)
+            "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", server + ttl)
+            "status" -> { elapsed += latency; fencedStatus().put("serverTimeMs", server) }
+            "bootstrap" -> JSONObject().put("libraryId", library).put("snapshotSeq", "0")
+                .put("entities", JSONArray()).put("hasMore", false)
+            "migration/activate" -> JSONObject().put("status", "active").put("libraryId", library)
+            "migration/abort" -> { assertEquals("fence_expired", req.json().getString("reason")); JSONObject() }
+            else -> error(req.path)
+        } }
+        val driver = SyncV3Migration(client, SyncV3Engine(client, codec, State()), codec, object : SyncV3Migration.Input {
+            override suspend fun preCopy(library: String) { assertFalse(resumed) }
+            override suspend fun project(fence: JSONObject, version: Long) = emptyList<SyncV3Intent>()
+        }, now = { elapsed })
+        assertEquals(expected, driver.drive(SyncV3Migration.Admission(true, true, true, true, 80), "head").status)
+    }
+
+    @Test fun freshFenceSurvivesArbitraryMonotonicOrigin() = fenceBoundary(false, 600_000, 1, "active")
+    @Test fun freshFenceExpiresAtResponseBoundary() = fenceBoundary(false, 500, 500, "retry")
+    @Test fun resumedFenceKeepsExactlyOneMinute() = fenceBoundary(true, 60_123, 123, "active")
+    @Test fun resumedFenceBelowOneMinuteAborts() = fenceBoundary(true, 60_123, 124, "retry")
+
 }

@@ -590,22 +590,23 @@ internal fun ReaderSettingsHost(
     }
     val bluetoothPermissionLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-            if (syncAfterPermission && result.values.all { it }) syncNow()
-            if (previewAfterPermission && result.values.all { it }) startWatchPreview()
+            val canConnect = result.isNotEmpty() && ContextCompat.checkSelfPermission(
+                context, android.Manifest.permission.BLUETOOTH_CONNECT
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (syncAfterPermission && canConnect) syncNow()
+            if (previewAfterPermission && canConnect) startWatchPreview()
             syncAfterPermission = false
             previewAfterPermission = false
         }
+    fun missingWatchPermissions(): Array<String> =
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S)
+            arrayOf(android.Manifest.permission.BLUETOOTH_CONNECT, android.Manifest.permission.BLUETOOTH_SCAN).filter {
+                ContextCompat.checkSelfPermission(context, it) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            }.toTypedArray()
+        else emptyArray()
+
     fun requestSync() {
-        val missing = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
-            ContextCompat.checkSelfPermission(
-                context,
-                android.Manifest.permission.BLUETOOTH_CONNECT
-            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            arrayOf(android.Manifest.permission.BLUETOOTH_CONNECT)
-        } else {
-            emptyArray()
-        }
+        val missing = missingWatchPermissions()
         if (missing.isEmpty()) syncNow() else {
             syncAfterPermission = true
             bluetoothPermissionLauncher.launch(missing)
@@ -617,16 +618,7 @@ internal fun ReaderSettingsHost(
             stopWatchPreview()
             return
         }
-        val missing = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
-            ContextCompat.checkSelfPermission(
-                context,
-                android.Manifest.permission.BLUETOOTH_CONNECT
-            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            arrayOf(android.Manifest.permission.BLUETOOTH_CONNECT)
-        } else {
-            emptyArray()
-        }
+        val missing = missingWatchPermissions()
         if (missing.isEmpty()) startWatchPreview() else {
             previewAfterPermission = true
             bluetoothPermissionLauncher.launch(missing)

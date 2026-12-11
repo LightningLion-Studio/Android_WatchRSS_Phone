@@ -60,7 +60,7 @@ class NoteImportExportService internal constructor(
         ZipOutputStream(output).use { zip ->
             var exportedCount = 0
             for (noteId in noteIds) {
-                val note = repository.note(noteId)?.takeUnless { it.deleted } ?: continue
+                val note = repository.noteForExport(noteId)?.takeUnless { it.deleted } ?: continue
                 val notePath = MarkdownNoteArchive.safePath("notes/${note.noteId}.md")
                 if (seenPaths.add(notePath)) {
                     zip.putNextEntry(ZipEntry(notePath).apply { time = 0L })

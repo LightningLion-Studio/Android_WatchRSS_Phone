@@ -1,8 +1,7 @@
 package com.lightningstudio.watchrss.phone.connection.bluetooth
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 sealed interface WatchQrRequest {
@@ -26,43 +25,44 @@ internal class OpenPairingRequest(
     private val selectTargets: suspend () -> List<PhoneBluetoothWatchDevice>,
     private val exchange: suspend (PhoneBluetoothWatchDevice, JSONObject) -> JSONObject
 ) {
-    suspend fun send(): WatchQrRequest = try {
-        val request = JSONObject().put("version", 1).put("action", BluetoothSyncProtocol.ACTION_OPEN_PAIRING)
-        var targets = emptyList<PhoneBluetoothWatchDevice>()
-        // Selection shares the first watch's window. Only an opened QR ends the search.
-        var result = ask {
-            targets = selectTargets().take(MAX_TARGETS)
-            exchange(targets.firstOrNull() ?: throw WatchQrUnavailable(WatchQrNotOpenedReason.NOT_PAIRED), request)
+    suspend fun send(): WatchQrRequest {
+        var reason = WatchQrNotOpenedReason.NO_RESPONSE
+        return try {
+            withTimeoutOrNull(TIMEOUT_MS) {
+                val targets = selectTargets()
+                if (targets.isEmpty()) return@withTimeoutOrNull WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NOT_PAIRED)
+                val request = JSONObject().put("version", 1).put("action", BluetoothSyncProtocol.ACTION_OPEN_PAIRING)
+                for (target in targets) {
+                    val result = try {
+                        parseResponse(exchange(target, request))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (denied: SecurityException) {
+                        throw denied
+                    } catch (unavailable: WatchQrUnavailable) {
+                        throw unavailable
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (result == WatchQrRequest.Opened) return@withTimeoutOrNull result
+                    if (result == WatchQrRequest.NotOpened(WatchQrNotOpenedReason.UNSUPPORTED_WATCH))
+                        reason = WatchQrNotOpenedReason.UNSUPPORTED_WATCH
+                }
+                WatchQrRequest.NotOpened(reason)
+            } ?: WatchQrRequest.NotOpened(reason)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (unavailable: WatchQrUnavailable) {
+            WatchQrRequest.NotOpened(unavailable.reason)
+        } catch (_: SecurityException) {
+            WatchQrRequest.NotOpened(WatchQrNotOpenedReason.PERMISSION_MISSING)
+        } catch (_: Exception) {
+            WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NO_RESPONSE)
         }
-        for (target in targets.drop(1)) {
-            if (result == WatchQrRequest.Opened) break
-            val next = ask { exchange(target, request) }
-            // A legacy watch is a more specific report than a silent one.
-            if (result != UNSUPPORTED || next == WatchQrRequest.Opened) result = next
-        }
-        result
-    } catch (unavailable: WatchQrUnavailable) {
-        WatchQrRequest.NotOpened(unavailable.reason)
-    } catch (_: SecurityException) {
-        WatchQrRequest.NotOpened(WatchQrNotOpenedReason.PERMISSION_MISSING)
-    }
-
-    /** One watch within its own window. A silent or unreachable watch reports no response. */
-    private suspend fun ask(attempt: suspend () -> JSONObject): WatchQrRequest = try {
-        parseResponse(withTimeout(TIMEOUT_MS) { attempt() })
-    } catch (_: TimeoutCancellationException) {
-        NO_RESPONSE
-    } catch (error: Exception) {
-        if (error is CancellationException || error is WatchQrUnavailable || error is SecurityException) throw error
-        NO_RESPONSE
     }
 
     companion object {
         const val TIMEOUT_MS = 6_000L
-        /** Bounds the wait: an unreachable watch consumes a whole window. */
-        const val MAX_TARGETS = 3
-        private val NO_RESPONSE = WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NO_RESPONSE)
-        private val UNSUPPORTED = WatchQrRequest.NotOpened(WatchQrNotOpenedReason.UNSUPPORTED_WATCH)
         internal fun parseResponse(response: JSONObject): WatchQrRequest {
             if (response.opt("success") == true && response.opt("action") == BluetoothSyncProtocol.ACTION_OPEN_PAIRING &&
                 response.opt("opened") == true) return WatchQrRequest.Opened
@@ -71,7 +71,7 @@ internal class OpenPairingRequest(
             val unsupported = code == "unsupported_action" || code == "unknown_action" ||
                 (response.opt("success") == false &&
                     (message.contains("未知") && message.contains("动作") || message.contains("不支持此操作") || message.contains("当前同步操作尚未接入")))
-            return if (unsupported) UNSUPPORTED else NO_RESPONSE
+            return WatchQrRequest.NotOpened(if (unsupported) WatchQrNotOpenedReason.UNSUPPORTED_WATCH else WatchQrNotOpenedReason.NO_RESPONSE)
         }
     }
 }

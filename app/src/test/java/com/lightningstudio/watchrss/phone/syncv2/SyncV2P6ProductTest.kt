@@ -63,7 +63,7 @@ import java.util.concurrent.TimeUnit
 
 /** Only the HTTP service/host boundary is synthetic. All phone product components are real. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk=[35])
+@Config(sdk=[35], application=android.app.Application::class)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 class SyncV2P6ProductTest {
     private val user="12121212-1212-1212-1212-121212121212"
@@ -230,6 +230,27 @@ class SyncV2P6ProductTest {
         fun sync()=runBlocking{product.sync(server.announcement)}
         override fun close(){product.release();room.close();root.deleteRecursively()}
     }
+    @Test fun migrationAdmissionChecksDurableWorkAfterRestart() = runBlocking {
+        Server().use { server -> Host(server,"a").use { host ->
+            host.note()
+            host.sync()
+            for (pending in listOf("pendingChoice", "pendingPublish", "pendingAccountAction")) {
+                host.product.action(requireNotNull(host.product.uiPort.value), refresh = false) { live ->
+                    live.projection.accountWriter(live.projection.state().version) { it.body.put(pending, JSONObject()) }
+                }
+                host.product.release()
+                assertFalse(pending, host.product.readyForV3Migration(server.announcement, user))
+                assertEquals("local", host.text())
+                host.product.action(requireNotNull(host.product.uiPort.value), refresh = false) { live ->
+                    assertFalse(live.projection.state().body.isNull(pending))
+                    live.projection.accountWriter(live.projection.state().version) { it.body.remove(pending) }
+                }
+                assertTrue(host.product.readyForV3Migration(server.announcement, user))
+            }
+            assertEquals(1, server.publishes)
+        }}
+    }
+
     @Test fun announcedButClosedServerGateDoesNotFailTheLegacyCloudPass() {
         Server().use {server->Host(server,"a").use{h->
             server.readGate=false;h.note()
@@ -388,8 +409,8 @@ class SyncV2P6ProductTest {
                     val updated = async {
                         withTimeout(10_000) {
                             receiver.room.noteDao().observeNotes().first { notes ->
-                                if (notes.any { it.markdown == "before" }) initial.complete(Unit)
-                                notes.any { it.markdown == "after" }
+                                if (notes.any { it.plainText == "before" }) initial.complete(Unit)
+                                notes.any { it.plainText == "after" }
                             }
                         }
                     }
@@ -401,7 +422,8 @@ class SyncV2P6ProductTest {
                     receiver.sync()
 
                     assertEquals(checkpoints + 1, server.checkpoints)
-                    assertEquals("after", updated.await().single().markdown)
+                    assertEquals("after", updated.await().single().plainText)
+                    assertEquals("after", receiver.text())
                 }
             }
         }
@@ -588,8 +610,9 @@ class SyncV2P6ProductTest {
             fun fence()=JSONObject().put("serverRevision",server.account.getString("revision")).put("commitOid",server.account.get("commitOid"))
             fun follow()=runCatching{runBlocking{h.product.followV3Fence(server.announcement,user,fence())}}
             fun settle()=runBlocking{h.product.settleBeforeV3Fence(server.announcement,user)}
-            // The signed attempt survives a restart. The in-memory lock alone reports an idle product.
-            h.product.release();assertTrue(h.product.migrationIdle)
+            // Admission must see the persisted attempt after reopening the product.
+            h.product.release()
+            assertFalse(runBlocking { h.product.readyForV3Migration(server.announcement, user) })
             assertEquals("client_migration_v2_busy",(follow().exceptionOrNull() as SyncV2ProtocolError).code)
             // An unknown outcome keeps the migration deferred and the attempt intact.
             assertEquals("temporarily_unavailable",settle());assertEquals(1,server.publishes)
@@ -605,8 +628,16 @@ class SyncV2P6ProductTest {
             assertNotNull(runCatching{h.sync()}.exceptionOrNull());assertEquals(1,server.publishes)
             h.room.openHelper.writableDatabase.execSQL("UPDATE notes SET markdown='new local source',plainText='new local source',updatedAt=updatedAt+1 WHERE noteId='note'")
             server.failQuery=false;server.results.clear()
-            assertEquals("source_changed",runCatching{h.sync()}.exceptionOrNull()?.message)
-            assertEquals(1,server.publishes);assertEquals("new local source",h.text())
+            h.product.release()
+            val resumed = h.sync()
+            assertEquals("new local source",h.text())
+            val port = requireNotNull(h.product.uiPort.value)
+            runBlocking { h.product.action(port, refresh = false) { live ->
+                assertNull(live.projection.pendingPublish())
+                assertEquals("source_changed", live.projection.state().body.getJSONObject("lastSupersededPublish").getString("reason"))
+            } }
+            if (resumed.awaitingChoice) assertEquals(1, server.publishes)
+            else assertEquals("new local source", server.values().single().getString("markdown"))
         }}
     }
 
@@ -2284,6 +2315,46 @@ class SyncV2P6ProductTest {
                 assertEquals(v3BootstrapsBefore + 1, bootstrapV3Calls)
             }
         } }
+    }
+
+
+    @Test fun retiredFollowerRecordsEveryPendingCombinationAcrossRestart() = runBlocking {
+        Server().use { server -> Host(server, "a").use { host ->
+            host.note()
+            host.sync()
+            val fields = listOf("pendingChoice", "pendingPublish", "pendingAccountAction", "pendingAppliedAck")
+            for (mask in 0 until (1 shl fields.size)) {
+                host.product.readyForV3Migration(server.announcement, user)
+                host.product.action(requireNotNull(host.product.uiPort.value), refresh = false) { live ->
+                    live.projection.accountWriter(live.projection.state().version) { state ->
+                        state.body.remove("v3Retirement")
+                        for ((i, field) in fields.withIndex()) {
+                            state.body.remove(field)
+                            if (mask and (1 shl i) == 0) continue
+                            val device = live.client.deviceId
+                            val request = JSONObject().put("id", "d1".repeat(16)).put("publicationAttempted", false)
+                                .put("account", JSONObject().put("body", JSONObject().put("requestId", "d2".repeat(16))))
+                                .put("device", JSONObject().put("body", JSONObject().put("ref", "refs/devices/$device/index")))
+                            state.body.put(field, request)
+                        }
+                    }
+                }
+                host.product.release()
+                val retired = host.product.settleRetiredRepository(user, null)
+                assertEquals("mask=$mask", mask and 7 != 0, retired.needsReview)
+                assertEquals(retired, host.product.settleRetiredRepository(user, server.announcement))
+                assertEquals("local", host.text())
+                assertTrue(host.product.readyForV3Migration(server.announcement, user))
+                host.product.action(requireNotNull(host.product.uiPort.value), refresh = false) { live ->
+                    val body = live.projection.state().body
+                    fields.forEachIndexed { i, field ->
+                        assertTrue(body.isNull(field))
+                        if (mask and (1 shl i) != 0) assertFalse(body.getJSONObject("v3Retirement").isNull(field))
+                    }
+                }
+            }
+            assertEquals(1, server.publishes)
+        }}
     }
 
 }

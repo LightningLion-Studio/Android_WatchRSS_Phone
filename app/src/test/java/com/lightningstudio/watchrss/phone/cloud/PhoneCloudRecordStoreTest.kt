@@ -197,4 +197,31 @@ class PhoneCloudRecordStoreTest {
             store.close()
         }
     }
+
+    @Test fun restrictedDocumentsProtectRetiredRecordsAndFiles() {
+        PhoneCloudRecordStore(RuntimeEnvironment.getApplication()).use { store ->
+            for (access in listOf(CloudFormatAccess.READ_ONLY, CloudFormatAccess.OPAQUE, CloudFormatAccess.ISOLATED)) {
+                store.saveDocument("owner", "row", "1", "keep", access)
+                assertEquals(0L, store.pruneRetired("owner", true) { error("deleted file for $access") })
+                assertEquals("keep", store.document("owner", "row"))
+            }
+        }
+    }
+
+    @Test fun scopedDirectoryCleanupRejectsTraversalAndDoesNotFollowLinks() {
+        val files = java.nio.file.Files.createTempDirectory("retired-cache").toFile()
+        try {
+            val foreign = files.resolve("foreign").apply { mkdir(); resolve("keep").writeText("keep") }
+            val name = "a".repeat(64)
+            val repo = files.resolve("syncv2/$name").apply { mkdirs() }
+            java.nio.file.Files.createSymbolicLink(repo.resolve("outside").toPath(), foreign.toPath())
+            assertEquals(0L, pruneRetiredRepository(files, "../foreign"))
+            assertEquals(0L, pruneRetiredRepository(files, ""))
+            assertTrue(repo.isDirectory)
+            pruneRetiredRepository(files, name)
+            assertTrue(!repo.exists())
+            assertEquals("keep", foreign.resolve("keep").readText())
+        } finally { files.deleteRecursively() }
+    }
+
 }

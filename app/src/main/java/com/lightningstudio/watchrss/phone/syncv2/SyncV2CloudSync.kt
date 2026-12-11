@@ -160,8 +160,37 @@ internal class SyncV2CloudSync(private val client:SyncV2CloudClient,private val 
         if(result.getString("status")=="succeeded") {
             val response=result.getJSONObject("response");projection.confirmPublish(request,response);return response
         }
-        val state=projection.state()
-        if(state.body.optString("pendingPublishLocalRevision")!=state.revision)SyncV2Codec.fail("source_changed")
+        if (result.getString("status") != "unknown") throw SyncV2CloudError("cloud_account_busy", true)
+        val checkpoint = client.checkpoint(now()).getJSONObject("body")
+        val account = request.getJSONObject("account").getJSONObject("body")
+        val device = request.getJSONObject("device").getJSONObject("body")
+        val serverTime = checkpoint.getLong("issuedAtMillis")
+        val observed = checkpoint.getJSONObject("account")
+        val refs = checkpoint.getJSONArray("refs")
+        val own = (0 until refs.length()).map { refs.getJSONObject(it) }.firstOrNull {
+            it.getString("deviceId") == client.deviceId
+        }
+        val state = projection.state()
+        val reason = when {
+            state.body.optString("pendingPublishLocalRevision") != state.revision -> "source_changed"
+            observed.get("commitOid") != account.get("expectedOid") ||
+                observed.getString("revision") != account.getString("expectedRevision") -> "ref_changed"
+            (own?.get("commitOid") ?: JSONObject.NULL) != device.get("expectedOid") ||
+                (own?.getString("refRevision") ?: "0") != device.getString("expectedRevision") -> "ref_changed"
+            listOf(account, device).any { serverTime > it.getLong("expiresAtMillis") + 30_000 ||
+                it.getLong("issuedAtMillis") > serverTime + 30_000 } -> "signature_expired"
+            else -> null
+        }
+        if (reason != null) {
+            // The old CAS may have won between our first lookup and the signed checkpoint.
+            val latest = client.requestResult(account.getString("requestId"))
+            when (latest.getString("status")) {
+                "succeeded" -> return latest.getJSONObject("response").also { projection.confirmPublish(request, it) }
+                "unknown" -> projection.archivePublish(request, reason, observed)
+                else -> throw SyncV2CloudError("cloud_account_busy", true)
+            }
+            return null
+        }
         val response=publishAttempt(request);projection.confirmPublish(request,response);return response
     }
     private fun publishAttempt(request:JSONObject):JSONObject = try{client.publish(request)}catch(e:SyncV2CloudError) {

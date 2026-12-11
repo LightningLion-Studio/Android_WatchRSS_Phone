@@ -15,7 +15,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(manifest = Config.NONE, sdk = [35])
+@Config(application = android.app.Application::class, manifest = Config.NONE, sdk = [35])
 class PairingTargetOrderTest {
     private val context = RuntimeEnvironment.getApplication()
     private val manager = context.getSystemService(BluetoothManager::class.java)
@@ -34,24 +34,31 @@ class PairingTargetOrderTest {
         })
     }
 
-    private fun targets(pinned: String? = null) = runBlocking { client.pairingTargets(pinned).map { it.address } }
+    private fun targets(sessionAddress: String? = null) = runBlocking {
+        client.pairingTargets("test", sessionAddress).map { it.address }
+    }
+
+    @Test fun nameOrderBreaksTiesAndExcludesTheHeadset() {
+        assertEquals(listOf(stale, worn, spare), targets())
+    }
 
     @Test fun connectedWatchLeadsTheBondedCandidatesAndTheRestRemainAsFallback() {
-        assertEquals(listOf(stale, worn, spare), targets())
         shadowOf(manager).addDevice(BluetoothProfile.GATT, BluetoothProfile.STATE_CONNECTED, manager.adapter.getRemoteDevice(worn))
         assertEquals(listOf(worn, stale, spare), targets())
     }
 
-    @Test fun pinnedAddressYieldsThatWatchAlone() {
+    @Test fun reusableSessionLeadsAndOtherBondedWatchesRemainAvailable() {
         shadowOf(manager).addDevice(BluetoothProfile.GATT, BluetoothProfile.STATE_CONNECTED, manager.adapter.getRemoteDevice(worn))
-        assertEquals(listOf(spare), targets(spare.lowercase()))
-        val missing = runCatching { targets("55:55:55:55:55:55") }.exceptionOrNull()
-        assertEquals(WatchQrNotOpenedReason.NOT_PAIRED, (missing as WatchQrUnavailable).reason)
+        assertEquals(listOf(spare, worn, stale), targets(spare.lowercase()))
     }
 
-    @Test fun connectedWatchOutranksTheLastSyncedWatchAndNameOrderBreaksTies() {
+    @Test fun missingSessionAddressFallsBackToBondedWatches() {
+        assertEquals(listOf(stale, worn, spare), targets("55:55:55:55:55:55"))
+    }
+
+    @Test fun cachedWatchPrecedesTheConnectedWatchAndNameOrderBreaksTies() {
         val order = orderWatchCandidates(listOf(stale, worn, spare), setOf(worn), spare.lowercase()) { it }
-        assertEquals(listOf(worn, spare, stale), order)
+        assertEquals(listOf(spare, worn, stale), order)
         assertEquals(listOf(spare, stale, worn), orderWatchCandidates(listOf(stale, worn, spare), emptySet(), spare) { it })
         assertEquals(listOf(stale, worn, spare), orderWatchCandidates(listOf(stale, worn, spare), emptySet(), null) { it })
     }

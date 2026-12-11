@@ -61,6 +61,38 @@ class OpenPairingRequestTest {
             assertEquals(1, sends)
         }
     }
+    @Test fun triesRemainingWatchesAfterQuickFailureOrUnsupportedReceipt() = runTest {
+        val other = target.copy(address = "00:00:00:00:00:03")
+        for (failure in listOf("io", "unsupported", "invalid")) {
+            val attempts = mutableListOf<String>()
+            val result = OpenPairingRequest({ listOf(target, other) }) { device, _ ->
+                attempts += device.address
+                when {
+                    device == other -> opened()
+                    failure == "io" -> throw IOException()
+                    failure == "unsupported" -> JSONObject().put("errorCode", "unsupported_action")
+                    else -> JSONObject()
+                }
+            }.send()
+            assertEquals(WatchQrRequest.Opened, result)
+            assertEquals(listOf(target.address, other.address), attempts)
+        }
+    }
+
+    @Test fun successfulOrPermissionDeniedAttemptStopsBeforeSecondWatch() = runTest {
+        for (denied in listOf(false, true)) {
+            var attempts = 0
+            val result = OpenPairingRequest({ listOf(target, target.copy(address = "other")) }) { _, _ ->
+                attempts++
+                if (denied) throw SecurityException()
+                opened()
+            }.send()
+            assertEquals(if (denied) unavailable(WatchQrNotOpenedReason.PERMISSION_MISSING) else WatchQrRequest.Opened, result)
+            assertEquals(1, attempts)
+        }
+        assertEquals(unavailable(WatchQrNotOpenedReason.NOT_PAIRED), OpenPairingRequest({ emptyList() }) { _, _ -> error("unexpected send") }.send())
+    }
+
     @Test fun entireAttemptIncludingSelectionExpiresAtSixSecondsAndCancelsThePendingOperation() = runTest {
         for (hangAtSelection in listOf(true, false)) {
             var cancelled = false; var sends = 0
@@ -74,21 +106,18 @@ class OpenPairingRequestTest {
             assertTrue(cancelled); assertEquals(if (hangAtSelection) 0 else 1, sends)
         }
     }
-    @Test fun unreachableFirstWatchFallsBackToTheNextBondedCandidate() = runTest {
-        for (hang in listOf(false, true)) {
-            val tried = mutableListOf<String>()
-            val result = async {
-                OpenPairingRequest({ listOf(stale, target, spare) }) { device, _ ->
-                    tried += device.address
-                    if (device === stale) { if (hang) awaitCancellation() else throw IOException("unreachable") }
-                    opened()
-                }.send()
+    @Test fun unreachableFirstWatchFallsBackWithinTheRemainingDeadline() = runTest {
+        val tried = mutableListOf<String>()
+        val result = OpenPairingRequest({ listOf(stale, target, spare) }) { device, _ ->
+            tried += device.address
+            if (device === stale) {
+                delay(OpenPairingRequest.TIMEOUT_MS - 1)
+                throw IOException("unreachable")
             }
-            runCurrent(); assertEquals(!hang, result.isCompleted)
-            advanceTimeBy(OpenPairingRequest.TIMEOUT_MS); runCurrent()
-            assertEquals(WatchQrRequest.Opened, result.await())
-            assertEquals(listOf(stale.address, target.address), tried)
-        }
+            opened()
+        }.send()
+        assertEquals(WatchQrRequest.Opened, result)
+        assertEquals(listOf(stale.address, target.address), tried)
     }
     @Test fun legacyWatchYieldsToTheNextCandidateAndIsReportedOnlyWhenNoWatchOpens() = runTest {
         val legacy = JSONObject().put("success", false).put("errorCode", "unsupported_action")
@@ -109,19 +138,28 @@ class OpenPairingRequestTest {
         }
         assertEquals(unavailable(WatchQrNotOpenedReason.UNSUPPORTED_WATCH), send(mapOf(stale to null, target to legacy)))
     }
+    @Test fun legacyReceiptIsReportedWhenAnotherWatchConsumesTheRemainingTime() = runTest {
+        val result = OpenPairingRequest({ listOf(stale, target) }) { device, _ ->
+            if (device === target) awaitCancellation()
+            JSONObject().put("errorCode", "unsupported_action")
+        }.send()
+        assertEquals(unavailable(WatchQrNotOpenedReason.UNSUPPORTED_WATCH), result)
+        assertEquals(OpenPairingRequest.TIMEOUT_MS, currentTime)
+    }
     @Test fun revokedPermissionStopsTheSearch() = runTest {
         var sends = 0
         assertEquals(unavailable(WatchQrNotOpenedReason.PERMISSION_MISSING),
             OpenPairingRequest({ listOf(stale, target) }) { _, _ -> sends++; throw SecurityException() }.send())
         assertEquals(1, sends)
     }
-    @Test fun everyCandidateUnreachableReportsNoResponseWithinTheBoundedCandidateCount() = runTest {
+    @Test fun everyCandidateUnreachableReportsNoResponseWithinTheDeadline() = runTest {
         val tried = mutableListOf<String>()
-        val result = OpenPairingRequest({ listOf(stale, target, spare, PhoneBluetoothWatchDevice("fourth", "44:44:44:44:44:44", 1)) }) { device, _ ->
+        val targets = listOf(stale, target, spare, PhoneBluetoothWatchDevice("fourth", "44:44:44:44:44:44", 1))
+        val result = OpenPairingRequest({ targets }) { device, _ ->
             tried += device.address; throw IOException("unreachable")
         }.send()
         assertEquals(unavailable(WatchQrNotOpenedReason.NO_RESPONSE), result)
-        assertEquals(listOf(stale.address, target.address, spare.address), tried)
+        assertEquals(targets.map { it.address }, tried)
         assertEquals(unavailable(WatchQrNotOpenedReason.NOT_PAIRED), OpenPairingRequest({ emptyList() }) { _, _ -> opened() }.send())
     }
     @Test fun cancellationIsPreservedInsteadOfReportingANewFailureAfterLeavingThePage() = runTest {
@@ -129,4 +167,28 @@ class OpenPairingRequestTest {
         val job = launch { result = OpenPairingRequest({ listOf(target) }) { _, _ -> awaitCancellation() }.send() }
         runCurrent(); job.cancelAndJoin(); assertNull(result)
     }
+
+    @Test fun cachedWatchGetsEntireRemainingBudgetAfterSlowSelection() = runTest {
+        val attempts = mutableListOf<String>()
+        val result = OpenPairingRequest({ delay(750); listOf(target, target.copy(address = "other")) }) { device, _ ->
+            attempts += device.address
+            delay(5_200)
+            opened()
+        }.send()
+        assertEquals(WatchQrRequest.Opened, result)
+        assertEquals(listOf(target.address), attempts)
+        assertEquals(5_950L, currentTime)
+    }
+
+    @Test fun stalledFirstWatchUsesDeadlineWithoutStartingSecondSocket() = runTest {
+        val attempts = mutableListOf<String>()
+        val result = OpenPairingRequest({ listOf(target, target.copy(address = "other")) }) { device, _ ->
+            attempts += device.address
+            awaitCancellation()
+        }.send()
+        assertEquals(unavailable(WatchQrNotOpenedReason.NO_RESPONSE), result)
+        assertEquals(listOf(target.address), attempts)
+        assertEquals(6_000L, currentTime)
+    }
+
 }

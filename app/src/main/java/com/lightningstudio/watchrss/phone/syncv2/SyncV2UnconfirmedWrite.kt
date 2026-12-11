@@ -117,15 +117,23 @@ internal class SyncV2UnconfirmedWrite(
             requireSettled(db)
         }
 
-        fun recoverExisting(db: SupportSQLiteDatabase) {
+        fun recoverExisting(db: SupportSQLiteDatabase, scope: String? = null) {
             val installed = db.controlQuery(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='syncv2_unconfirmed_writes'"
             ).use { it.moveToFirst() }
-            if (installed) recover(db)
+            if (!installed) return
+            if (scope == null) recover(db) else transaction(db) {
+                recoverInWriter(db, scope)
+                if (db.controlQuery("SELECT 1 FROM syncv2_unconfirmed_writes WHERE scope=?", arrayOf(scope)).use { it.moveToFirst() })
+                    SyncV2Codec.fail("choice_pending")
+            }
         }
 
-        private fun recoverInWriter(db: SupportSQLiteDatabase) {
-            val abandoned = db.controlQuery("SELECT scope,transaction_id FROM syncv2_unconfirmed_writes").use { rows ->
+        private fun recoverInWriter(db: SupportSQLiteDatabase, scope: String? = null) {
+            val query = "SELECT scope,transaction_id FROM syncv2_unconfirmed_writes"
+            val cursor = if (scope == null) db.controlQuery(query)
+                else db.controlQuery("$query WHERE scope=?", arrayOf(scope))
+            val abandoned = cursor.use { rows ->
                 buildList { while (rows.moveToNext()) add(Key(rows.getString(0),rows.getString(1))) }
             }
             for (key in abandoned) {

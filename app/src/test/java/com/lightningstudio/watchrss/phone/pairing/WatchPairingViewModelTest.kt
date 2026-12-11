@@ -489,10 +489,22 @@ class WatchPairingViewModelTest {
             }
             runCurrent();old.complete(WatchQrRequest.Opened);runCurrent()
             if(change=="restart") {assertEquals(1,p.qrRequests);assertEquals(WatchQrRequest.Opened,vm.watchQrRequest.value)}
+            else if (change == "owner") { assertEquals(2,p.qrRequests); assertEquals(WatchQrRequest.Opened,vm.watchQrRequest.value) }
             else assertNull(vm.watchQrRequest.value)
             vm.cancel()
         }
     }
+    @Test fun completedQrRequestRestartsOnceWhenAccountChanges() = runTest {
+        val p = Ports()
+        val vm = vm(p)
+        vm.onPageEntered(); runCurrent()
+        p.current = d.owner.copy(userId = "other")
+        repeat(2) { p.changes.emit(Unit); runCurrent() }
+        assertEquals(2, p.qrRequests)
+        assertEquals(WatchQrRequest.Opened, vm.watchQrRequest.value)
+        vm.cancel()
+    }
+
     @Test fun pageEntryIsOncePerRetainedViewModelAndDoesNotStartCameraOrCloudPreparation()=runTest {
         val p=Ports();val vm=vm(p);vm.onPageEntered();runCurrent()
         assertEquals(WatchPairingState.Idle,vm.state.value);assertTrue(p.calls.isEmpty());assertEquals(1,p.qrRequests)
@@ -727,4 +739,36 @@ class WatchPairingViewModelTest {
         p.qrGate!!.complete(WatchQrRequest.Opened);runCurrent()
         assertEquals(WatchQrRequest.Opened,vm.watchQrRequest.value);vm.cancel()
     }
+
+    @Test fun lateReceiptBeforeAccountNotificationStartsOneReplacement() = runTest {
+        val p = Ports()
+        val old = CompletableDeferred<WatchQrRequest>()
+        p.qrGate = old
+        val vm = vm(p)
+        vm.onPageEntered(); runCurrent()
+        p.current = d.owner.copy(userId = "new")
+        p.qrGate = null
+        p.qrResult = WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NOT_PAIRED)
+        old.complete(WatchQrRequest.Opened); runCurrent()
+        p.changes.emit(Unit); runCurrent()
+        assertEquals(2, p.qrRequests)
+        assertEquals(p.qrResult, vm.watchQrRequest.value)
+        vm.cancel()
+    }
+
+    @Test fun grantingBluetoothPermissionRetriesOnceDuringCooldown() = runTest {
+        val p = Ports()
+        p.qrResult = WatchQrRequest.NotOpened(WatchQrNotOpenedReason.PERMISSION_MISSING)
+        val vm = vm(p)
+        vm.onPageEntered(); runCurrent()
+        p.qrResult = WatchQrRequest.Opened
+        repeat(2) { vm.onBluetoothPermissionGranted() }
+        runCurrent()
+        vm.onBluetoothPermissionGranted(); runCurrent()
+        assertEquals(2, p.qrRequests)
+        assertEquals(p.qrResult, vm.watchQrRequest.value)
+        assertEquals(WatchPairingState.Idle, vm.state.value)
+        vm.cancel()
+    }
+
 }

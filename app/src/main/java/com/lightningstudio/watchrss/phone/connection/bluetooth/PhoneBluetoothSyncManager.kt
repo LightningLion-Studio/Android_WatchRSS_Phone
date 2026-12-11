@@ -323,20 +323,18 @@ class PhoneBluetoothSyncManager(
         )
         return OpenPairingRequest(
             selectTargets = {
-                withContext(Dispatchers.IO) {
-                    // An open session reaches one watch only. It has no other candidate to fall back to.
-                    client.pairingTargets(reusableSession?.device?.bluetoothAddress, sessionId)
-                        .let { if (reusableSession == null) it else it.take(1) }
-                }
+                withContext(Dispatchers.IO) { client.pairingTargets(sessionId, reusableSession?.device?.bluetoothAddress) }
             },
             exchange = { target, request ->
                 selectedAddress = target.address
                 withContext(Dispatchers.IO) {
-                    (reusableSession?.exchange(request, sessionId) ?: client.exchange(request,
+                    val session = reusableSession?.takeIf { it.device.bluetoothAddress.equals(target.address, ignoreCase = true) }
+                    (session?.exchange(request, sessionId) ?: client.exchange(request,
                         deviceAddress = target.address, sessionId = sessionId, rememberDeviceOnSuccess = false)).response
                 }
             }
         ).send().also { result ->
+            if (result == WatchQrRequest.Opened) client.rememberOpenedPairing(selectedAddress)
             val reason = (result as? WatchQrRequest.NotOpened)?.reason?.name
             debugLog.appendEvent(
                 event = "bt.open_pairing.result",
@@ -3046,8 +3044,6 @@ class PhoneBluetoothSyncManager(
     }
 
     companion object {
-        // Nine sequential ColorOS SDP probes can each consume a full PAGE timeout.
-        private const val LIBRARY_PROBE_TIMEOUT_MS = 90_000L
         private const val CLEAR_LIBRARY_TIMEOUT_MS = 75_000L
         private const val QUICK_EXCHANGE_TIMEOUT_MS = 30_000L
         // Allow the initial exchange plus the single supported recovery attempt.
@@ -3080,7 +3076,8 @@ internal fun watchDebugLogForegroundRestricted(response: JSONObject): Boolean {
 
 internal fun watchBluetoothFailureMessage(response: JSONObject): String {
     val code = response.optString("error").ifBlank { response.optString("errorCode") }
-    android.util.Log.e("WatchRSSBluetooth", "watchBluetoothFailureMessage code=$code fatal=${response.optBoolean("fatalSession", false)} msg=${response.optString("message")}")
+    if (code == "library_owner_mismatch" || response.optString("errorCode") == "library_owner_mismatch")
+        return requireNotNull(watchAccountConflictMessage("library_owner_mismatch"))
     if (response.optBoolean("fatalSession", false) || code == "library_exchange_failed") {
         return "手表资料库同步失败，可直接点“同步”重试。"
     }

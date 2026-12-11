@@ -193,6 +193,7 @@ class NoteRepositoryTest {
         override suspend fun allNoteIds(): List<String> = notes.keys.toList()
         override suspend fun allNotes(): List<NoteEntity> = notes.values.toList()
         override suspend fun syncNoteMetadata() = notes.values.map { it.copy(markdown="",baseMarkdown="",plainText="") }
+        override suspend fun smallNoteSnapshot(id: String) = notes[id]
         override suspend fun syncNoteHeader(id: String) = notes[id]?.copy(markdown="",baseMarkdown="",plainText="")
         override suspend fun syncNoteBytes(id: String, field: Int, offset: Int): ByteArray {
             val row = notes.getValue(id)

@@ -182,6 +182,9 @@ internal class SyncV2BodyRepository(private val db:SupportSQLiteDatabase,private
     /** The reference is the committed local business selection; the digest always comes from readable bytes. */
     fun original(kind: String, id: String, selected: JSONObject): Original? {
         val target = file(kind, id)
+        // An uncommitted attachment has no visible file. Looking up owners here could
+        // try to rebuild the reference index while the publishing transaction holds the writer.
+        if (kind == "asset" && !target.isFile) return null
         val before = reference(kind, id, selected) ?: return null
         val limit = SyncV2BodyCodec.limit(kind)
         val source = if (before is BookReference) {

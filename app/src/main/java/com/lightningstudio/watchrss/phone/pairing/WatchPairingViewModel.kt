@@ -96,7 +96,7 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
     private val observer=workScope.launch {
         ports.changes.collect {
             if(owner!=null && !sameOwner()) { invalidate("账号或云资料库已变化，请重新开始扫码绑定");return@collect }
-            if(watchQrJob?.isActive==true && !sameWatchQrOwner()) clearWatchQrRequest()
+            if (mutableWatchQrRequest.value != null && !sameWatchQrOwner()) restartWatchQrForOwner()
             if(state.value is WatchPairingState.NeedsKey && work?.isActive!=true) prepareScan()
             if(state.value is WatchPairingState.NeedsLogin && work?.isActive!=true && ports.currentOwner()!=null) resumePendingDeepLinkIfLoggedIn()
         }
@@ -225,9 +225,22 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
             catch(_:TimeoutCancellationException) { WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NO_RESPONSE) }
             catch(cancelled:CancellationException) { throw cancelled }
             catch(_:Exception) { WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NO_RESPONSE) }
-            if(watchQrGeneration.get()==ticket && sameWatchQrOwner()) mutableWatchQrRequest.value=result
+            if (watchQrGeneration.get() == ticket) {
+                if (sameWatchQrOwner()) mutableWatchQrRequest.value = result
+                else restartWatchQrForOwner()
+            }
         }
     }
+    fun onBluetoothPermissionGranted() {
+        if (mutableWatchQrRequest.value == WatchQrRequest.NotOpened(WatchQrNotOpenedReason.PERMISSION_MISSING))
+            requestWatchQr()
+    }
+
+    private fun restartWatchQrForOwner() {
+        clearWatchQrRequest()
+        if (pageEntered) requestWatchQr()
+    }
+
     private fun prepareScan()=launchWork { ticket ->
         mutable.value=WatchPairingState.PreparingCloud
         val cloud=ports.prepareCloud(requireNotNull(owner));check(ticket)
@@ -530,7 +543,12 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
         }
     }
     fun cancel() {resetPairing();clearWatchQrRequest()}
-    private fun invalidate(message:String) {cancel();mutable.value=WatchPairingState.Failed(message,false)}
+    private fun invalidate(message:String) {
+        val restart = pageEntered && mutableWatchQrRequest.value != null && !sameWatchQrOwner()
+        resetPairing()
+        if (restart) restartWatchQrForOwner()
+        mutable.value = WatchPairingState.Failed(message,false)
+    }
     override fun onCleared() {cancel();observer.cancel();super.onCleared()}
     internal companion object {
         const val CONNECT_PREPARE_TIMEOUT_MS=120_000L

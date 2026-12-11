@@ -615,35 +615,32 @@ class PhoneBluetoothSyncClient(
     fun capabilitiesFor(deviceAddress: String): PhoneWatchCapabilities? =
         synchronized(capabilitiesByAddress) { capabilitiesByAddress[deviceAddress] }
 
-    /**
-     * Inspect only: never launch a permission request or Bluetooth enable/pairing UI.
-     * A pinned address yields that watch alone. Otherwise connected watches lead the bonded candidates.
-     */
+    /** Inspect only: never launch a permission request or Bluetooth enable/pairing UI. */
     @SuppressLint("MissingPermission")
-    internal suspend fun pairingTargets(
-        deviceAddress: String? = null,
-        sessionId: String = BluetoothDebugLog.newSessionId("openPairing")
-    ): List<PhoneBluetoothWatchDevice> {
+    internal suspend fun pairingTargets(sessionId: String, sessionAddress: String?): List<PhoneBluetoothWatchDevice> {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && ContextCompat.checkSelfPermission(
                 context, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
             throw WatchQrUnavailable(WatchQrNotOpenedReason.PERMISSION_MISSING)
-        val bluetoothManager = context.getSystemService(BluetoothManager::class.java)
-        val adapter = bluetoothManager?.adapter
-            ?: throw WatchQrUnavailable(WatchQrNotOpenedReason.BLUETOOTH_OFF)
+        val manager = context.getSystemService(BluetoothManager::class.java)
+        val adapter = manager?.adapter ?: throw WatchQrUnavailable(WatchQrNotOpenedReason.BLUETOOTH_OFF)
         if (!adapter.isEnabled) throw WatchQrUnavailable(WatchQrNotOpenedReason.BLUETOOTH_OFF)
-        val bondedDevices = adapter.bondedDevices.orEmpty()
-        val candidates = try {
-            bondedWatchCandidates(
-                bondedDevices, deviceAddress, null,
-                if (deviceAddress.isNullOrBlank()) {
-                    activeWatchDeviceAddresses(bluetoothManager, adapter, bondedDevices, sessionId)
-                } else emptySet()
-            )
-        } catch (_: IllegalStateException) {
-            emptyList()
-        }
-        if (candidates.isEmpty()) throw WatchQrUnavailable(WatchQrNotOpenedReason.NOT_PAIRED)
-        return candidates.map { it.toWatchDevice() }
+        val bonded = adapter.bondedDevices.orEmpty()
+        val active = activeWatchDeviceAddresses(manager, adapter, bonded, sessionId)
+        val candidates = probeCandidateWatchDevices(bonded, active)
+        val sessionDevice = bonded.firstOrNull { it.address.equals(sessionAddress, ignoreCase = true) }
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val previous = prefs.getString(KEY_PAIRING_START, null)
+        val offset = candidates.indexOfFirst { it.address == previous } + 1
+        val rotated = candidates.drop(offset) + candidates.take(offset)
+        val ordered = (listOfNotNull(sessionDevice) + rotated).distinctBy { it.address }
+        // Persist before opening the socket. Cancellation at the deadline still advances a retry.
+        ordered.firstOrNull()?.let { prefs.edit().putString(KEY_PAIRING_START, it.address).apply() }
+        return ordered.map { it.toWatchDevice() }
+    }
+
+    internal fun rememberOpenedPairing(address: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_LAST_DEVICE_ADDRESS, address).remove(KEY_PAIRING_START).apply()
     }
     @SuppressLint("MissingPermission")
     internal suspend fun probeLibrarySyncDevices(
@@ -697,7 +694,7 @@ class PhoneBluetoothSyncClient(
         val cachedCandidates = allCandidates.filter { device ->
             cachedAddress != null && device.address.equals(cachedAddress, ignoreCase = true)
         }
-        val prioritizedCandidates = (activeCandidates + cachedCandidates)
+        val prioritizedCandidates = (cachedCandidates + activeCandidates)
             .distinctBy { it.address.uppercase() }
         val probeWindow = rotatingProbeCandidateWindow(
             candidates = allCandidates,
@@ -705,7 +702,6 @@ class PhoneBluetoothSyncClient(
             startOffset = probeCandidateOffset(),
             prioritizedCandidates = prioritizedCandidates
         )
-        rememberProbeCandidateOffset(probeWindow.nextOffset)
         val candidates = probeWindow.candidates
         debugLog.appendEvent(
             event = "bt.library.probe.candidates",
@@ -742,6 +738,12 @@ class PhoneBluetoothSyncClient(
         var handedOff = false
         try {
         for ((index, device) in candidates.withIndex()) {
+            if (probeCapacity(LIBRARY_PROBE_TIMEOUT_MS - elapsedSince(startedAt), perDeviceTimeoutMs) == 0) break
+            // Advance only for candidates actually attempted, including an interrupted socket.
+            if (device !in prioritizedCandidates) {
+                val rotating = allCandidates.filterNot { it in prioritizedCandidates }
+                rememberProbeCandidateOffset((rotating.indexOf(device) + 1) % rotating.size)
+            }
             val retainSession = shouldRetainProbeSession(
                 candidateCount = candidates.size,
                 candidateAddress = device.address,
@@ -769,7 +771,10 @@ class PhoneBluetoothSyncClient(
                     candidateAddress = device.address,
                     activeWatchAddresses = activeWatchAddresses,
                     cachedWatchAddress = cachedAddress,
-                    reachable = result.reachable
+                    reachable = results.any { it.reachable },
+                    morePrioritized = candidates.getOrNull(index + 1)?.let { next ->
+                        next in prioritizedCandidates || allCandidates.size == 2
+                    } == true
                 )
             ) {
                 stoppedAfterPrioritizedReachable = true
@@ -843,13 +848,15 @@ class PhoneBluetoothSyncClient(
                     ?.adapter
                     ?: error("此设备没有蓝牙适配器")
                 if (!adapter.isEnabled) throw LibraryBluetoothUnavailable()
-                val bluetoothDevice = selectBondedWatchDevice(
-                    devices = adapter.bondedDevices.orEmpty(),
-                    deviceAddress = device.bluetoothAddress.ifBlank {
-                        device.address.takeUnless { it.startsWith(PhoneIpSyncSessionRegistry.IP_DEVICE_PREFIX) }
-                    },
-                    deviceNameHint = device.name
-                )
+                val bluetoothDevice = connectionMutex.withLock {
+                    selectBondedWatchDevice(
+                        devices = adapter.bondedDevices.orEmpty(),
+                        deviceAddress = device.bluetoothAddress.ifBlank {
+                            device.address.takeUnless { it.startsWith(PhoneIpSyncSessionRegistry.IP_DEVICE_PREFIX) }
+                        },
+                        deviceNameHint = device.name
+                    )
+                }
                 cancelDiscoveryLogged(adapter, sessionId)
                 val identity = connectionMutex.withLock {
                     probeDirectWithPersistentSessionSdpRecovery(
@@ -2335,7 +2342,8 @@ class PhoneBluetoothSyncClient(
         deviceId: String,
         sessionId: String,
         fallbackTimeoutMs: Long,
-        allowIpUpgrade: Boolean = true
+        allowIpUpgrade: Boolean = true,
+        connectionAlreadyLocked: Boolean = false
     ): ProbeIdentity {
         val direct = probeDirectWithPersistentSessionSdpRecovery(device, deviceId, sessionId, allowIpUpgrade)
         if (direct != null) {
@@ -2355,7 +2363,11 @@ class PhoneBluetoothSyncClient(
             fields = emptyMap()
         )
         return withTimeout(fallbackTimeoutMs) {
-            exchangeLibrary(
+            suspend fun readManifest() = exchangeLibraryUnlocked(
+                cursorRequest = null,
+                buildManifestRequest = null,
+                deviceNameHint = null,
+                applyResponse = {},
                 manifestRequest = buildProbeManifestRequest(deviceId),
                 buildArticleRequests = { _, _ ->
                     listOf(LibrarySyncPayload.buildEmptyArticlesProbeRequest(deviceId))
@@ -2365,7 +2377,9 @@ class PhoneBluetoothSyncClient(
                 onProgress = {},
                 ackApplied = false,
                 rememberDeviceOnSuccess = false
-            ).manifestResponse.let {
+            ).manifestResponse
+            val response = if (connectionAlreadyLocked) readManifest() else connectionMutex.withLock { readManifest() }
+            response.let {
                 requireSupportedLibraryProtocol(it)
                 ProbeIdentity(
                     it.optString("deviceId").trim(),
@@ -2871,22 +2885,12 @@ class PhoneBluetoothSyncClient(
         }
     }
 
-    private fun selectBondedWatchDevice(
+    @SuppressLint("MissingPermission")
+    internal suspend fun selectBondedWatchDevice(
         devices: Set<BluetoothDevice>,
         deviceAddress: String?,
         deviceNameHint: String?
-    ): BluetoothDevice =
-        bondedWatchCandidates(devices, deviceAddress, deviceNameHint, emptySet()).firstOrNull()
-            ?: error("未找到已配对手表蓝牙设备")
-
-    /** A pinned address yields that device alone. Otherwise the name hint leads the probe order. */
-    @SuppressLint("MissingPermission")
-    private fun bondedWatchCandidates(
-        devices: Set<BluetoothDevice>,
-        deviceAddress: String?,
-        deviceNameHint: String?,
-        activeWatchAddresses: Set<String>
-    ): List<BluetoothDevice> {
+    ): BluetoothDevice {
         devices.forEach { device ->
             Log.i(
                 TAG,
@@ -2895,13 +2899,42 @@ class PhoneBluetoothSyncClient(
         }
         val normalizedAddress = deviceAddress?.trim()?.uppercase()
         if (!normalizedAddress.isNullOrEmpty()) {
-            return listOf(devices.firstOrNull { it.address.uppercase() == normalizedAddress }
-                ?: error("未找到指定蓝牙设备：$deviceAddress"))
+            return devices.firstOrNull { it.address.uppercase() == normalizedAddress }
+                ?: error("未找到指定蓝牙设备：$deviceAddress")
         }
         val hint = deviceNameHint?.trim()?.lowercase().orEmpty()
-        val hinted = if (hint.isEmpty()) null else devices.firstOrNull { it.name.orEmpty().lowercase().contains(hint) }
-        return (listOfNotNull(hinted) + probeCandidateWatchDevices(devices, activeWatchAddresses))
-            .distinctBy { it.address.uppercase() }
+        if (hint.isNotEmpty()) {
+            devices.firstOrNull { it.name.orEmpty().lowercase().contains(hint) }?.let { return it }
+        }
+        cachedDeviceAddress()?.let { cachedAddress ->
+            devices.firstOrNull { it.address.equals(cachedAddress, ignoreCase = true) }?.let { return it }
+        }
+        val watches = sortedWatchDevices(devices)
+        if (watches.isEmpty()) error("未找到已配对手表蓝牙设备")
+        if (watches.size == 1) return watches.single()
+        val phone = com.lightningstudio.watchrss.phone.data.local.PhoneDeviceIdentity(context).deviceId
+        val window = rotatingProbeCandidateWindow(watches, probeCapacity(LIBRARY_PROBE_TIMEOUT_MS, DEFAULT_DEVICE_PROBE_TIMEOUT_MS),
+            probeCandidateOffset())
+        rememberProbeCandidateOffset(window.nextOffset)
+        val reachable = window.candidates.filter { device ->
+            val identity = try {
+                probeLibrarySyncDeviceWithManifestFallback(device, phone, "select-watch", DEFAULT_DEVICE_PROBE_TIMEOUT_MS,
+                    allowIpUpgrade = false, connectionAlreadyLocked = true)
+            } catch (disabled: LibraryBluetoothUnavailable) {
+                throw disabled
+            } catch (incompatible: IllegalArgumentException) {
+                null
+            } catch (failure: IOException) {
+                null
+            } catch (timeout: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                null
+            }
+            identity?.session?.close()
+            identity != null
+        }
+        return reachable.singleOrNull() ?: if (reachable.isEmpty()) error("没有手表响应蓝牙探测")
+            else error("多块手表正在监听，请在同步页选择目标手表")
     }
 
     @SuppressLint("MissingPermission")
@@ -3790,6 +3823,13 @@ class PhoneBluetoothSyncClient(
         private const val TAG = "WatchRSS_BtSyncClient"
         private const val PHASE_COMPLETE = "complete"
         private const val MAX_DEVICE_PROBE_CANDIDATES = 9
+        // A late read failure can cause a second full connect, followed by manifest and IP fallback.
+        internal fun probeCapacity(remainingMs: Long, manifestTimeoutMs: Long): Int {
+            val worst = 2 * (DIRECT_PROBE_TIMEOUT_MS + SDP_STACK_DRAIN_DELAY_MS) +
+                manifestTimeoutMs + IP_UPGRADE_WAIT_MS
+            return (remainingMs.coerceAtLeast(0) / worst).coerceAtMost(MAX_DEVICE_PROBE_CANDIDATES.toLong()).toInt()
+        }
+
         private const val DEFAULT_DEVICE_PROBE_TIMEOUT_MS = 2_000L
         private const val ACTIVE_WATCH_PROFILE_QUERY_TIMEOUT_MS = 750L
         // ColorOS reports PAGE_TIMEOUT after roughly 5.2 seconds. Closing the socket before that
@@ -3807,6 +3847,7 @@ class PhoneBluetoothSyncClient(
         private const val FIELD_IP_ENDPOINT_DESCRIPTOR = "ipEndpointDescriptor"
         private const val FIELD_IP_UPGRADE_ACCEPTED = "ipUpgradeAccepted"
         private const val PREFS_NAME = "watchrss_bluetooth_sync"
+        private const val KEY_PAIRING_START = "pairing_start_address"
         private const val KEY_LAST_DEVICE_ADDRESS = "last_successful_device_address"
         private const val KEY_PROBE_CANDIDATE_OFFSET = "probe_candidate_offset"
         private val ACTIVE_WATCH_PROFILE_IDS = listOf(
@@ -3863,6 +3904,8 @@ class PhoneBluetoothSyncClient(
     }
 }
 
+internal const val LIBRARY_PROBE_TIMEOUT_MS = 90_000L
+
 internal data class SdpProbeFailureRecovery(
     val delayMs: Long,
     val retrySameCandidate: Boolean
@@ -3891,7 +3934,7 @@ internal fun pendingLateIpUpgradeDeviceId(
         transportOwner == "rfcomm"
 }
 
-/** Connected watches first, then the last synced watch. The given order breaks ties. */
+/** Last successful watch first, then connected watches. The given order breaks ties. */
 internal fun <T> orderWatchCandidates(
     candidates: List<T>,
     activeWatchAddresses: Set<String>,
@@ -3899,8 +3942,8 @@ internal fun <T> orderWatchCandidates(
     address: (T) -> String
 ): List<T> = candidates.sortedBy { candidate ->
     when {
-        address(candidate).uppercase() in activeWatchAddresses -> 0
-        cachedWatchAddress != null && address(candidate).equals(cachedWatchAddress, ignoreCase = true) -> 1
+        cachedWatchAddress != null && address(candidate).equals(cachedWatchAddress, ignoreCase = true) -> 0
+        address(candidate).uppercase() in activeWatchAddresses -> 1
         else -> 2
     }
 }
@@ -3920,8 +3963,9 @@ internal fun shouldStopAfterPrioritizedWatchProbe(
     candidateAddress: String,
     activeWatchAddresses: Set<String>,
     cachedWatchAddress: String?,
-    reachable: Boolean
-): Boolean = reachable && (
+    reachable: Boolean,
+    morePrioritized: Boolean = false
+): Boolean = reachable && !morePrioritized && (
     candidateAddress.uppercase() in activeWatchAddresses ||
         candidateAddress.equals(cachedWatchAddress, ignoreCase = true)
 )

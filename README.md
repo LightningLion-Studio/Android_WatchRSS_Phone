@@ -2,11 +2,13 @@
 
 <div align="center">
 
+<img src="./app_icon_1024.png" width="112" height="112" alt="腕上RSS 手机端图标，粉色背景上的白色 RSS 气泡">
+
 **OPPO Watch 腕上RSS 阅读器的手机伴侣应用**
 
-[![下载最新版本](https://img.shields.io/badge/下载-最新版本-blue?style=for-the-badge)](https://github.com/LightningLion-Studio/Android_腕上RSS_Phone/releases)
+[![下载最新版本](https://img.shields.io/badge/下载-最新版本-blue?style=for-the-badge)](https://sly-data-plane.watchrss.cn/downloads/v/phone-latest)
 
-[📥 前往 Releases 页面下载 APK](https://github.com/LightningLion-Studio/Android_腕上RSS_Phone/releases)
+[📥 前往官网下载手机端 APK](https://sly-data-plane.watchrss.cn/downloads/v/phone-latest)
 
 </div>
 
@@ -23,6 +25,7 @@
 - ⭐ **收藏管理** - 查看和管理在手表上收藏的文章
 - 🕐 **稍后观看** - 管理标记为稍后观看的内容
 - 🎨 **Material Design 3** - 现代化的界面设计，支持深色模式
+- 💬 **自适应启动图标** - RSS 气泡适配不同的桌面图标形状。在 Android 13 及以上系统中，如果桌面支持主题图标，开启后图标会跟随系统配色。
 
 ## 📱 系统要求
 
@@ -34,7 +37,7 @@
 
 ### 用户使用
 
-1. 从 [Releases 页面](https://github.com/LightningLion-Studio/Android_腕上RSS_Phone/releases) 下载最新版本的 APK
+1. 从 [官网手机端下载页](https://sly-data-plane.watchrss.cn/downloads/v/phone-latest) 下载最新版本的 APK
 2. 在手机上安装应用
 3. 在手表端打开“连接手机 > 蓝牙同步”
 4. 在手机端选择发送 RSS、同步收藏或同步稍后观看

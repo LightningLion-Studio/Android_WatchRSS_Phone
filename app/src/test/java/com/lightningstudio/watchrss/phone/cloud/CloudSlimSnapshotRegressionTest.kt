@@ -23,7 +23,7 @@ import java.util.Base64
 import java.util.Random
 
 @RunWith(RobolectricTestRunner::class)
-@Config(manifest=Config.NONE, sdk=[35])
+@Config(application = android.app.Application::class, manifest=Config.NONE, sdk=[35])
 class CloudSlimSnapshotRegressionTest {
     private val key = ByteArray(32) { it.toByte() }
     private val session = PhoneAccountSession("slim-owner", "***", "session", "", Long.MAX_VALUE)

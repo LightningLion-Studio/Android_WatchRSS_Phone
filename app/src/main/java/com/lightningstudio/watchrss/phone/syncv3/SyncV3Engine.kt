@@ -26,8 +26,10 @@ internal data class SyncV3Intent(
     val references: List<String> = emptyList(), val legacyCarriers: List<String> = emptyList(),
     val localToken: String? = null, val rebasing: Boolean = false,
     // Local-only three-way merge input. Never include it in the encrypted payload.
-    val noteBase: JSONObject? = null
+    val noteBase: JSONObject? = null,
+    val legacyBranch: SyncV3LegacyNotes.Copy? = null
 ) {
+    val conflictMarkdown: String? get() = legacyBranch?.markdown
     fun write(codec: SyncV3OpCodec, keyVersion: Long): JSONObject {
         val payload = if (entity.deleted) compactTombstone(entity.key.type, entity.payload, entity.hlc) else entity.payload
         return codec.seal(
@@ -36,6 +38,22 @@ internal data class SyncV3Intent(
             .put("referencedCids", JSONArray(if (entity.deleted) emptyList() else references.distinct().sorted()))
             .put("legacyCarrierIds", JSONArray(if (entity.deleted) emptyList() else legacyCarriers.distinct().sorted()))
     }
+}
+
+/** An adopted catalog can still have uncommitted edits or unreadable records. */
+internal enum class SyncV3PendingReason(val code: String, val message: String) {
+    QUOTA("quota_exceeded", "云空间不足，部分内容尚未上传。腾出空间后请重新同步。"),
+    MISSING_BODY("sync_v3_missing_body", "部分书籍或附件缺少文件。请在保留原文件的设备上同步。"),
+    KEY("client_key_unavailable", "部分资料缺少对应版本的密钥。请在持有完整密钥的设备上核对云端授权。"),
+    BOOKMARK_METADATA("bookmark_metadata_pending", "部分收藏等待匹配文章，刷新对应频道后将继续同步。"),
+    NATURAL_ID("natural_id_unavailable", "部分订阅或收藏尚未提交，本机内容已保留。请更新各端后重试。"),
+    QUARANTINE("sync_v3_quarantine", "部分记录未通过校验，本机资料已保留。请更新客户端后重试。"),
+    HYDRATION("sync_v3_hydration", "部分备忘录正文或附件尚未下载，请稍后重试。"),
+    LOCAL_EDITS("sync_v3_local_edits", "本机仍有未提交的更改，稍后继续同步。"),
+    READ_ONLY("sync_v3_read_only", "当前资料库只读，已读取云端更新，本机修改不会上传。"),
+    MIGRATION("sync_v3_migration", "旧版资料库仍可使用，升级尚未完成。"),
+    RECEIPT("sync_v3_receipt", "旧版同步回执待核对，本机资料已保留。"),
+    REVIEW("sync_v3_review", "旧版同步操作已保留，请核对本机资料。")
 }
 
 internal class SyncV3MissingLocalBody : IllegalStateException("client_blob_unavailable")
@@ -70,7 +88,11 @@ internal interface SyncV3Store {
     fun apply(library: String, after: String, entities: List<SyncV3Entity>)
     /** Capture immutable intents with their local edit revisions. */
     fun pending(): List<SyncV3Intent>
-    /** Stop retrying a captured edit whose body cannot be rebuilt after a library change. */
+    /** A read-only round must not allocate clocks or mutate the publication queue. */
+    fun hasUnpublishedEdits(): Boolean = true
+    fun pendingReason(): SyncV3PendingReason? = null
+    fun shelvedPublishKeys(): Map<SyncV3EntityKey, String> = emptyMap()
+    /** Keep a durable retry marker for a captured edit whose body is missing. */
     fun dropMissingLocalBody(intent: SyncV3Intent)
     fun recordNoteCommits(library: String, batch: List<Pair<SyncV3Intent, JSONObject>>) {}
     fun isOwnNoteCommit(library: String, remote: SyncV3Entity): Boolean = false
@@ -105,6 +127,9 @@ internal class SyncV3Engine(
     private val uploadProgress: SyncV3UploadProgressTracker? = null,
     private val resolveUploadCardKeys: (SyncV3Intent) -> Set<String> = ::defaultSyncV3UploadCardKeys
 ) {
+    var pendingReason: SyncV3PendingReason? = null
+        private set
+
     private val skippedTypeCounts = mutableMapOf<String, Int>()
     fun skippedUnknownTypes(): Map<String, Int> = skippedTypeCounts.toMap()
 
@@ -199,7 +224,10 @@ internal class SyncV3Engine(
         return SnapshotResult(requireNotNull(after), entities, presentKeys)
     }
 
+    /** True means adoption succeeded. A complete sync also requires pendingReason == null. */
     suspend fun round(status: JSONObject): Boolean {
+        pendingReason = null
+        skippedTypeCounts.clear()
         http.observeStatus(status)
         status.optLong("serverTimeMs", 0L).takeIf { it > 0L }?.let(store::observeServerTime)
         val library = status.getString("libraryId")
@@ -232,9 +260,9 @@ internal class SyncV3Engine(
                 pull(library)
             }
             hydratePending(library)
-            if (status.getBoolean("writable")) {
-                publishPending(library, keyVersion)
-            }
+            val writable = status.getBoolean("writable")
+            val attempted = writable && publishPending(library, keyVersion)
+            pendingReason = pendingReason ?: remainingWork(writable, attempted)
         } catch (error: SyncV3HttpError) {
             if (error.code == "library_changed") {
                 http.clearDownloadUrlCache()
@@ -243,6 +271,19 @@ internal class SyncV3Engine(
             throw error
         }
         return true
+    }
+
+    private fun remainingWork(writable: Boolean, attempted: Boolean): SyncV3PendingReason? {
+        val blocked = store.pullQuarantined().map { it.reason } + store.shelvedPublishKeys().values
+        if ("client_key_unavailable" in blocked) return SyncV3PendingReason.KEY
+        if ("client_blob_unavailable" in blocked) return SyncV3PendingReason.MISSING_BODY
+        if (blocked.isNotEmpty()) return SyncV3PendingReason.QUARANTINE
+        if (store.pendingHydrationNotes().isNotEmpty()) return SyncV3PendingReason.HYDRATION
+        // Re-read only after an actual upload attempt. An edit or a conflict copy may
+        // have appeared between capture and acknowledgement. Never enqueue on read-only.
+        if (attempted && store.pending().isNotEmpty()) return SyncV3PendingReason.LOCAL_EDITS
+        val readOnlyEdits = !writable && store.hasUnpublishedEdits()
+        return store.pendingReason() ?: if (readOnlyEdits) SyncV3PendingReason.READ_ONLY else null
     }
 
     private suspend fun adopt(library: String, status: JSONObject, rollback: Boolean = false): Boolean {
@@ -302,13 +343,13 @@ internal class SyncV3Engine(
                 throw error
             } catch (error: SyncV3HttpError) {
                 if (error.code == "library_changed") throw error
-                diagnostic("sync_v3_hydrate_deferred:${note.key.id}:${error.code}")
+                diagnostic("sync_v3_hydrate_deferred:${error.code}")
                 if (isBatchRetryable(error)) break
             } catch (error: IOException) {
-                diagnostic("sync_v3_hydrate_deferred:${note.key.id}:${errorReason(error)}")
+                diagnostic("sync_v3_hydrate_deferred:${errorReason(error)}")
                 break
             } catch (error: Exception) {
-                diagnostic("sync_v3_hydrate_deferred:${note.key.id}:${errorReason(error)}")
+                diagnostic("sync_v3_hydrate_deferred:${errorReason(error)}")
             }
         }
     }
@@ -324,12 +365,15 @@ internal class SyncV3Engine(
         return itemId
     }
 
-    private suspend fun publishPending(library: String, keyVersion: Long) {
+    private suspend fun publishPending(library: String, keyVersion: Long): Boolean {
         val intents = store.pending().sortedWith(
             compareBy<SyncV3Intent> { it.entity.key.order }
                 .thenBy { if (SyncV3OpCodec.plane(it.entity.key.type) == "meta") 0 else 1 }
         )
-        val skippedBooks = mutableSetOf<String>()
+        val skippedBooks = store.shelvedPublishKeys().keys.filter { it.type == "book" }
+            .mapTo(mutableSetOf()) { it.id }
+        val pendingBooks = intents.filter { it.entity.key.type == "book" && !it.entity.deleted }
+            .mapTo(mutableSetOf()) { it.entity.key.id }
         var skipQuotaMeta = false
         val batch = mutableListOf<Pair<SyncV3Intent, JSONObject>>()
         var batchBytes = 10 // {"ops":[]}
@@ -351,12 +395,15 @@ internal class SyncV3Engine(
             for (intent in intents) {
                 val plane = SyncV3OpCodec.plane(intent.entity.key.type)
                 if (skipQuotaMeta && !isQuotaExempt(intent)) continue
-                if (intent.entity.key.type == "book_progress" && intent.entity.key.id in skippedBooks) {
-                    continue
-                }
                 if (batchPlane != null && batchPlane != plane) {
                     flushBatch()
                     if (skipQuotaMeta && !isQuotaExempt(intent)) continue
+                }
+                // Finish the owner's meta batch before deciding whether progress can proceed.
+                // On a partial quota response, defer progress only for books in this round.
+                if (intent.entity.key.type == "book_progress" && !intent.entity.deleted &&
+                    (intent.entity.key.id in skippedBooks || skipQuotaMeta && intent.entity.key.id in pendingBooks)) {
+                    continue
                 }
                 val needsBookRepack = !intent.entity.deleted &&
                     intent.entity.key.type == "book" &&
@@ -372,12 +419,13 @@ internal class SyncV3Engine(
                 } catch (_: SyncV3MissingLocalBody) {
                     preparingId?.let { uploadProgress?.clearItem(it) }
                     if (intent.entity.key.type == "book") skippedBooks.add(intent.entity.key.id)
+                    pendingReason = SyncV3PendingReason.MISSING_BODY
                     store.dropMissingLocalBody(intent)
                     continue
                 } catch (error: Exception) {
                     preparingId?.let { uploadProgress?.clearItem(it) }
                     observeClockSkew(error)
-                    if (isQuotaExceeded(error)) {
+                    if (recordQuotaFailure(error)) {
                         if (!isQuotaExempt(intent)) skipQuotaMeta = true
                         diagnostic("sync_v3_publish_quota_skipped:${intent.entity.key.type}")
                         continue
@@ -426,6 +474,7 @@ internal class SyncV3Engine(
         } finally {
             uploadProgress?.clearItems(roundTrackedIds)
         }
+        return intents.isNotEmpty()
     }
 
     private suspend fun submitBatch(
@@ -446,7 +495,7 @@ internal class SyncV3Engine(
                     refreshBlobs(library, refs)
                 } catch (error: Exception) {
                     observeClockSkew(error)
-                    if (isQuotaExceeded(error)) {
+                    if (recordQuotaFailure(error)) {
                         uploadProgress?.clearItems(batchTrackedIds.values)
                         batchTrackedIds.clear()
                         val exempt = batch.map { it.first }.filter(::isQuotaExempt)
@@ -485,7 +534,7 @@ internal class SyncV3Engine(
                     if (missing.any { it !in refs }) throw SyncV3Error("client_response_invalid")
                     refreshBlobs(library, refs, missing.toSet())
                     http.ops(library, ops)
-                } else if (isQuotaExceeded(error)) {
+                } else if (recordQuotaFailure(error)) {
                     uploadProgress?.clearItems(batchTrackedIds.values)
                     batchTrackedIds.clear()
                     val exempt = batch.map { it.first }.filter(::isQuotaExempt)
@@ -532,7 +581,7 @@ internal class SyncV3Engine(
                             submit(library, keyVersion, next, original)
                         } catch (error: Exception) {
                             observeClockSkew(error)
-                            if (isQuotaExceeded(error)) {
+                            if (recordQuotaFailure(error)) {
                                 if (!isQuotaExempt(original)) {
                                     diagnostic("sync_v3_publish_quota_skipped:${original.entity.key.type}")
                                     metaQuotaHit = true
@@ -554,7 +603,7 @@ internal class SyncV3Engine(
                         val statusCode = result.optInt("statusCode", 400)
                         val err = SyncV3HttpError(statusCode, code, result.optJSONObject("details"), null)
                         observeClockSkew(err)
-                        if (isQuotaExceeded(err)) {
+                        if (recordQuotaFailure(err)) {
                             if (!isQuotaExempt(original)) {
                                 diagnostic("sync_v3_publish_quota_skipped:${original.entity.key.type}")
                                 metaQuotaHit = true
@@ -592,7 +641,7 @@ internal class SyncV3Engine(
                 submit(library, keyVersion, intent)
             } catch (error: Exception) {
                 observeClockSkew(error)
-                if (isQuotaExceeded(error)) {
+                if (recordQuotaFailure(error)) {
                     if (!isQuotaExempt(intent)) {
                         diagnostic("sync_v3_publish_quota_skipped:${intent.entity.key.type}")
                         metaQuotaHit = true
@@ -730,6 +779,8 @@ internal class SyncV3Engine(
 
     private fun shelve(intent: SyncV3Intent, error: Throwable, keyVersion: Long) {
         val reason = errorReason(error)
+        if (pendingReason == null) pendingReason = if (reason == "client_blob_unavailable")
+            SyncV3PendingReason.MISSING_BODY else SyncV3PendingReason.QUARANTINE
         store.shelvePublish(intent, reason, keyVersion)
         diagnostic("sync_v3_publish_shelved:${intent.entity.key.type}:$reason")
     }
@@ -740,8 +791,11 @@ internal class SyncV3Engine(
         }
     }
 
-    private fun isQuotaExceeded(error: Throwable): Boolean =
-        error is SyncV3HttpError && (error.status == 507 || error.code == "quota_exceeded")
+    private fun recordQuotaFailure(error: Throwable): Boolean {
+        if (error !is SyncV3HttpError || (error.status != 507 && error.code != "quota_exceeded")) return false
+        pendingReason = SyncV3PendingReason.QUOTA
+        return true
+    }
 
     private fun isQuotaExempt(intent: SyncV3Intent): Boolean =
         intent.entity.deleted || SyncV3OpCodec.plane(intent.entity.key.type) == "state"

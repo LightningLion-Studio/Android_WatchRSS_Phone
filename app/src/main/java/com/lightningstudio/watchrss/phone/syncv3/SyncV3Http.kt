@@ -231,7 +231,10 @@ internal class SyncV3Http(
             query.forEach { (key, value) -> addQueryParameter(key, value) }
         }.build()).header("X-WatchRSS-Device-Id", device).header("X-WatchRSS-Sync-Capability", "3")
             .header("X-WatchRSS-Sync-Revision", "1")
-            .apply { library?.let { header("X-WatchRSS-Library-Id", it) } }
+            .apply {
+                library?.let { header("X-WatchRSS-Library-Id", it) }
+                if (path == "status" || path.startsWith("migration/") || path.startsWith("public/")) header("X-WatchRSS-Migration-Integrity", "1")
+            }
 
     private suspend fun <T> call(builder: Request.Builder, read: (Response) -> T): T =
         withContext(Dispatchers.IO) {
@@ -294,7 +297,7 @@ internal class SyncV3Http(
     private suspend fun post(path: String, body: JSONObject = JSONObject(), library: String? = null) =
         call(request(path, library = library).post(jsonBytes(body).toRequestBody("application/json".toMediaType())), ::readJson)
 
-    suspend fun status(): JSONObject = get("status").also(::observeStatus)
+    suspend fun status(library: String? = null): JSONObject = get("status", library = library).also(::observeStatus)
     suspend fun provision() = post("provision")
     suspend fun bootstrap(library: String, cursor: String? = null, snapshot: String? = null): JSONObject {
         require((cursor == null) == (snapshot == null))
@@ -303,12 +306,13 @@ internal class SyncV3Http(
     }
     suspend fun updates(library: String, after: String) =
         get("updates", mapOf("after" to after), library)
-    suspend fun ops(library: String, ops: List<JSONObject>, importing: Boolean = false): JSONObject {
+    suspend fun ops(library: String, ops: List<JSONObject>, migrationAttempt: Int? = null): JSONObject {
         require(ops.size in 1..V3_OP_BATCH_COUNT)
         val bytes = jsonBytes(JSONObject().put("ops", JSONArray(ops)))
         if (bytes.size > V3_OP_BATCH_BYTES) throw SyncV3Error("client_batch_limit")
-        val path = if (importing) "migration/import" else "ops"
-        val builder = request(path, library = if (importing) null else library)
+        val path = if (migrationAttempt != null) "migration/import" else "ops"
+        val builder = request(path, library = library)
+            .apply { migrationAttempt?.let { header("X-WatchRSS-Migration-Attempt", it.toString()) } }
             .post(bytes.toRequestBody("application/json".toMediaType()))
         return call(builder, ::readJson)
     }
@@ -318,10 +322,22 @@ internal class SyncV3Http(
         mapOf("limit" to limit.also { require(it in 1..50) }.toString()) + before?.let { mapOf("before" to it) }.orEmpty())
 
     suspend fun beginMigration() = post("migration/begin")
-    suspend fun heartbeat(progress: JSONObject) = post("migration/heartbeat", JSONObject().put("progress", progress))
-    suspend fun fence(mode: String) = post("migration/fence", JSONObject().put("mode", mode))
-    suspend fun activate(expected: JSONObject) = post("migration/activate", JSONObject().put("expected", expected))
-    suspend fun abort(reason: String) = post("migration/abort", JSONObject().put("reason", reason))
+    // Keep the binding in the owner coroutine. A late heartbeat or abort must
+    // never use a newer attempt's credentials from shared transport state.
+    private suspend fun migration(path: String, lease: SyncV3Migration.Lease, body: JSONObject) =
+        call(request("migration/$path", library = lease.library)
+            .header("X-WatchRSS-Migration-Attempt", lease.attempt.toString())
+            .post(jsonBytes(body).toRequestBody("application/json".toMediaType())), ::readJson)
+    suspend fun heartbeat(lease: SyncV3Migration.Lease, progress: JSONObject) =
+        migration("heartbeat", lease, JSONObject().put("progress", progress))
+    suspend fun fence(lease: SyncV3Migration.Lease, mode: String) =
+        migration("fence", lease, JSONObject().put("mode", mode))
+    suspend fun activate(lease: SyncV3Migration.Lease, expected: JSONObject, manifest: JSONObject?) =
+        migration("activate", lease, JSONObject().put("expected", expected).apply {
+            if (manifest != null) put("sourceManifest", manifest)
+        })
+    suspend fun abort(lease: SyncV3Migration.Lease, reason: String) =
+        migration("abort", lease, JSONObject().put("reason", reason))
 
     suspend fun checkBlobs(library: String, cids: List<String>): Set<String> {
         if (cids.isEmpty()) return emptySet()

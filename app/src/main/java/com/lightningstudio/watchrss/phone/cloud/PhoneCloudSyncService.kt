@@ -14,6 +14,7 @@ import com.lightningstudio.watchrss.phone.syncv3.SyncV3DualTrack
 import com.lightningstudio.watchrss.phone.syncv3.SyncV3HttpError
 import com.lightningstudio.watchrss.phone.syncv3.SyncV3Migration
 import com.lightningstudio.watchrss.phone.syncv3.SyncV3PhoneRuntime
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3PendingReason
 import com.lightningstudio.watchrss.phone.syncv3.SyncV3RepackWorker
 import com.lightningstudio.watchrss.phone.syncv3.SyncV3Track
 import com.lightningstudio.watchrss.phone.syncv3.hasPendingSyncV3NoteRecovery
@@ -2216,7 +2217,8 @@ class PhoneCloudSyncService(
         return SyncV3PhoneRuntime(client.syncV3(session), requireNotNull(syncV2Database).invoke(), client.scopeId(session),
             session.userId.lowercase(java.util.Locale.ROOT), deviceId, keys.mapValues { it.value.copyOf() },
             roundsDir, appContext.filesDir, repository.books, check, ::traceSync,
-            canContinue = canContinue, uploadProgress = uploadProgressTracker)
+            canContinue = canContinue, uploadProgress = uploadProgressTracker,
+            verifiedFirstKeyVersion = bootstrap.keyCommitments.minOfOrNull { it.keyVersion }?.takeIf(keys::containsKey))
     }
 
     private suspend fun syncCurrentTrack(
@@ -2243,9 +2245,10 @@ class PhoneCloudSyncService(
             migrationRetryScope = scope
             migrationRetryUntil = 0
         }
+        var migrationPending = android.os.SystemClock.elapsedRealtime() < migrationRetryUntil
         val track = SyncV3DualTrack(http,
             v2 = {
-                syncV2Pass(session, product, manual, restoreCurrent, bootstrap, budget)
+                syncV2Pass(session, product, manual, restoreCurrent, bootstrap, budget, migrationPending)
                 if (_state.value.errorCode == "feature_disabled")
                     throw SyncV2CloudError("feature_disabled")
             },
@@ -2269,40 +2272,54 @@ class PhoneCloudSyncService(
                         traceSync("v3-follow:v2-receipt-deferred")
                         null
                     }
-                    val adopted = priorityGate.withCatalogOrForeground {
+                    val (adopted, pendingReason) = priorityGate.withCatalogOrForeground {
                         try {
                             openSyncV3(session, ready, canContinue = { manual || !bluetoothFence.active }).use { runtime ->
                                 val roundStatus = if (restoreCurrent) JSONObject(status.toString()).put("writable", false) else status
-                                runtime.round(roundStatus).also { complete ->
-                                    if (complete && roundStatus.getBoolean("writable") && runtime.hasRepack()) {
+                                runtime.round(roundStatus).also { accepted ->
+                                    if (accepted && roundStatus.getBoolean("writable") && runtime.hasRepack()) {
                                         SyncV3RepackWorker.schedule(appContext)
                                     }
-                                }
+                                } to runtime.pendingReason
                             }
                         } finally {
                             uploadProgressTracker.clearAll()
                         }
                     }
                     if (!adopted) {
-                        update(CloudSyncPhase.IDLE, "本机备忘录有未同步修改，云端资料库暂未接入", ready.member)
+                        update(CloudSyncPhase.IDLE, "本机备忘录有未同步修改，云端资料库暂未接入", ready.member, errorCode = SyncV3PendingReason.LOCAL_EDITS.code)
                         return@SyncV3DualTrack
                     }
                     checkApprovalOwner(session)
                     checkCloudEpoch(session, ready.libraryEpoch)
                     check(ctx == migrationContext())
-                    if (retirement != null) keyManager.syncV2Write(session.userId, "sync-v3-adopted", JSONObject()
+                    val pending = pendingReason?.takeUnless { restoreCurrent && it == SyncV3PendingReason.READ_ONLY }
+                        ?: when {
+                            retirement == null -> SyncV3PendingReason.RECEIPT
+                            retirement.needsReview -> SyncV3PendingReason.REVIEW
+                            else -> null
+                        }
+                    if (pending != null) {
+                        // The cursor can advance while older operations or local edits remain.
+                        // Never release the old cache or stamp a successful reset in that state.
+                        traceSync("sync_v3_pending:code=${pending.code}")
+                        update(CloudSyncPhase.IDLE, pending.message, ready.member, errorCode = pending.code)
+                        onSyncV3CatalogSynced()
+                        return@SyncV3DualTrack
+                    }
+                    // A clean pull can finish in read-only mode, but cannot attest to publication.
+                    val canRetire = !restoreCurrent && status.getBoolean("writable") && pendingReason == null
+                    if (retirement != null && canRetire) keyManager.syncV2Write(session.userId, "sync-v3-adopted", JSONObject()
                         .put("scope", scope).put("epoch", ctx.epoch).put("generation", ctx.generation)
                         .put("libraryId", status.getString("libraryId")).put("cacheName", retirement.cacheName.orEmpty())
                         .put("needsReview", retirement.needsReview).toString())
-                    if (ready.syncV2ResetScope != null) synchronized(syncStateLock) {
+                    if (ready.syncV2ResetScope != null && canRetire) synchronized(syncStateLock) {
                         checkCloudEpoch(session, ready.libraryEpoch)
                         settings.completeResetSync(scope, ready.libraryEpoch)
                     }
                     settings.formatUpgradeRequiredVersion = 0
                     _formatStatus.value = _formatStatus.value.copy(upgradeRequired = false)
-                    update(CloudSyncPhase.COMPLETE, if (retirement == null) "云同步完成，旧版同步回执将在下次同步时核对"
-                        else if (retirement.needsReview) "云同步完成，旧版同步操作已保留，请核对本机资料"
-                        else if (restoreCurrent) "当前云端资料库已恢复" else "云同步完成", ready.member,
+                    update(CloudSyncPhase.COMPLETE, if (restoreCurrent) "当前云端资料库已恢复" else "云同步完成", ready.member,
                         completedAt = maxOf(System.currentTimeMillis(), _state.value.lastCompletedAt + 1))
                     onSyncV3CatalogSynced()
                 }
@@ -2336,6 +2353,7 @@ class PhoneCloudSyncService(
                     if (error.status == 503 && error.reason == "disabled") return@migrate false
                     throw error
                 }
+                migrationPending = outcome.status != "active"
                 outcome.retryMillis?.let { migrationRetryUntil = android.os.SystemClock.elapsedRealtime() + it.coerceIn(1000, 86_400_000) }
                 outcome.status == "active"
             },
@@ -2464,7 +2482,8 @@ class PhoneCloudSyncService(
         manual: Boolean,
         restoreCurrent: Boolean,
         bootstrap: CloudBootstrap,
-        budget: SyncV2RoundBudget
+        budget: SyncV2RoundBudget,
+        migrationPending: Boolean = false
     ) {
         var memberRead = bootstrap.member
         val round = try {
@@ -2516,7 +2535,11 @@ class PhoneCloudSyncService(
             result.pendingAction -> update(CloudSyncPhase.IDLE, "等待云端确认已有操作", member, errorCode = "pending_action")
             result.quotaBlocked && trustedBootstrap?.syncV2ResetScope != null ->
                 update(CloudSyncPhase.ERROR, CLOUD_RESET_QUOTA, member, errorCode = "quota_exceeded")
+            result.quotaBlocked -> update(CloudSyncPhase.IDLE, SyncV3PendingReason.QUOTA.message, member,
+                errorCode = SyncV3PendingReason.QUOTA.code)
             result.pendingBodies -> update(CloudSyncPhase.IDLE, "部分正文待同步", member, errorCode = "pending_bodies")
+            migrationPending -> update(CloudSyncPhase.IDLE, SyncV3PendingReason.MIGRATION.message, member,
+                errorCode = SyncV3PendingReason.MIGRATION.code)
             else -> update(CloudSyncPhase.COMPLETE,
                 if (restoreCurrent) "当前云端资料库已恢复" else "云同步完成", member,
                 completedAt = maxOf(System.currentTimeMillis(), _state.value.lastCompletedAt + 1))

@@ -58,10 +58,10 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
         fun group(row:PhoneArticleEntity)=if(ImportedContentIds.isImportedTextArticleUrl(row.url))row.url else row.rssSourceUrl?.takeIf {ImportedContentIds.isImportedContentUrl(it)}?:row.url.substringBefore("/chapter/")
         fun ordinal(row:PhoneArticleEntity)=Regex("/chapter/(\\d+)").find(row.url)?.groupValues?.get(1)?.toIntOrNull()?:0
     }
-    suspend fun ensureRegistered()=withContext(Dispatchers.IO) { registrationLock.withLock {
+    suspend fun ensureRegistered(forceScan: Boolean = false)=withContext(Dispatchers.IO) { registrationLock.withLock {
         db.withTransaction {readingJournal.initialize()}
         val revision=requireNotNull(db.bookReadingDao().registration())
-        if(revision.checkedRevision!=revision.registrationRevision) {
+        if(forceScan || revision.checkedRevision!=revision.registrationRevision) {
             val started=System.nanoTime()
             val rows=articles.unregisteredBookMetadata().filter(::isBookChapter)
             val existing=dao.all().map{JSONObject(it.stateJson).optString("sourceUrl")}.toSet()

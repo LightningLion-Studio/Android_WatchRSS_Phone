@@ -15,7 +15,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(manifest=Config.NONE,sdk=[35])
+@Config(application = android.app.Application::class, manifest=Config.NONE,sdk=[35])
 class ArticleProvenancePersistenceTest {
     private val context:Context=RuntimeEnvironment.getApplication()
     private val databases=mutableListOf<PhoneCompanionDatabase>()

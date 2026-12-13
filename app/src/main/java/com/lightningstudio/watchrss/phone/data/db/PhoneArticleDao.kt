@@ -335,7 +335,7 @@ interface PhoneArticleDao {
                deleted, deletedAt, syncBodyHash, syncBodyByteCount,
                syncChunkSize, syncChunkHashesJson, syncMetadataHash, readingProgress, isRead,
                readingPositionBytes, readingPositionContentHash, readingPositionChangedAt
-        FROM phone_articles WHERE lower(trim(url)) LIKE 'https://watchrss.local/import-%'
+        FROM phone_articles WHERE (lower(trim(url)) LIKE 'https://watchrss.local/import-%' OR lower(trim(url)) LIKE 'watchrss://import/online-v1/%')
         AND NOT EXISTS(SELECT 1 FROM imported_book_chapters c WHERE c.articleId=phone_articles.articleId)
         ORDER BY articleId""")
     suspend fun unregisteredBookMetadata():List<PhoneArticleEntity>

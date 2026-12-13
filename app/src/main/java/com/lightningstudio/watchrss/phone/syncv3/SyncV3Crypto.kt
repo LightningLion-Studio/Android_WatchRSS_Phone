@@ -44,6 +44,20 @@ internal class SyncV3Keys(val accountId: String, private val accountKey: (Long) 
         require(UUID.fromString(accountId).toString() == accountId)
     }
 
+    // K7: a newer root is valid only if both the server and this epoch's
+    // verified commitment chain agree. Never substitute the rotating payload key.
+    private var naturalVersion: Long? = 1L
+    fun selectNaturalIdVersion(status: JSONObject, verifiedFirst: Int?) {
+        val advertised = if (!status.has("naturalIdKeyVersion")) 1L else when (val v = status.opt("naturalIdKeyVersion")) {
+            is Int -> v.toLong()
+            is Long -> v
+            else -> null
+        }
+        naturalVersion = advertised?.takeIf { it == verifiedFirst?.toLong() && hasKey(it) }
+    }
+    fun naturalId(type: String, value: String): String? =
+        naturalVersion?.takeIf(::hasKey)?.let { entityId(it, type, value) }
+
     fun domainSalt(version: Long) = with(SyncV2Codec) {
         sha(lp(utf8("$V3_CONTEXT/domain-salt"), utf8(accountId), u32(version)))
     }

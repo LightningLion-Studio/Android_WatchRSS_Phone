@@ -24,6 +24,7 @@ internal class SyncV3Migration(
 ) {
     /** Implemented by the phone business projection under its account and sync locks. */
     interface Input {
+        fun sourceManifest(): SyncV3SourceManifest? = null
         suspend fun preCopy(library: String)
         /** Pull the fenced v2 head and include the current local dirty set in the projection. */
         suspend fun project(fence: JSONObject, version: Long): List<SyncV3Intent>
@@ -32,6 +33,10 @@ internal class SyncV3Migration(
     data class Admission(val enabled: Boolean, val hasKey: Boolean, val v2Idle: Boolean,
                          val charging: Boolean, val batteryPercent: Int) {
         val canDrive get() = enabled && hasKey && v2Idle && (charging || batteryPercent >= 20)
+    }
+
+    data class Lease(val library: String, val attempt: Int) {
+        init { if (library.isBlank() || attempt <= 0) throw SyncV3Error("client_response_invalid") }
     }
 
     data class Outcome(val status: String, val retryMillis: Long? = null)
@@ -45,24 +50,26 @@ internal class SyncV3Migration(
         if (status !in setOf("granted", "resumed")) return Outcome(status,
             lease.optLong("retryAfterMillis").takeIf { it > 0 })
         val library = lease.getString("libraryId")
+        val binding = Lease(library, if (lease.has("attempt")) lease.getInt("attempt") else 1)
+        val activationSent = AtomicBoolean(false)
         val fenced = AtomicBoolean(lease.optString("state") == "fenced")
         try {
             return coroutineScope {
                 val heartbeat = launch {
                     while (true) {
                         delay(30_000)
-                        http.heartbeat(JSONObject().put("stage", if (fenced.get()) "fenced" else "precopy"))
+                        http.heartbeat(binding, JSONObject().put("stage", if (fenced.get()) "fenced" else "precopy"))
                     }
                 }
                 try {
                     if (!fenced.get()) input.preCopy(library)
                     val resumedFence = fenced.get()
                     // The backend's fence operation is idempotent for the elected driver.
-                    val frozen = http.fence(mode)
+                    val frozen = http.fence(binding, mode)
                     fenced.set(true)
                     if (frozen.getString("libraryId") != library) throw SyncV3Error("library_changed")
                     val statusStarted = now()
-                    val statusAfterFence = http.status()
+                    val statusAfterFence = http.status(library)
                     if (syncV3Track(statusAfterFence) != SyncV3Track.FENCED ||
                         statusAfterFence.getString("libraryId") != library) throw SyncV3Error("library_changed")
                     // Both timestamps come from the backend. Charge the full status RTT conservatively.
@@ -72,19 +79,26 @@ internal class SyncV3Migration(
                     withTimeout(minOf(remaining, 300_000)) {
                         val version = statusAfterFence.getLong("activeKeyVersion")
                         if (!codec.hasKey(version)) throw SyncV3Error("client_key_unavailable")
-                        repeat(4) { round ->
-                            val intents = input.project(frozen, version).sortedBy { it.entity.key.order }
-                            val expected = import(library, version, intents)
-                            try {
-                                val active = http.activate(expected)
-                                if (active.getString("status") != "active" || active.getString("libraryId") != library)
-                                    throw SyncV3Error("client_response_invalid")
-                                return@withTimeout Outcome("active")
-                            } catch (error: SyncV3HttpError) {
-                                if (error.reason != "v2_head_moved" || round == 3) throw error
-                            }
+                        val intents = input.project(frozen, version).sortedBy { it.entity.key.order }
+                        val source = input.sourceManifest()
+                        val proof = source?.verify(frozen, intents)
+                        val manifest = if (mode == "head" && frozen.has("sourceManifestVersion")) {
+                            if (frozen.getInt("sourceManifestVersion") != 1 || proof == null || !lease.has("attempt"))
+                                throw SyncV3Error("client_migration_head_unavailable")
+                            proof
+                        } else null
+                        val expected = import(binding, version, intents)
+                        try {
+                            activationSent.set(true)
+                            val active = http.activate(binding, expected, manifest)
+                            if (active.getString("status") != "active" || active.getString("libraryId") != library)
+                                throw SyncV3Error("client_response_invalid")
+                            return@withTimeout Outcome("active")
+                        } catch (error: SyncV3HttpError) {
+                            if (error.status in 400..499) activationSent.set(false)
+                            // A moved V2 head invalidates this entire frozen plan. Re-elect on the next round.
+                            throw error
                         }
-                        error("migration retry exhausted")
                     }
                 } finally {
                     heartbeat.cancel()
@@ -93,9 +107,11 @@ internal class SyncV3Migration(
         } catch (error: Exception) {
             val reason = abortReason(error)
             diagnostic("sync_v3_migration_failed:fenced=${fenced.get()}:error=${error.javaClass.simpleName}:code=$reason")
-            if (fenced.get()) withContext(NonCancellable) {
+            // The POST may have committed before the reply was lost. A fresh
+            // status read on the next round resolves ambiguity without aborting it.
+            if (!activationSent.get()) withContext(NonCancellable) {
                 runCatching {
-                    withTimeout(10_000) { http.abort(reason) }
+                    withTimeout(10_000) { http.abort(binding, reason) }
                 }
             }
             if (error is CancellationException && error !is kotlinx.coroutines.TimeoutCancellationException) throw error
@@ -123,7 +139,8 @@ internal class SyncV3Migration(
         return raw.filter { it in ' '..'~' }.take(128).ifEmpty { "phone_migration_interrupted" }
     }
 
-    private suspend fun import(library: String, version: Long, intents: List<SyncV3Intent>): JSONObject {
+    private suspend fun import(lease: Lease, version: Long, intents: List<SyncV3Intent>): JSONObject {
+        val library = lease.library
         val expected = intents.associateBy { it.entity.key }
         if (expected.size != intents.size) throw SyncV3Error("client_duplicate_entity")
         for (batch in batches(intents, version)) {
@@ -133,7 +150,7 @@ internal class SyncV3Migration(
                 if (!uploaded) throw CancellationException("sync_v3_upload_stopped")
             }
             val operations = batch.map { it.second }
-            val response = http.ops(library, operations, importing = true)
+            val response = http.ops(library, operations, migrationAttempt = lease.attempt)
                 .getJSONArray("results").objects()
             if (response.size != batch.size) throw SyncV3Error("client_response_invalid")
             for ((index, result) in response.withIndex()) {
@@ -148,9 +165,10 @@ internal class SyncV3Migration(
                         if (remote.key != local.entity.key) throw SyncV3Error("client_response_invalid")
                         if (!same(remote, local.entity)) {
                             val replace = local.copy(expectedVersion = remote.version).write(codec, version)
-                            val retry = http.ops(library, listOf(replace), importing = true)
+                            val retry = http.ops(library, listOf(replace), migrationAttempt = lease.attempt)
                                 .getJSONArray("results").objects().single()
-                            if (retry.getString("status") !in setOf("applied", "duplicate_applied"))
+                            if (retry.getString("opId") != replace.getString("opId") ||
+                                retry.getString("status") !in setOf("applied", "duplicate_applied"))
                                 throw SyncV3Error("client_migration_projection_changed")
                         }
                     }

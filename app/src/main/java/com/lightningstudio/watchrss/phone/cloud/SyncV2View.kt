@@ -47,6 +47,8 @@ internal object SyncV2View {
         "merge_unavailable" -> "这次修改无法自动合并。"
         "ref_conflict" -> "云端资料有新修改。本机内容已保留，请重新查看后再选。"
         "rollback_conflict" -> "云端恢复版本已变化。本机内容已保留，请重新查看后再选。"
+        "client_key_unavailable" -> com.lightningstudio.watchrss.phone.syncv3.SyncV3PendingReason.KEY.message
+        "natural_id_unavailable" -> com.lightningstudio.watchrss.phone.syncv3.SyncV3PendingReason.NATURAL_ID.message
         "action_pending", "choice_pending" -> "上一项同步操作还未完成。本机内容已保留，请稍后重试。"
         "closure_incomplete" -> "同步缺少所需资料。本机内容已保留，请稍后重试。"
         "object_too_large" -> "有资料超过同步大小限制。本机内容已保留。"

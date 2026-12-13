@@ -1,7 +1,6 @@
 package com.lightningstudio.watchrss.phone.syncv3
 
 import com.lightningstudio.watchrss.phone.cloud.CloudRssSourceIdentity
-import com.lightningstudio.watchrss.phone.data.book.BookPackageFiles
 import com.lightningstudio.watchrss.phone.data.book.BookReadingSchema
 import com.lightningstudio.watchrss.phone.data.book.BookSync
 import com.lightningstudio.watchrss.phone.data.book.SMALL_BOOK_JSON
@@ -11,6 +10,7 @@ import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
 import com.lightningstudio.watchrss.phone.data.note.MarkdownNoteCodec
 import com.lightningstudio.watchrss.phone.data.note.NoteAssetFiles
 import com.lightningstudio.watchrss.phone.data.note.noteAncestorPrefix
+import com.lightningstudio.watchrss.phone.syncv2.SyncV2NoteAssetNames
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneApply
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct
 import org.json.JSONArray
@@ -122,6 +122,9 @@ internal class SyncV3RoomModel(
 ) {
     private val db get() = room.openHelper.writableDatabase
     private val projection = SyncV3PhoneProjection(room, device)
+    var sparseBookmarkPending: Boolean = false
+    var naturalIdPending: Boolean = false
+        private set
     private fun hlc(at: Long) = String.format(Locale.ROOT, "%013d-0000-%s", at.coerceIn(0, 9_999_999_999_999), device)
     private fun at(value: JSONObject, vararg names: String) = names.maxOf { value.optLong(it) }
 
@@ -135,6 +138,13 @@ internal class SyncV3RoomModel(
         fence: SyncV2PhoneProduct.V3FenceHead? = null
     ): List<SyncV3Intent> = buildList {
         if (onlyKeys != null && onlyKeys.isEmpty()) return@buildList
+        if (onlyKeys == null) naturalIdPending = false
+        fun naturalId(type: String, value: String): String? {
+            keys.naturalId(type, value)?.let { return it }
+            if (fence != null) throw SyncV3Error("natural_id_unavailable")
+            naturalIdPending = true
+            return null
+        }
         fun wants(vararg types: String) = onlyKeys == null || onlyKeys.any { it.type in types }
         fun selected(table: String, columns: String, idColumn: String, vararg types: String): List<JSONObject> =
             if (onlyKeys == null) db.v3Rows("SELECT $columns FROM $table")
@@ -148,8 +158,23 @@ internal class SyncV3RoomModel(
             }
         val bookUrls = mutableSetOf<String>()
         val channels = mutableMapOf<String, SyncV3Intent>()
-        val knownBookmarks = known.values.filter { it.key.type == "bookmark" }.associateBy { it.payload.stringOrNull("articleId") }
-        val knownChannels = known.values.filter { it.key.type == "channel" }.associateBy { url(it.payload) }
+        val knownBookmarks = known.values.filter { it.key.type == "bookmark" }
+        val aliases = buildMap<Pair<String?, String>, SyncV3Entity> {
+            for (entry in knownBookmarks) {
+                val channel = entry.payload.stringOrNull("channelId")
+                entry.payload.stringOrNull("itemId")?.let { put(channel to it, entry) }
+            }
+            for (entry in knownBookmarks) {
+                val channel = entry.payload.stringOrNull("channelId")
+                entry.payload.stringOrNull("articleId")?.let { put(channel to it, entry) }
+            }
+        }
+        val knownChannels = known.values.filter { it.key.type == "channel" }.associateBy {
+            it.payload.stringOrNull("canonicalUrl") ?: url(it.payload)?.let { source ->
+                runCatching { CloudRssSourceIdentity.canonicalUrl(source) }.getOrNull()
+            }
+        }
+        val deferredSources = mutableSetOf<String>()
         fun add(type: String, id: String, clock: Long, payload: JSONObject, token: JSONObject = payload,
                 noteBase: JSONObject? = null): SyncV3Intent {
             val key = SyncV3EntityKey(type, id)
@@ -197,7 +222,11 @@ internal class SyncV3RoomModel(
             val source = row.getString("url")
             if (source in bookUrls || ImportedContentIds.isImportedContentUrl(source) || source.startsWith("watchrss://book/")) continue
             val canonical = runCatching { CloudRssSourceIdentity.canonicalUrl(source) }.getOrNull() ?: continue
-            val id = knownChannels[source]?.key?.id ?: keys.entityId(1, "channel", canonical)
+            val id = knownChannels[canonical]?.key?.id ?: naturalId("channel", canonical)
+            if (id == null) {
+                deferredSources.add(source)
+                continue
+            }
             val prior = known[SyncV3EntityKey("channel", id)]?.payload
             val payload = (prior?.copyJson() ?: JSONObject()).put("channelId", id).put("url", source)
                 .put("canonicalUrl", canonical).put("title", row.getString("title"))
@@ -224,6 +253,7 @@ internal class SyncV3RoomModel(
                 .mapNotNull { row -> bySource[row.getString("sourceId")]?.let { it to row } }
                 .groupBy({ it.first }, { it.second })
         }
+        val detachedSaves = linkedMapOf<Pair<String, String>, JSONObject>()
         if (wants("channel_cursor")) for (channel in channels.values.filter {
             !it.entity.deleted && known[it.entity.key]?.deleted != true &&
                 (onlyKeys == null || SyncV3EntityKey("channel_cursor", it.entity.key.id) in onlyKeys)
@@ -239,12 +269,7 @@ internal class SyncV3RoomModel(
                 val independent = row.flag("independentSaved")
                 if (!(starred || later || independent)) continue
                 val item = row.getString("articleIdHash")
-                val bookmark = keys.entityId(1, "bookmark", "$id\n$item")
-                val clock = at(row, "favoriteChangedAt", "watchLaterChangedAt", "independentChangedAt")
-                add("bookmark", bookmark, clock, JSONObject().put("bookmarkId", bookmark)
-                    .put("channelId", id).put("itemId", item).put("updatedHlc", hlc(clock)).put("savedAtMs", clock)
-                    .put("starred", starred).put("readLater", later).put("independent", independent)
-                    .put("read", row.flag("isRead")).put("highlights", JSONArray()).put("deletedHighlightIds", JSONArray()))
+                detachedSaves[id to item] = row
             }
             if (state != null) add("channel_cursor", id, state.first, state.second)
         }
@@ -261,7 +286,7 @@ internal class SyncV3RoomModel(
                     candidates.addAll(batch)
                     after = batch.lastOrNull() ?: break
                 } while (true)
-                if (onlyKeys == null) candidates.addAll(knownBookmarks.keys.filterNotNull())
+                if (onlyKeys == null) candidates.addAll(knownBookmarks.mapNotNull { it.payload.stringOrNull("articleId") })
             }
         }
         for (articleId in candidates) {
@@ -270,12 +295,29 @@ internal class SyncV3RoomModel(
                 independentSaved,independentChangedAt,deleted,deletedAt FROM phone_articles
                 WHERE articleId=? AND NOT EXISTS(SELECT 1 FROM imported_book_chapters WHERE articleId=?)""",
                 articleId, articleId).singleOrNull() ?: continue
-            if (ImportedContentIds.isImportedContentUrl(row.getString("url"))) continue
-            val prior = knownBookmarks[articleId]
+            if (row.optString("url").isBlank() || ImportedContentIds.isImportedContentUrl(row.getString("url"))) continue
             val channel = channels[row.stringOrNull("rssSourceUrl")]?.entity
             if (channel?.deleted == true || channel?.let { known[it.key]?.deleted } == true) continue
+            val channelId = channel?.key?.id
+            val prior = aliases[channelId to articleId] ?: if (channelId != null && aliases.isNotEmpty())
+                aliases[channelId to v3Cid(articleId.toByteArray(Charsets.UTF_8))] else null
+            // V2 can hold an independently saved article and a separate hash-only
+            // RSS state for the same page. Fold the latter into the full record.
+            if (channel != null && detachedSaves.isNotEmpty()) {
+                val sparse = detachedSaves.remove(channel.key.id to v3Cid(articleId.toByteArray(Charsets.UTF_8)))
+                if (sparse != null) for (name in listOf("favorite", "watchLater", "independent")) {
+                    val changed = name + "ChangedAt"
+                    val saved = name + "Saved"
+                    if (sparse.has(saved) && (sparse.optLong(changed) > row.optLong(changed) ||
+                        (sparse.optLong(changed) == row.optLong(changed) && sparse.flag(saved)))) {
+                        row.put(saved, sparse.flag(saved)).put(changed, sparse.optLong(changed))
+                    }
+                }
+            }
             val itemId = prior?.payload?.stringOrNull("itemId") ?: articleId
-            val id = prior?.key?.id ?: keys.entityId(1, "bookmark", (channel?.key?.id ?: "") + "\n" + itemId)
+            // Never derive a standalone ID for a subscription waiting on its root.
+            if (prior == null && row.stringOrNull("rssSourceUrl") in deferredSources) continue
+            val id = prior?.key?.id ?: naturalId("bookmark", (channel?.key?.id ?: "") + "\n" + itemId) ?: continue
             val clock = at(row, "favoriteChangedAt", "watchLaterChangedAt", "independentChangedAt", "deletedAt")
             val starred = row.flag("favoriteSaved")
             val later = row.flag("watchLaterSaved")
@@ -291,6 +333,18 @@ internal class SyncV3RoomModel(
                 .put("read", row.flag("isRead")).put("deleted", deleted).put("deletedAtMs", if (deleted) clock else 0)
             if (!payload.has("highlights")) payload.put("highlights", JSONArray()).put("deletedHighlightIds", JSONArray())
             add("bookmark", id, clock, payload)
+        }
+        for ((identity, row) in detachedSaves) {
+            val (id, item) = identity
+            val starred = row.flag("favoriteSaved")
+            val later = row.flag("watchLaterSaved")
+            val independent = row.flag("independentSaved")
+            val bookmark = naturalId("bookmark", "$id\n$item") ?: continue
+            val clock = at(row, "favoriteChangedAt", "watchLaterChangedAt", "independentChangedAt")
+            add("bookmark", bookmark, clock, JSONObject().put("bookmarkId", bookmark)
+                .put("channelId", id).put("itemId", item).put("updatedHlc", hlc(clock)).put("savedAtMs", clock)
+                .put("starred", starred).put("readLater", later).put("independent", independent)
+                .put("read", row.flag("isRead")).put("highlights", JSONArray()).put("deletedHighlightIds", JSONArray()))
         }
         if (wants("folder")) for (row in selected("note_folders", "*", "folderId", "folder")) {
             val id = row.getString("folderId")
@@ -325,6 +379,18 @@ internal class SyncV3RoomModel(
         FROM phone_articles a WHERE rssSourceUrl=? AND (isRead=1 OR readingPositionChangedAt>0)
         AND NOT EXISTS(SELECT 1 FROM imported_book_chapters c WHERE c.articleId=a.articleId)""", url)
 
+    fun newerNoteMetadata(id: String, remote: JSONObject): JSONObject? {
+        if (!remote.has("updatedAtMs")) return null
+        val row = db.v3Rows("""SELECT updatedAt,deletedAt,deleted,contentHash,title,folderId,pinned
+            FROM notes WHERE noteId=?""", id).singleOrNull() ?: return null
+        if (at(row, "updatedAt", "deletedAt") <= remote.optLong("updatedAtMs")) return null
+        return row.takeIf {
+            row.flag("deleted") || row.flag("pinned") != remote.flag("pinned") ||
+                row.stringOrNull("folderId") != remote.stringOrNull("folderId") ||
+                row.optString("title") != remote.optString("title")
+        }
+    }
+
     fun unsyncedNote(id: String): JSONObject? = db.v3Rows(
         "SELECT contentHash,baseContentHash FROM notes WHERE noteId=? AND deleted=0 AND contentHash IS NOT baseContentHash", id
     ).singleOrNull()
@@ -350,7 +416,10 @@ internal class SyncV3RoomModel(
         val unread = old?.optJSONArray("unreadExceptionItemIds")?.strings().orEmpty().toMutableSet()
         val extra = old?.optJSONArray("extraReadItemIds")?.strings().orEmpty().toMutableSet()
         for (row in rows + detached) {
-            val item = row.stringOrNull("articleId") ?: row.getString("articleIdHash")
+            val item = row.stringOrNull("articleId")?.let { raw ->
+                if (stamps.has(raw) || stamps.length() == 0) raw
+                else v3Cid(raw.toByteArray(Charsets.UTF_8)).takeIf(stamps::has) ?: raw
+            } ?: row.getString("articleIdHash")
             val time = published(row)
             val stamp = stamps.optJSONObject(item)?.optJSONObject("read")?.optString("hlc") ?: floorHlc
             val read = row.flag("isRead")
@@ -371,7 +440,22 @@ internal class SyncV3RoomModel(
             val ordered = extra.filter { (times[it] ?: 0) > floor }.sortedBy { times.getValue(it) }
             val advance = extra.size - 256
             if (ordered.size < advance) throw SyncV3Error("client_item_time_unavailable")
+            val oldFloor = floor
             floor = times.getValue(ordered[advance - 1])
+            // rssRows omits untouched unread entries. Moving the read cursor past
+            // them is safe only when every newly covered gap can be represented.
+            db.query("""SELECT articleId FROM phone_articles a WHERE rssSourceUrl=? AND isRead=0 AND deleted=0
+                AND COALESCE(NULLIF(importedAt,0),updatedAt)>?
+                AND COALESCE(NULLIF(importedAt,0),updatedAt)<=?
+                AND NOT EXISTS(SELECT 1 FROM imported_book_chapters c WHERE c.articleId=a.articleId)""",
+                arrayOf<Any>(source, oldFloor, floor)).use { gaps ->
+                while (gaps.moveToNext()) {
+                    val item = gaps.getString(0)
+                    if (item in extra || !unread.add(item)) continue
+                    if (unread.size > 256) throw SyncV3Error("client_state_limit")
+                    stamps.put(item, JSONObject().put("read", JSONObject().put("hlc", hlc(latest)).put("v", 0)))
+                }
+            }
             for (item in ordered.takeWhile { times.getValue(it) <= floor }) {
                 extra.remove(item)
                 stamps.remove(item)
@@ -387,7 +471,11 @@ internal class SyncV3RoomModel(
 
     fun itemTimes(known: Collection<SyncV3Entity>, id: String): Map<String, Long> {
         val channel = known.firstOrNull { it.key == SyncV3EntityKey("channel", id) } ?: return emptyMap()
-        val items = url(channel.payload)?.let(::rssRows).orEmpty().associate { it.getString("articleId") to published(it) }
+        // Merge may advance the cursor too. Include untouched unread articles.
+        val items = url(channel.payload)?.let { source ->
+            db.v3Rows("""SELECT articleId,importedAt,updatedAt FROM phone_articles a WHERE rssSourceUrl=? AND deleted=0
+                AND NOT EXISTS(SELECT 1 FROM imported_book_chapters c WHERE c.articleId=a.articleId)""", source)
+        }.orEmpty().associate { it.getString("articleId") to published(it) }
         return items + known.filter { it.key.type == "bookmark" && it.payload.stringOrNull("channelId") == id }
             .associate { it.payload.optString("itemId") to it.payload.optLong("publishedAtMs") }
     }
@@ -408,7 +496,9 @@ internal class SyncV3RoomModel(
     fun remove(row: SyncV3Entity, known: Map<SyncV3EntityKey, SyncV3Entity>) =
         apply(row.copy(deleted = true), known, emptyMap())
 
-    data class DownloadedAsset(val revision: BookPackageFiles.Revision)
+    data class DownloadedAsset(val reference: NoteAssetFiles.Reference) {
+        val revision get() = reference.revision
+    }
 
     fun apply(
         entity: SyncV3Entity, known: Map<SyncV3EntityKey, SyncV3Entity>, markdown: Map<String, String>,
@@ -489,7 +579,7 @@ internal class SyncV3RoomModel(
                 val source = p.stringOrNull("channelId")?.let { known[SyncV3EntityKey("channel", it)]?.payload }
                 val fields = JSONObject().put("articleId", article)
                 if (!entity.deleted) {
-                    val link = p.stringOrNull("url")?.takeUnless(ImportedContentIds::isImportedContentUrl) ?: return
+                    val link = p.stringOrNull("url")?.takeIf { it.isNotBlank() }?.takeUnless(ImportedContentIds::isImportedContentUrl) ?: return
                     fields.put("url", link).put("title", p.optString("title")).put("sourceDeviceId", by)
                         .put("rssSourceUrl", url(source) ?: JSONObject.NULL).put("importedAt", p.optLong("publishedAtMs"))
                         .put("isRead", p.flag("read"))
@@ -593,21 +683,76 @@ internal class SyncV3RoomModel(
         val writer = SyncV2PhoneApply(db)
         for (attachment in payload.optJSONArray("attachments")?.objects().orEmpty()) {
             val key = attachment.getString("assetId")
-            val cid = attachment.stringOrNull("manifestCid") ?: continue
+            val cid = attachment.syncV3AttachmentLocator() ?: continue
             val asset = assets[cid] ?: continue
             require(NoteAssetFiles.isSafe(key))
+            if (attachment.getLong("bytes") != asset.revision.bytes) throw SyncV3Error("client_chunk_corrupt")
+            if (!db.syncV3MayPublishAsset(key, asset.revision) ||
+                NoteAssetFiles.selection(db, key)?.revision?.let { it != asset.revision } == true)
+                throw SyncV3Error("client_local_edit_changed")
+            // Complete V2 placeholders in place, including aliases for an existing digest.
+            val placeholder = db.v3Rows("SELECT assetId FROM note_assets WHERE storageKey=? AND sha256 LIKE 'syncv2:%'", key)
+                .singleOrNull()
+            if (placeholder != null && SyncV2NoteAssetNames.metadataSource(db) == SyncV2NoteAssetNames.source) {
+                SyncV2NoteAssetNames.recordDownload(db, key, asset.revision.sha256, asset.revision.bytes.toInt())
+            }
             val knownAsset = db.v3Rows("SELECT assetId,storageKey FROM note_assets WHERE sha256=?", asset.revision.sha256)
                 .firstOrNull()
             // The existing unique hash register shares an original between notes.
             // Publish the authenticated content reference under each Markdown locator.
             if (knownAsset == null || knownAsset.getString("storageKey") == key) {
-                val assetId = knownAsset?.getString("assetId") ?: java.util.UUID.nameUUIDFromBytes(key.toByteArray()).toString()
+                val assetId = knownAsset?.getString("assetId") ?: placeholder?.getString("assetId")
+                    ?: java.util.UUID.nameUUIDFromBytes(key.toByteArray()).toString()
                 writer.upsert("note_assets", listOf("assetId"), JSONObject().put("assetId", assetId).put("noteId", noteId)
                     .put("storageKey", key).put("sha256", asset.revision.sha256).put("byteCount", asset.revision.bytes)
                     .put("displayName", attachment.optString("originalFilename")).put("mimeType", attachment.optString("mime"))
                     .put("createdAt", mark).put("isOriginal", true).put("deleted", false))
             }
-            NoteAssetFiles.publish(db, key, asset.revision)
+            NoteAssetFiles.publish(db, key, asset.reference)
+        }
+    }
+
+    /** V2 may have carried only SHA-256(articleId), before any feed content
+     * reached this device. Apply once matching content appears, including after
+     * adoption. A subsequent local unread action wins over the old stamp. */
+    fun applyLateCursorAliases(known: Map<SyncV3EntityKey, SyncV3Entity>) {
+        for (cursor in known.values) {
+            if (cursor.key.type != "channel_cursor" || cursor.deleted) continue
+            val channel = known[SyncV3EntityKey("channel", cursor.key.id)]?.takeUnless { it.deleted } ?: continue
+            val source = url(channel.payload) ?: continue
+            val stamps = cursor.payload.optJSONObject("itemStamps") ?: continue
+            val hashes = stamps.keys().asSequence().filter { it.length == 64 }.toMutableSet()
+            if (hashes.isEmpty()) continue
+            // Public IDs can themselves be 64 hex characters. Exact IDs win.
+            for (chunk in hashes.chunked(400)) {
+                val names = chunk.joinToString(",") { "?" }
+                db.query("SELECT articleId FROM phone_articles WHERE rssSourceUrl=? AND articleId IN ($names)",
+                    (listOf(source) + chunk).toTypedArray()).use { found ->
+                    while (found.moveToNext()) hashes.remove(found.getString(0))
+                }
+            }
+            if (hashes.isEmpty()) continue
+            val latest = hashes.maxOf { stampTime(stamps.optJSONObject(it)?.optJSONObject("read")?.optString("hlc").orEmpty()) }
+            val matches = mutableListOf<Pair<String, JSONObject>>()
+            db.query("""SELECT articleId FROM phone_articles a WHERE rssSourceUrl=? AND deleted=0
+                AND readingPositionChangedAt<?
+                AND NOT EXISTS(SELECT 1 FROM imported_book_chapters c WHERE c.articleId=a.articleId)""",
+                arrayOf<Any>(source, latest)).use { rows ->
+                while (rows.moveToNext()) {
+                    val id = rows.getString(0)
+                    if (stamps.has(id)) continue
+                    val hash = v3Cid(id.toByteArray(Charsets.UTF_8))
+                    if (hash !in hashes) continue
+                    val stamp = stamps.optJSONObject(hash)?.optJSONObject("read") ?: continue
+                    matches.add(id to stamp)
+                }
+            }
+            for ((id, stamp) in matches) {
+                val at = stampTime(stamp.getString("hlc"))
+                db.execSQL("""UPDATE phone_articles SET isRead=?,readingPositionChangedAt=?
+                    WHERE articleId=? AND rssSourceUrl=? AND readingPositionChangedAt<?""",
+                    arrayOf<Any>(stamp.getInt("v"), at, id, source, at))
+            }
         }
     }
 
@@ -617,7 +762,8 @@ internal class SyncV3RoomModel(
         val floorClock = stampTime(value.optString("readCursorHlc"))
         if (!entity.deleted && floor > 0) {
             db.execSQL("""UPDATE phone_articles SET isRead=1,readingPositionChangedAt=?
-                WHERE rssSourceUrl=? AND COALESCE(NULLIF(importedAt,0), updatedAt)<=?
+                WHERE rssSourceUrl=? AND COALESCE(NULLIF(importedAt,0), updatedAt)>0
+                AND COALESCE(NULLIF(importedAt,0), updatedAt)<=?
                 AND readingPositionChangedAt<?""", arrayOf<Any?>(floorClock, source, floor, floorClock))
         }
         val stamps = value.optJSONObject("itemStamps") ?: return

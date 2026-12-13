@@ -5,6 +5,8 @@ import androidx.test.core.app.ApplicationProvider
 import com.lightningstudio.watchrss.phone.data.book.ImportedBookStore
 import com.lightningstudio.watchrss.phone.data.book.BookEntity
 import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
+import com.lightningstudio.watchrss.phone.data.note.NoteAssetFiles
+import com.lightningstudio.watchrss.phone.syncv2.SyncV2Signing
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2BodyCodec
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneApply
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct
@@ -84,62 +86,143 @@ class SyncV3PhoneRecoveryTest {
             JSONObject().put("bookId", id).put("chapterIndex", 1).put("stateJson", reading.toString()))
     }
 
-    @Test fun fencedMigrationSkipsShellBookAndItsProgressPreservingRoomAndSubsequentV3Rounds() = runBlocking {
-        val localBook = "c".repeat(64)
-        val carrierHash = "d".repeat(64)
-        writeBook(book, available = false)
-        db.execSQL("UPDATE imported_books SET packageSha256=? WHERE bookId=?", arrayOf(carrierHash, book))
-        writeBookReading(book)
-        writeBook(localBook, available = true)
-        writeBook(missingBook, available = false)
-        writeBookReading(missingBook)
-        writeNote("![Missing](assets/missing.png)\nKeep markdown body")
-        writer.upsert("note_folders", listOf("folderId"), JSONObject().put("folderId", "folder").put("name", "Folder"))
-
-        val diagnostics = mutableListOf<String>()
+    @Test fun unsupportedChapterStateDoesNotSpendAttemptsOrRemoveEdits() = runBlocking {
+        writeBook(book, true)
+        val source = JSONObject().put("watchLaterSaved", true).put("readingPositionBytes", 89).toString()
+        writer.upsert("imported_book_reading", listOf("bookId", "chapterIndex"),
+            JSONObject().put("bookId", book).put("chapterIndex", 1).put("stateJson", source))
         val server = Server()
-        val head = SyncV2PhoneProduct.V3FenceHead(
-            mapOf(book to SyncV2BodyCodec.MigrationCarrier(legacy, carrierHash, 321)),
-            emptyMap(), emptyList()
-        )
-        val outcome = runtime(server, diagnostics::add).use {
+        repeat(7) {
+            runtime(server).use { phone ->
+                val outcome = phone.migration(status(), SyncV3Migration.Admission(true, true, true, true, 100)) {
+                    error("fence must never be requested")
+                }
+                assertEquals("defer", outcome.status)
+            }
+        }
+        assertEquals(0, server.begins)
+        assertEquals(0, server.aborts)
+        assertEquals(source, db.v3Rows("SELECT stateJson FROM imported_book_reading").single().getString("stateJson"))
+        writeBookReading(book)
+        org.junit.Assert.assertNull(SyncV3MigrationPreflight.localBlocker(db))
+    }
+
+    private suspend fun expectRetry(head: SyncV2PhoneProduct.V3FenceHead) {
+        val server = Server()
+        val outcome = runtime(server).use {
             it.migration(status(), SyncV3Migration.Admission(true, true, true, true, 100)) { head }
         }
+        assertEquals("retry", outcome.status)
+        assertTrue(server.ops.isEmpty())
+        assertEquals(1, server.aborts)
+    }
 
-        assertEquals("active", outcome.status)
-        val importedKeys = server.ops.map { it.getString("entityType") to it.getString("entityId") }.toSet()
-        assertEquals(
-            setOf("book" to book, "book_progress" to book, "book" to localBook, "folder" to "folder", "note" to "note"),
-            importedKeys
-        )
-        val notePayload = codec.open(server.ops.single { it.getString("entityType") == "note" && it.getString("entityId") == "note" })
-        assertEquals(0, notePayload.getJSONArray("attachments").length())
-        assertTrue(server.ops.none { it.getString("entityId") == missingBook })
-        assertTrue(diagnostics.contains("sync_v3_migration_skipped_missing_book:books=1:progress=1"))
-        assertTrue(diagnostics.contains("sync_v3_missing_note_attachment_skipped:count=1"))
-        assertTrue(diagnostics.none { it.contains("Local title") || it.contains("missing.png") })
-        assertEquals(3, db.v3Rows("SELECT bookId FROM imported_books").size)
-        assertEquals(2, db.v3Rows("SELECT bookId FROM imported_book_reading").size)
+    @Test fun missingBookOrWrongCarrierCannotActivateWithoutBookAndProgress() = runBlocking {
+        writeBook(book, false)
+        writeBookReading(book)
+        expectRetry(SyncV2PhoneProduct.V3FenceHead(emptyMap(), emptyMap(), emptyList()))
+        expectRetry(SyncV2PhoneProduct.V3FenceHead(
+            mapOf(book to SyncV2BodyCodec.MigrationCarrier(legacy, "d".repeat(64), 321)),
+            emptyMap(), emptyList()))
+        assertEquals(1, db.v3Rows("SELECT bookId FROM imported_books").size)
+        assertEquals(1, db.v3Rows("SELECT bookId FROM imported_book_reading").size)
+    }
 
-        val opCountAfterMigration = server.ops.size
-        runtime(server, diagnostics::add).use { assertTrue(it.round(status())) }
-        assertEquals(opCountAfterMigration, server.ops.size)
+    @Test fun missingNoteAttachmentCannotActivateAsPlainText() = runBlocking {
+        writeNote(markdown)
+        expectRetry(SyncV2PhoneProduct.V3FenceHead(emptyMap(), emptyMap(), emptyList()))
+        assertEquals(markdown, db.v3Rows("SELECT markdown FROM notes").single().getString("markdown"))
+    }
+
+    @Test fun sameLengthWrongAssetCannotSubstituteForRegisteredRevision() = runBlocking {
+        writeNote(markdown)
+        writer.upsert("note_assets", listOf("assetId"), JSONObject().put("assetId", "asset")
+            .put("storageKey", "photo.png").put("noteId", "note").put("mimeType", "image/png")
+            .put("displayName", "photo.png").put("createdAt", 100).put("deleted", false)
+            .put("sha256", v3Cid(byteArrayOf(1, 2, 3))).put("byteCount", 3))
+        val wrong = byteArrayOf(3, 2, 1)
+        val head = SyncV2PhoneProduct.V3FenceHead(emptyMap(), emptyMap(), emptyList(),
+            mapOf("photo.png" to SyncV2BodyCodec.MigrationCarrier(legacy, v3Cid(wrong), 3)))
+        expectRetry(head)
+        File(scratch.root, "notes/assets/photo.png").apply { parentFile!!.mkdirs(); writeBytes(wrong) }
+        expectRetry(head)
+        assertArrayEquals(wrong, File(scratch.root, "notes/assets/photo.png").readBytes())
+    }
+
+    @Test fun oldInlineLinksAndHtmlAssetsRemainInScope() {
+        assertEquals(setOf("a.pdf", "b.png", "c.jpg"),
+            syncV3AssetKeys("""[file](assets/a.pdf) <img src="assets/b.png"> ![](assets/c.jpg)"""))
+    }
+
+    @Test fun restoredFileRetriesSameTokenAndProgressAfterRestartExactlyOnce() = runBlocking {
+        writeBook(book, true)
+        val file = File(books, "$book.jsonl")
+        val original = file.readBytes()
+        assertTrue(file.delete())
+        writeBookReading(book)
+        val server = Server()
+        runtime(server).use {
+            assertTrue(it.round(status()))
+            assertEquals(SyncV3PendingReason.MISSING_BODY, it.pendingReason)
+        }
+        assertTrue(server.ops.isEmpty())
+        assertTrue(db.v3Rows("SELECT droppedToken FROM syncv3_rebase WHERE droppedToken IS NOT NULL").isNotEmpty())
+        assertEquals(setOf("book", "book_progress"), store.pending().map { it.entity.key.type }.toSet())
+        file.writeBytes(original)
+        repeat(2) { runtime(server).use { assertTrue(it.round(status())) } }
+        assertEquals(listOf("book", "book_progress"), server.ops.map { it.getString("entityType") })
         assertTrue(store.pending().isEmpty())
-        val diagnosticCountAfterFirstRound = diagnostics.size
+    }
 
-        runtime(server, diagnostics::add).use { assertTrue(it.round(status())) }
-        assertEquals(opCountAfterMigration, server.ops.size)
-        assertEquals(diagnosticCountAfterFirstRound, diagnostics.size)
-        assertEquals(3, db.v3Rows("SELECT bookId FROM imported_books").size)
-        assertEquals(2, db.v3Rows("SELECT bookId FROM imported_book_reading").size)
+    @Test fun previouslyAcknowledgedMarkdownRepairsMissingLocatorEvenWhenBodyIsUnchanged() = runBlocking {
+        val hash = v3Cid(markdown.toByteArray())
+        store.rememberNote(hash, markdown)
+        val server = Server()
+        val raw = markdown.toByteArray()
+        val content = SyncV3BlobPacker.pack(SyncV3BlobCodec(keys), SyncV3BlobKind.NOTE_BODY, 1,
+            java.security.MessageDigest.getInstance("SHA-256").digest(raw), raw.size.toLong(), 4,
+            { _, _ -> raw }, { cid, bytes -> server.blobBytes[cid] = bytes })
+        val note = SyncV3Entity(SyncV3EntityKey("note", "note"), "1", hlc, JSONObject()
+            .put("noteId", "note").put("contentSha256", hash).put("contentBytes", markdown.toByteArray().size)
+            .put("contentCid", content.cid).put("attachments", JSONArray()))
+        store.adopt(library, "1", listOf(note), union = false)
+        runtime(server).use { assertTrue(it.round(status())) }
+        assertTrue(server.ops.isEmpty())
+        assertTrue(store.pending().any { it.entity.key.id == "note" })
+        File(scratch.root, "notes/assets/photo.png").apply { parentFile!!.mkdirs(); writeBytes(byteArrayOf(1, 2, 3)) }
+        repeat(2) { runtime(server).use { assertTrue(it.round(status())) } }
+        val uploaded = codec.open(server.ops.single())
+        assertEquals(hash, uploaded.getString("contentSha256"))
+        assertFalse(uploaded.getJSONArray("attachments").getJSONObject(0).isNull("manifestCid"))
+        assertTrue(store.pending().isEmpty())
     }
 
     @Test fun fencedMigrationUploadsLocalBookAndLinksMissingAttachmentToOldCarrier() = runBlocking {
         writeBook(book, available = true)
         writeNote(markdown)
         val server = Server()
+        val raw = ByteArray(123) { it.toByte() }
+        val scope = JSONObject().put("repoId", "ab".repeat(16)).put("libraryEpoch", "1").put("contentGeneration", "1")
+        val anchor = JSONObject().put("commitOid", "commit:sha256:" + "aa".repeat(32))
+            .put("revision", "1").put("rollbackGeneration", "0")
+        val entity = "cc".repeat(32)
+        writer.upsert("note_assets", listOf("assetId"), JSONObject().put("assetId", "v2-placeholder")
+            .put("noteId", "note").put("storageKey", "photo.png").put("mimeType", "image/png")
+            .put("displayName", "photo.png").put("createdAt", 100).put("deleted", false)
+            .put("sha256", "syncv2:$entity").put("byteCount", 0))
+        val binding = SyncV2BodyCodec.Binding("asset", "photo.png", entity, SyncV2BodyCodec.revision("asset", entity, v3Cid(raw)))
+        val prepared = SyncV2Signing.fromPrivate(ByteArray(32) { 1 }, "bb".repeat(16), "ee".repeat(16)).use {
+            SyncV2BodyCodec.prepare(scope, anchor, binding, ByteArray(32), 1, it, raw)
+        }
+        val body = prepared.descriptor.getJSONObject("body")
+        val carrier = body.getString("carrierId")
+        val descriptor = JSONObject()
+        for (field in listOf("carrierId", "manifest", "chunks", "sourceSnapshotId", "keyVersion")) {
+            descriptor.put(field, body.get(field))
+        }
+        server.descriptors[carrier] = descriptor
         val head = SyncV2PhoneProduct.V3FenceHead(emptyMap(), emptyMap(), emptyList(),
-            mapOf("photo.png" to SyncV2BodyCodec.MigrationCarrier(legacy, "c".repeat(64), 123)))
+            mapOf("photo.png" to SyncV2BodyCodec.MigrationCarrier(carrier, v3Cid(raw), 123)))
         val outcome = runtime(server).use {
             it.migration(status(), SyncV3Migration.Admission(true, true, true, true, 100)) { head }
         }
@@ -155,14 +238,38 @@ class SyncV3PhoneRecoveryTest {
         assertTrue(setOf(bodyCid, catalogCid).all { it in server.blobs })
         assertEquals(4, bookOp.getJSONArray("referencedCids").length())
         val noteOp = server.ops.single { it.getString("entityId") == "note" }
-        assertEquals(listOf(legacy), noteOp.getJSONArray("legacyCarrierIds").strings())
+        assertEquals(listOf(carrier), noteOp.getJSONArray("legacyCarrierIds").strings())
         val attachment = codec.open(noteOp).getJSONArray("attachments").getJSONObject(0)
         assertTrue(attachment.isNull("manifestCid"))
-        assertEquals(legacy, attachment.getString("legacyCarrierId"))
+        assertEquals(carrier, attachment.getString("legacyCarrierId"))
         assertEquals(123, attachment.getInt("bytes"))
+        server.blobBytes.putAll(prepared.objects)
+        assertTrue(runCatching {
+            SyncV2BodyCodec.migratedAsset(descriptor, carrier, "other.png", ByteArray(32)) { sha, _ -> prepared.objects.getValue(sha) }
+        }.isFailure)
+        assertTrue(runCatching {
+            SyncV2BodyCodec.migratedAsset(descriptor, carrier, "photo.png", ByteArray(32)) { sha, _ ->
+                prepared.objects.getValue(sha).clone().also { it[0] = 0 }
+            }
+        }.isFailure)
+        // An old client already acknowledged this note without installing its V2 attachment.
+        val note = SyncV3Entity(SyncV3EntityKey("note", "note"), "1", hlc, codec.open(noteOp))
+        store.rememberNote(v3Cid(markdown.toByteArray()), markdown)
+        store.adopt(library, "1", listOf(note), union = false)
+        db.execSQL("DELETE FROM syncv3_pending_body")
+        db.execSQL("UPDATE syncv3_meta SET legacyAssetsQueued=0")
+        runtime(server).use {
+            assertTrue(store.isNotePendingHydration("note"))
+            assertTrue(it.hydrateNote(library, "note"))
+        }
+        assertArrayEquals(raw, NoteAssetFiles.current(db, scratch.root, "photo.png").readBytes())
+        assertEquals(v3Cid(raw), db.v3Rows("SELECT sha256 FROM note_assets WHERE assetId='v2-placeholder'")
+            .single().getString("sha256"))
+        runtime(server).use { assertFalse(it.hydrateNote(library, "note")) }
+        assertFalse(store.isNotePendingHydration("note"))
     }
 
-    @Test fun replacedLibraryRebuildsAvailableBodyAndDropsMissingIntentsWithoutDeletingMetadata() = runBlocking {
+    @Test fun replacedLibraryRebuildsAvailableBodyAndRetainsMissingIntents() = runBlocking {
         val hash = v3Cid(markdown.toByteArray())
         store.rememberNote(hash, markdown)
         fun oldBook(id: String) = SyncV3Entity(SyncV3EntityKey("book", id), "1", hlc,
@@ -183,22 +290,25 @@ class SyncV3PhoneRecoveryTest {
         assertEquals(setOf(book, "folder"), server.ops.map { it.getString("entityId") }.toSet())
         assertTrue(server.ops.all { it.getJSONArray("legacyCarrierIds").length() == 0 })
         assertTrue(codec.open(server.ops.single { it.getString("entityId") == book }).has("bodyManifestCid"))
-        assertEquals(setOf("sync_v3_rebase_dropped:book:client_blob_unavailable",
-            "sync_v3_rebase_dropped:note:client_blob_unavailable"), diagnostics.toSet())
+        assertEquals(setOf("sync_v3_missing_body_pending:book:client_blob_unavailable",
+            "sync_v3_missing_body_pending:note:client_blob_unavailable"), diagnostics.toSet())
         assertEquals("$markdown\nLocal edit", db.v3Rows("SELECT markdown FROM notes WHERE noteId='note'").single().getString("markdown"))
         assertEquals(2, db.v3Rows("SELECT bookId FROM imported_books").size)
-        assertTrue(store.pending().isEmpty())
+        assertEquals(setOf(missingBook, "note"), store.pending().map { it.entity.key.id }.toSet())
 
-        // The drop survives a new runtime and only suppresses this captured edit.
+        // A retry without the file keeps both edits and avoids duplicate diagnostics.
         runtime(server, diagnostics::add).use { assertTrue(it.round(status())) }
         assertEquals(2, diagnostics.size)
         writeNote("New edit without the missing attachment")
         runtime(server, diagnostics::add).use { assertTrue(it.round(status())) }
         assertEquals("note", server.ops.last().getString("entityId"))
-        assertTrue(store.pending().isEmpty())
+        assertEquals(listOf(missingBook), store.pending().map { it.entity.key.id })
     }
 
     private inner class Server {
+        var begins = 0
+        var aborts = 0
+        val descriptors = mutableMapOf<String, JSONObject>()
         val blobBytes = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
         val blobs get() = blobBytes.keys
         val ops = mutableListOf<JSONObject>()
@@ -209,8 +319,8 @@ class SyncV3PhoneRecoveryTest {
                 checkNotNull(request.body).writeTo(buffer)
                 JSONObject(buffer.readUtf8())
             }
-            if (path.startsWith("blobs/") && request.method in setOf("HEAD", "GET")) {
-                val cid = path.substringAfter('/')
+            if ((path.startsWith("blobs/") || path.contains("/objects/")) && request.method in setOf("HEAD", "GET")) {
+                val cid = path.substringAfterLast('/')
                 val bytes = checkNotNull(blobBytes[cid]) { "missing blob $cid" }
                 val range = request.header("Range")?.removePrefix("bytes=")?.split('-')?.map(String::toInt)
                 val slice = if (range == null) bytes else bytes.copyOfRange(range[0], range[1] + 1)
@@ -222,7 +332,9 @@ class SyncV3PhoneRecoveryTest {
                     .body((if (request.method == "HEAD") ByteArray(0) else slice).toResponseBody()).build()
             }
             val reply = when {
-                path == "migration/begin" -> JSONObject().put("status", "granted").put("libraryId", library).put("state", "precopy")
+                path == "migration/abort" -> { aborts++; JSONObject() }
+                path.startsWith("legacy/carriers/") -> descriptors.getValue(path.substringAfterLast('/'))
+                path == "migration/begin" -> JSONObject().also { begins++ }.put("status", "granted").put("libraryId", library).put("state", "precopy")
                 path == "status" -> status().put("serverTimeMs", System.currentTimeMillis()).put("migrationState", "migrating").put("activeKeyVersion", 3)
                 path == "migration/fence" -> JSONObject().put("libraryId", library)
                     .put("fenceDeadlineMs", System.currentTimeMillis() + 120_000)

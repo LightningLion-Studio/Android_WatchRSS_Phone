@@ -281,6 +281,15 @@ class SyncV3ChaosReliabilityTest {
 
     @Test
     fun p2_hydrateIncomingNoteSkipsDownloadingExistingLocalAttachment() = runBlocking {
+        verifyLocalAttachment(corrupt = false)
+    }
+
+    @Test
+    fun p2_wrongBytesAtTheExpectedDigestAreRepairedWithoutOverwritingTheFile() = runBlocking {
+        verifyLocalAttachment(corrupt = true)
+    }
+
+    private suspend fun verifyLocalAttachment(corrupt: Boolean) {
         val roundsDir = scratch.newFolder("rounds")
         val filesDir = scratch.newFolder("files")
         val blobCodec = SyncV3BlobCodec(keys())
@@ -292,7 +301,7 @@ class SyncV3ChaosReliabilityTest {
         // Pre-install the attachment on disk & publish its reference in NoteAssetFiles
         NoteAssetFiles.ensureCandidateDirectory(filesDir)
         val originalFile = NoteAssetFiles.candidate(filesDir, attachmentSha)
-        originalFile.writeBytes(attachmentBytes)
+        originalFile.writeBytes(if (corrupt) ByteArray(attachmentBytes.size) else attachmentBytes)
         room.runInTransaction {
             NoteAssetFiles.publish(
                 room.openHelper.writableDatabase,
@@ -301,7 +310,7 @@ class SyncV3ChaosReliabilityTest {
             )
         }
 
-        // Pack a note body blob (so note body downloads normally), while attachment blob is NOT served
+        // The note body always comes from the server.
         val blobs = mutableMapOf<String, ByteArray>()
         val markdown = "Edited remote text\n\n![](assets/$assetKey)"
         val bodyBytes = markdown.toByteArray(Charsets.UTF_8)
@@ -316,7 +325,15 @@ class SyncV3ChaosReliabilityTest {
             { idx, len -> bodyBytes.copyOfRange(idx * V3_BLOCK, idx * V3_BLOCK + len) },
             { cid, wire -> blobs[cid] = wire }
         ).cid
-        val fakeAttachmentManifestCid = "e".repeat(64)
+        // Matching length is insufficient. Only a corrupt local candidate needs the segments.
+        val attachmentBlobs = mutableMapOf<String, ByteArray>()
+        val attachmentManifestCid = SyncV3BlobPacker.pack(
+            blobCodec, SyncV3BlobKind.ATTACHMENT, 1L, SyncV2Codec.sha(attachmentBytes),
+            attachmentBytes.size.toLong(), 4, { _, _ -> attachmentBytes },
+            { cid, wire -> attachmentBlobs[cid] = wire }
+        ).cid
+        blobs[attachmentManifestCid] = attachmentBlobs.getValue(attachmentManifestCid)
+        if (corrupt) blobs.putAll(attachmentBlobs)
 
         val codec = SyncV3OpCodec(keys())
         val notePayload = JSONObject()
@@ -340,7 +357,7 @@ class SyncV3ChaosReliabilityTest {
                         .put("mime", "image/png")
                         .put("originalFilename", assetKey)
                         .put("bytes", attachmentBytes.size)
-                        .put("manifestCid", fakeAttachmentManifestCid)
+                        .put("manifestCid", attachmentManifestCid)
                         .put("legacyCarrierId", JSONObject.NULL)
                 )
             )
@@ -368,7 +385,7 @@ class SyncV3ChaosReliabilityTest {
                 req.path.startsWith("blobs/") -> {
                     val cid = req.path.removePrefix("blobs/")
                     downloadedCids.add(cid)
-                    if (cid == fakeAttachmentManifestCid) {
+                    if (!corrupt && cid in attachmentBlobs && cid != attachmentManifestCid) {
                         error("Attachment already exists locally and must NOT be downloaded!")
                     }
                     bytesResponse(req, cid, requireNotNull(blobs[cid]))
@@ -398,8 +415,12 @@ class SyncV3ChaosReliabilityTest {
             assertTrue(runtime.round(status))
         }
 
-        // Body was hydrated, and attachment manifest was NEVER fetched over the network!
-        assertFalse(fakeAttachmentManifestCid in downloadedCids)
+        assertTrue(attachmentManifestCid in downloadedCids)
+        assertEquals(corrupt, downloadedCids.any { it in attachmentBlobs && it != attachmentManifestCid })
+        val db = room.openHelper.readableDatabase
+        assertFalse("note-remote-edit" in pendingSyncV3NoteIds(db))
+        assertTrue(attachmentBytes.contentEquals(NoteAssetFiles.current(db, filesDir, assetKey).readBytes()))
+        if (corrupt) assertTrue(ByteArray(attachmentBytes.size).contentEquals(originalFile.readBytes()))
         assertEquals(markdown, room.noteDao().note("note-remote-edit")?.markdown)
     }
 

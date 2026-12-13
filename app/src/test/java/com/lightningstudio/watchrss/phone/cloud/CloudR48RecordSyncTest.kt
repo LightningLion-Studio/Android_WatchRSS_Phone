@@ -15,7 +15,7 @@ import org.robolectric.annotation.Config
 import java.util.Base64
 
 @RunWith(RobolectricTestRunner::class)
-@Config(manifest=Config.NONE,sdk=[35])
+@Config(application = android.app.Application::class, manifest=Config.NONE,sdk=[35])
 class CloudR48RecordSyncTest {
     private val context=RuntimeEnvironment.getApplication()
     private val key=ByteArray(32){it.toByte()}

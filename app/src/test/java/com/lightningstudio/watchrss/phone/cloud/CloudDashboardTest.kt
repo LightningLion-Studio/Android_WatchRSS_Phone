@@ -6,6 +6,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CloudDashboardTest {
+    @Test fun v3PartialSyncPreservesReasonAndNeverOffersRedundantAuthorization() {
+        for (reason in com.lightningstudio.watchrss.phone.syncv3.SyncV3PendingReason.values()) {
+            val ui = cloudDashboardPresentation(true, true, false, CloudSyncPhase.IDLE, member,
+                syncMessage = reason.message, syncReason = reason.code)
+            assertEquals("同步未完成", ui.status)
+            assertEquals(reason.message, ui.detail)
+            assertNotEquals("授权此手机", ui.actionLabel)
+        }
+    }
+
     @Test fun legacyRecordFailureAndTimeoutEndLoading() = runTest {
         assertEquals(LegacyCloudRecordStatus.UNAVAILABLE,
             readLegacyCloudRecordStatus { throw CloudHttpException(426, "fixture") })

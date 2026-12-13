@@ -1,9 +1,9 @@
 package com.lightningstudio.watchrss.phone.syncv3
 
 import com.lightningstudio.watchrss.phone.BuildConfig
-import com.lightningstudio.watchrss.phone.connection.bluetooth.NoteAssetSyncPayload
 import com.lightningstudio.watchrss.phone.connection.bluetooth.NoteSyncPayload
 import com.lightningstudio.watchrss.phone.data.book.ImportedBookStore
+import com.lightningstudio.watchrss.phone.data.book.BookPackageFiles
 import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
 import com.lightningstudio.watchrss.phone.data.note.NoteAssetFiles
@@ -11,6 +11,7 @@ import com.lightningstudio.watchrss.phone.offline.OfflineItemKey
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2Codec
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2BodyCodec
+import com.lightningstudio.watchrss.phone.syncv2.SyncV2NoteAssetNames
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -35,7 +36,8 @@ internal class SyncV3PhoneRuntime(
     private val diagnostic: (String) -> Unit = {},
     appVersion: String = BuildConfig.VERSION_NAME,
     private val canContinue: () -> Boolean = { true },
-    private val uploadProgress: SyncV3UploadProgressTracker? = null
+    private val uploadProgress: SyncV3UploadProgressTracker? = null,
+    private val verifiedFirstKeyVersion: Int? = 1
 ) : AutoCloseable {
     init { check(scratch.isDirectory || scratch.mkdirs() || scratch.isDirectory) }
     private val spool = java.nio.file.Files.createTempDirectory(scratch.toPath(), "round-").toFile().also {
@@ -112,9 +114,12 @@ internal class SyncV3PhoneRuntime(
     private fun stage(cid: String, bytes: ByteArray) { File(spool, cid).writeBytes(bytes) }
 
     suspend fun round(status: JSONObject): Boolean {
+        keys.selectNaturalIdVersion(status, verifiedFirstKeyVersion)
         books?.ensureRegistered()
         return engine.round(status)
     }
+
+    val pendingReason get() = engine.pendingReason
 
     fun hasRepack() = store.entities().any { it.key.type == "book" && !it.deleted &&
         it.payload.optJSONObject("legacyBody") != null && it.payload.isNull("bodyManifestCid") }
@@ -124,9 +129,31 @@ internal class SyncV3PhoneRuntime(
         admission: SyncV3Migration.Admission,
         follow: suspend (JSONObject) -> SyncV2PhoneProduct.V3FenceHead
     ): SyncV3Migration.Outcome {
+        if (!admission.canDrive) return SyncV3Migration.Outcome("defer")
+        // Existing TXT imports, including single-page CLI files, use the same
+        // content-derived book and progress identities as an ordinary V3 round.
+        check()
+        keys.selectNaturalIdVersion(status, verifiedFirstKeyVersion)
+        fun blocked(): Boolean {
+            val reason = SyncV3MigrationPreflight.localBlocker(database.openHelper.readableDatabase) ?: return false
+            diagnostic("sync_v3_migration_deferred:code=$reason")
+            return true
+        }
+        if (blocked()) return SyncV3Migration.Outcome("defer")
+        books?.ensureRegistered(forceScan = true)
+        if (blocked()) return SyncV3Migration.Outcome("defer")
+        if (database.phoneArticleDao().unregisteredBookMetadata().any {
+                !it.deleted && ImportedContentIds.isImportedTextArticleUrl(it.url)
+            }) {
+            diagnostic("sync_v3_migration_deferred:code=client_migration_missing_import")
+            return SyncV3Migration.Outcome("defer")
+        }
         http.observeStatus(status)
         var library: String? = status.stringOrNull("libraryId")
         return SyncV3Migration(http, engine, codec, object : SyncV3Migration.Input {
+            private var manifest: SyncV3SourceManifest? = null
+            override fun sourceManifest() = manifest
+
             override suspend fun preCopy(library: String) {
                 check()
                 // No bookshelf media uploads during the v2 control-plane cutover.
@@ -138,29 +165,17 @@ internal class SyncV3PhoneRuntime(
                 library = frozenLibrary
                 val head = follow(fence)
                 check()
-                val skippedBooks = mutableSetOf<String>()
-                var skippedProgress = 0
+                val inventory = head.source.withLocal(database)
+                val inputs = store.migrationIntents(head)
+                manifest = inventory.withChannels(inputs)
                 val projected = buildList {
-                    for (intent in store.migrationIntents(head).sortedBy { it.entity.key.order }) {
+                    for (intent in inputs.sortedBy { it.entity.key.order }) {
                         val entity = intent.entity
-                        if (entity.key.type == "book_progress" && entity.key.id in skippedBooks) {
-                            skippedProgress++
-                            continue
-                        }
                         val carrier = head.books[entity.key.id]
                         val prepared = if (entity.key.type == "book" && !entity.deleted) {
                             val sourceHash = entity.payload.stringOrNull("sourceHash")
                             if (carrier != null && (sourceHash == null || sourceHash == carrier.sha256)) {
                                 bindLegacyCarrier(intent, carrier)
-                            } else if (entity.payload.isNull("legacyBody") && entity.payload.isNull("bodyManifestCid") &&
-                                books?.packageForSync(entity.key.id) == null
-                            ) {
-                                if (carrier != null) {
-                                    bindLegacyCarrier(intent, carrier)
-                                } else {
-                                    skippedBooks.add(entity.key.id)
-                                    continue
-                                }
                             } else {
                                 prepareOutgoing(frozenLibrary, version, intent, head.assets)
                             }
@@ -175,9 +190,6 @@ internal class SyncV3PhoneRuntime(
                         }
                         add(prepared)
                     }
-                }
-                if (skippedBooks.isNotEmpty()) {
-                    diagnostic("sync_v3_migration_skipped_missing_book:books=${skippedBooks.size}:progress=$skippedProgress")
                 }
                 return projected
             }
@@ -202,10 +214,6 @@ internal class SyncV3PhoneRuntime(
         library: String, version: Long, intent: SyncV3Intent,
         assets: Map<String, SyncV2BodyCodec.MigrationCarrier>
     ): SyncV3Intent {
-        fun missingBody(): Nothing {
-            if (intent.rebasing) throw SyncV3MissingLocalBody()
-            throw SyncV3Error("client_blob_unavailable")
-        }
         check()
         val row = intent.entity
         val id = row.key.id
@@ -230,69 +238,74 @@ internal class SyncV3PhoneRuntime(
                 .put("bodyManifestCid", packed.body.cid).put("catalogCid", packed.catalog.cid)
         }
         if (row.key.type == "note") {
-            if (store.isNotePendingHydration(id)) {
+            if (intent.conflictMarkdown == null && store.isNotePendingHydration(id)) {
                 try {
                     hydrateNote(library, id)
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: SyncV3HttpError) {
                     if (error.code == "library_changed") throw error
-                    diagnostic("sync_v3_prepare_hydrate_deferred:$id:${error.code}")
+                    diagnostic("sync_v3_prepare_hydrate_deferred:${error.code}")
                 } catch (_: IOException) {
-                    diagnostic("sync_v3_prepare_hydrate_deferred:$id:io")
+                    diagnostic("sync_v3_prepare_hydrate_deferred:io")
                 } catch (_: SyncV3Error) {
-                    diagnostic("sync_v3_prepare_hydrate_deferred:$id:error")
+                    diagnostic("sync_v3_prepare_hydrate_deferred:error")
                 }
             }
-            val note = database.noteDao().note(id) ?: throw SyncV3Error("client_local_edit_changed")
-            val stillPendingPlaceholder = store.isNotePendingHydration(id) && NoteSyncPayload.isUnhydratedPlaceholder(note)
+            val note = if (intent.conflictMarkdown == null) {
+                database.noteDao().note(id) ?: throw SyncV3Error("client_local_edit_changed")
+            } else null
+            val stillPendingPlaceholder = note != null && store.isNotePendingHydration(id) &&
+                NoteSyncPayload.isUnhydratedPlaceholder(note)
             if (stillPendingPlaceholder) {
                 // Never treat an unhydrated placeholder note as a user-edited empty body.
                 // Preserve authenticated remote contentCid/bodyManifestCid, contentSha256, and attachments.
                 if (!store.isCurrent(intent)) throw SyncV3Error("client_local_edit_changed")
             } else {
-                val body = note.markdown.toByteArray(Charsets.UTF_8)
+                val text = intent.conflictMarkdown ?: requireNotNull(note).markdown
+                val body = text.toByteArray(Charsets.UTF_8)
                 val hash = v3Cid(body)
-                store.rememberNote(hash, note.markdown)
+                store.rememberNote(hash, text)
                 if (hash != payload.stringOrNull("contentSha256") || payload.isNull("contentCid")) {
                     payload.put("contentCid", pack(SyncV3BlobKind.NOTE_BODY, version, body, staged))
                 }
                 payload.put("contentSha256", hash).put("contentBytes", body.size)
-                    .put("excerpt", note.plainText.take(120))
+                    .put("excerpt", (note?.plainText ?: com.lightningstudio.watchrss.phone.data.note.MarkdownNoteCodec.toPlainText(text)).take(120))
                 val existing = payload.optJSONArray("attachments")?.objects().orEmpty().associateBy { it.optString("assetId") }
-                var skippedAttachments = 0
-                val attachments = NoteAssetSyncPayload.referencedStorageKeys(note.markdown).sorted().mapNotNull { key ->
+                val attachments = syncV3AssetKeys(text).sorted().map { key ->
                     existing[key]?.takeIf { !it.isNull("manifestCid") || !it.isNull("legacyCarrierId") } ?: run {
-                        val file = NoteAssetFiles.readable(database.openHelper.readableDatabase, files, key)
-                            ?.takeIf(File::isFile)
-                        val metadata = database.openHelper.readableDatabase.v3Rows(
-                            "SELECT mimeType,displayName FROM note_assets WHERE storageKey=? AND deleted=0 LIMIT 1", key
+                        val db = database.openHelper.readableDatabase
+                        val file = NoteAssetFiles.readable(db, files, key)?.takeIf(File::isFile)
+                        val source = SyncV2NoteAssetNames.metadataSource(db)
+                        val metadata = db.v3Rows(
+                            "SELECT mimeType,displayName,sha256,byteCount FROM $source WHERE storageKey=? AND deleted=0 LIMIT 1", key
                         ).firstOrNull() ?: existing[key]
+                        val selected = NoteAssetFiles.reference(db, key)
+                        fun matches(digest: String, size: Long): Boolean =
+                            (selected == null || selected.sha256 == digest && selected.bytes == size) &&
+                                metadata?.syncV3MatchesAsset(digest, size) != false
                         val attachment = JSONObject().put("assetId", key)
                             .put("mime", metadata?.stringOrNull("mimeType") ?: metadata?.stringOrNull("mime") ?: "application/octet-stream")
                             .put("originalFilename", metadata?.stringOrNull("displayName") ?: metadata?.stringOrNull("originalFilename") ?: key)
                         if (file == null) {
                             val carrier = assets[key]
-                            if (carrier != null) {
+                            if (carrier != null && matches(carrier.sha256, carrier.bytes)) {
                                 attachment.put("bytes", carrier.bytes).put("manifestCid", JSONObject.NULL)
                                     .put("legacyCarrierId", carrier.id)
-                            } else if (intent.rebasing) {
-                                missingBody()
                             } else {
-                                skippedAttachments++
-                                null
+                                // Keep the entire edit pending, including the Markdown asset locator.
+                                throw SyncV3MissingLocalBody()
                             }
                         } else {
                             if (file.length() !in 1..MAX_NOTE_BLOB) throw SyncV3Error("client_state_limit")
                             val raw = file.readBytes()
+                            if (!matches(v3Cid(raw), raw.size.toLong()))
+                                throw SyncV3MissingLocalBody()
                             attachment.put("bytes", raw.size)
                                 .put("manifestCid", pack(SyncV3BlobKind.ATTACHMENT, version, raw, staged))
                                 .put("legacyCarrierId", JSONObject.NULL)
                         }
                     }
-                }
-                if (skippedAttachments > 0) {
-                    diagnostic("sync_v3_missing_note_attachment_skipped:count=$skippedAttachments")
                 }
                 payload.put("attachments", JSONArray(attachments))
                 if (!store.isCurrent(intent)) throw SyncV3Error("client_local_edit_changed")
@@ -319,7 +332,7 @@ internal class SyncV3PhoneRuntime(
         val entity = store.pendingHydrationNote(noteId) ?: return false
         if (!hydrateIncomingNote(library, entity)) return false
         store.applyHydratedNote(entity)
-        return true
+        return !store.isNotePendingHydration(noteId)
     }
 
     private suspend fun hydrateIncomingNote(library: String, row: SyncV3Entity): Boolean {
@@ -331,38 +344,44 @@ internal class SyncV3PhoneRuntime(
             val raw = readBlob(library, contentCid, SyncV3BlobKind.NOTE_BODY, payload.getLong("contentBytes"))
             if (v3Cid(raw) != hash) throw SyncV3Error("client_chunk_corrupt")
             store.rememberNote(hash, Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(raw)).toString())
+            // A temporarily unavailable attachment must not keep the verified text hidden.
+            // The pending row remains until all attachment locators have been verified.
+            if (payload.optJSONArray("attachments")?.objects().orEmpty().any { it.syncV3AttachmentLocator() != null } &&
+                store.isNotePendingHydration(row.key.id)) store.applyHydratedNote(row)
         }
         for (attachment in payload.optJSONArray("attachments")?.objects().orEmpty()) {
-            val cid = attachment.stringOrNull("manifestCid") ?: continue
-            if (store.hasAsset(cid)) continue
+            val locator = attachment.syncV3AttachmentLocator() ?: continue
+            if (store.hasAsset(locator)) continue
             val key = attachment.getString("assetId")
             require(NoteAssetFiles.isSafe(key))
             val expectedBytes = attachment.getLong("bytes")
-            val existingRef = NoteAssetFiles.selection(database.openHelper.readableDatabase, key)
-            if (existingRef != null && existingRef.revision.bytes == expectedBytes) {
-                val existingFile = NoteAssetFiles.candidate(files, existingRef)
-                if (existingFile.isFile && existingFile.length() == expectedBytes) {
-                    store.rememberAsset(cid, SyncV3RoomModel.DownloadedAsset(existingRef.revision))
-                    continue
+            if (expectedBytes !in 1L..MAX_NOTE_BLOB) throw SyncV3Error("client_state_limit")
+            val cid = attachment.stringOrNull("manifestCid")
+            val manifest = cid?.let { reader.manifest(library, it) }
+            if (manifest != null && (manifest.header.kind != SyncV3BlobKind.ATTACHMENT ||
+                    manifest.value.getLong("plainTotalBytes") != expectedBytes)) throw SyncV3Error("client_chunk_corrupt")
+            val legacy = if (manifest == null) readLegacyAttachment(attachment.getString("legacyCarrierId"), key) else null
+            val digest = legacy?.let { v3Cid(it) } ?: requireNotNull(manifest).value.getString("plainSha256")
+            val revision = BookPackageFiles.Revision(digest, expectedBytes)
+            val db = database.openHelper.readableDatabase
+            val selected = NoteAssetFiles.selection(db, key)
+            if (selected == null) {
+                val local = NoteAssetFiles.legacy(files, key)
+                if (local.isFile && BookPackageFiles.verify(local, revision) { check() } == null)
+                    throw SyncV3Error("client_local_edit_changed")
+            }
+            if (selected != null && selected.revision != revision || !db.syncV3MayPublishAsset(key, revision))
+                throw SyncV3Error("client_local_edit_changed")
+            var reference = selected ?: NoteAssetFiles.Reference(revision)
+            var original = NoteAssetFiles.candidate(files, reference)
+            if (legacy != null && legacy.size.toLong() != expectedBytes) throw SyncV3Error("client_chunk_corrupt")
+            if (BookPackageFiles.verify(original, revision) { check() } == null) {
+                if (original.exists()) {
+                    // Keep a corrupt prior candidate intact until the new digest is verified and published.
+                    reference = NoteAssetFiles.replacement(revision)
+                    original = NoteAssetFiles.candidate(files, reference)
                 }
-            }
-            val manifest = reader.manifest(library, cid)
-            if (manifest.header.kind != SyncV3BlobKind.ATTACHMENT || expectedBytes !in 0L..MAX_NOTE_BLOB ||
-                manifest.value.getLong("plainTotalBytes") != expectedBytes
-            ) {
-                throw SyncV3Error("client_chunk_corrupt")
-            }
-            val manifestDigest = manifest.value.getString("plainSha256")
-            val original = NoteAssetFiles.candidate(files, manifestDigest)
-            if (original.isFile && original.length() == expectedBytes) {
-                val revision = com.lightningstudio.watchrss.phone.data.book.BookPackageFiles.Revision(manifestDigest, expectedBytes)
-                store.rememberAsset(cid, SyncV3RoomModel.DownloadedAsset(revision))
-                continue
-            }
-            val raw = readBlobFromManifest(library, manifest, expectedBytes)
-            val digest = v3Cid(raw)
-            val revision = com.lightningstudio.watchrss.phone.data.book.BookPackageFiles.Revision(digest, raw.size.toLong())
-            if (!original.isFile) {
+                val raw = legacy ?: readBlobFromManifest(library, requireNotNull(manifest), expectedBytes)
                 val directory = NoteAssetFiles.ensureCandidateDirectory(files)
                 val temp = File.createTempFile("sync-v3-", ".part", directory)
                 try {
@@ -372,9 +391,35 @@ internal class SyncV3PhoneRuntime(
                     com.lightningstudio.watchrss.phone.data.local.syncDirectory(directory)
                 } finally { temp.delete() }
             }
-            store.rememberAsset(cid, SyncV3RoomModel.DownloadedAsset(revision))
+            if (BookPackageFiles.verify(original, revision) { check() } == null) throw SyncV3Error("client_chunk_corrupt")
+            store.rememberAsset(locator, SyncV3RoomModel.DownloadedAsset(reference))
         }
         return true
+    }
+
+    private suspend fun readLegacyAttachment(carrier: String, key: String): ByteArray {
+        val descriptor = http.legacy(carrier)
+        if (descriptor.getString("carrierId") != carrier) throw SyncV3Error("client_chunk_corrupt")
+        val root = roots[descriptor.getInt("keyVersion")] ?: throw SyncV3Error("client_key_unavailable")
+        if (descriptor.getJSONArray("chunks").length() > 512) throw SyncV3Error("client_state_limit")
+        val objects = SyncV2BodyCodec.objects(descriptor)
+        var total = 0L
+        val context = currentCoroutineContext()
+        for ((index, entry) in objects.withIndex()) {
+            context.ensureActive()
+            check()
+            val size = entry.getLong("sizeBytes")
+            val limit = if (index == 0) 1048576L else 16777216L
+            if (size !in 1L..limit || total + size > 67108864L) throw SyncV3Error("client_state_limit")
+            total += size
+            val sha = entry.getString("sha256")
+            if (localBlob(sha) == null) stage(sha, http.legacyObject(carrier, sha, size.toInt()))
+        }
+        return SyncV2BodyCodec.migratedAsset(descriptor, carrier, key, root) { sha, _ ->
+            context.ensureActive()
+            check()
+            localBlob(sha)?.readBytes() ?: throw SyncV3Error("client_blob_unavailable")
+        }
     }
 
     private suspend fun readBlob(library: String, cid: String, kind: SyncV3BlobKind, size: Long): ByteArray {

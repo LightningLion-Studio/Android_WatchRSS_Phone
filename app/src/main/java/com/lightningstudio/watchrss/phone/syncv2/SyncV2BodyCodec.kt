@@ -185,11 +185,50 @@ internal object SyncV2BodyCodec {
     }
     private fun base64(s:String,size:Int):ByteArray=Base64.getDecoder().decode(s).also{if(it.size!=size || Base64.getEncoder().encodeToString(it)!=s)SyncV2Codec.fail("invalid_encoding")}
     private fun gunzip(raw:ByteArray,max:Int):ByteArray=GZIPInputStream(raw.inputStream()).use{input->val out=ByteArrayOutputStream();val buf=ByteArray(8192);while(true){val n=input.read(buf);if(n<0)break;if(out.size().toLong()+n>max)SyncV2Codec.fail("object_too_large");out.write(buf,0,n)};out.toByteArray()}
+    /**
+     * V3 stores the old carrier ID inside the authenticated note. Its download
+     * descriptor has no V2 signing fields. Verify the bound manifest and each
+     * chunk before installing anything, including old snapshot ZIP entries.
+     */
+    fun migratedAsset(descriptor: JSONObject, carrier: String, asset: String, key: ByteArray,
+                      read: (String, Int) -> ByteArray): ByteArray {
+        val id = uuid(carrier)
+        val name = name("asset", asset)
+        if (descriptor.getString("carrierId") != carrier) SyncV2Codec.fail("source_identity_missing")
+        fun checked(sha: String, size: Int) = read(sha, size).also {
+            if (it.size != size || hash(it) != sha) SyncV2Codec.fail("hash_mismatch")
+        }
+        val ref = descriptor.getJSONObject("manifest")
+        val wire = checked(ref.getString("sha256"), ref.getInt("sizeBytes"))
+        if (!descriptor.isNull("sourceSnapshotId")) {
+            return readLegacy(descriptor, "asset", asset, key, wire, ::checked)
+        }
+        val plain = unseal(key, "watchrss/cloud/manifest/v2/$id", "watchrss-cloud-manifest-v2:$id", "WRSSCM3", wire)
+        val m = try { SyncV2Wire.parse(plain, 1048576, true) } finally { plain.fill(0) }
+        if (m.getInt("version") != 1 || m.getString("purpose") != PURPOSE ||
+            m.getString("kind") != "asset" || m.getString("logicalId") != asset)
+            SyncV2Codec.fail("source_identity_missing")
+        val items = m.getJSONArray("objects")
+        if (items.length() != 1 || items.getJSONObject(0).getString("name") != name)
+            SyncV2Codec.fail("source_identity_missing")
+        val raw = decodeObject(items.getJSONObject(0), descriptor, key, limit("asset"), ::checked)
+        val digest = hash(raw)
+        if (digest != m.getString("plaintextSha256") ||
+            revision("asset", m.getString("entityKey"), digest) != m.getString("bodyRevision"))
+            SyncV2Codec.fail("hash_mismatch")
+        return raw
+    }
+
     private fun openLegacy(b:JSONObject,binding:Binding,key:ByteArray,manifest:ByteArray,read:(String,Int)->ByteArray):ByteArray {
+        val body = readLegacy(b, binding.kind, binding.logicalId, key, manifest, read)
+        if(revision(binding.kind,binding.entityKey,hash(body))!=binding.bodyRevision)SyncV2Codec.fail("hash_mismatch")
+        return body
+    }
+    private fun readLegacy(b:JSONObject,kind:String,logicalId:String,key:ByteArray,manifest:ByteArray,read:(String,Int)->ByteArray):ByteArray {
         val codec=com.lightningstudio.watchrss.phone.cloud.CloudSnapshotCodec()
         val legacy=codec.decryptManifest(key,b.getString("sourceSnapshotId"),manifest)
         if(legacy.keyVersion.toLong()!=b.getLong("keyVersion"))SyncV2Codec.fail("key_unavailable")
-        val selected=legacy.objects.singleOrNull{it.name==if(binding.kind=="asset")"notes-assets.zip"else name(binding.kind,binding.logicalId)}?:SyncV2Codec.fail("source_identity_missing")
+        val selected=legacy.objects.singleOrNull{it.name==if(kind=="asset")"notes-assets.zip"else name(kind,logicalId)}?:SyncV2Codec.fail("source_identity_missing")
         // Validate legacy compatibility and key wrapping before discarding locator/business metadata.
         legacy.requireReadable()
         if(selected.access in setOf(com.lightningstudio.watchrss.phone.cloud.CloudFormatAccess.OPAQUE,com.lightningstudio.watchrss.phone.cloud.CloudFormatAccess.ISOLATED) || selected.entryRef!=null)SyncV2Codec.fail("unsupported_feature")
@@ -199,13 +238,12 @@ internal object SyncV2BodyCodec {
             for(field in listOf("name","encoding","originalBytes","encodedBytes","contentSha256"))if(old.has(field))body.put(field,old.get(field))
             body.put("chunks",JSONArray(selected.chunks.map{chunk->val c=chunk.toJson();JSONObject().also{out->
                 for(field in com.lightningstudio.watchrss.phone.cloud.CloudChunkDescriptor.fields)out.put(field,c.get(field))}}))
-            decodeObject(body,b,objectKey,if(binding.kind=="asset")32*1024*1024 else limit(binding.kind),read)
+            decodeObject(body,b,objectKey,if(kind=="asset")32*1024*1024 else limit(kind),read)
         }finally{if(objectKey!==key)objectKey.fill(0)}
-        val body=if(binding.kind=="book")raw else java.util.zip.ZipInputStream(raw.inputStream()).use{zip->var result:ByteArray?=null;val seen=hashSetOf<String>();var total=0L
-            while(true){val entry=zip.nextEntry?:break;if(!seen.add(entry.name)||seen.size>10000)SyncV2Codec.fail("invalid_schema");val keep=entry.name==name(binding.kind,binding.logicalId);val out=ByteArrayOutputStream();val buf=ByteArray(8192)
-                while(true){val n=zip.read(buf);if(n<0)break;total+=n;if(total>32*1024*1024 || keep&&out.size()+n>limit(binding.kind))SyncV2Codec.fail("object_too_large");if(keep)out.write(buf,0,n)}
+        val body=if(kind=="book")raw else java.util.zip.ZipInputStream(raw.inputStream()).use{zip->var result:ByteArray?=null;val seen=hashSetOf<String>();var total=0L
+            while(true){val entry=zip.nextEntry?:break;if(!seen.add(entry.name)||seen.size>10000)SyncV2Codec.fail("invalid_schema");val keep=entry.name==name(kind,logicalId);val out=ByteArrayOutputStream();val buf=ByteArray(8192)
+                while(true){val n=zip.read(buf);if(n<0)break;total+=n;if(total>32*1024*1024 || keep&&out.size()+n>limit(kind))SyncV2Codec.fail("object_too_large");if(keep)out.write(buf,0,n)}
                 if(keep)result=out.toByteArray();zip.closeEntry()};result?:SyncV2Codec.fail("source_identity_missing")}
-        if(revision(binding.kind,binding.entityKey,hash(body))!=binding.bodyRevision)SyncV2Codec.fail("hash_mismatch")
         return body
     }
 }

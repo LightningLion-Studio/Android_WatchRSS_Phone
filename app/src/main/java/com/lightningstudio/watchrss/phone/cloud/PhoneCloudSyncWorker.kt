@@ -23,7 +23,8 @@ class PhoneCloudSyncWorker(
         if (!container.accountRepository.hasUsableSession || !container.appAccessCoordinator.isAuthorized) return Result.success()
         return runCatching {
             val outcome = container.cloudSyncService.syncNow().outcome
-            if (outcome?.phase == CloudSyncPhase.BLOCKED || outcome?.errorCode in setOf("sync_timeout", "budget_paused")) {
+            if (outcome?.phase == CloudSyncPhase.BLOCKED || outcome?.errorCode in setOf("sync_timeout", "budget_paused",
+                    "sync_v3_local_edits", "sync_v3_hydration", "sync_v3_receipt")) {
                 if (runAttemptCount < 3) Result.retry() else Result.failure()
             } else {
                 Result.success()

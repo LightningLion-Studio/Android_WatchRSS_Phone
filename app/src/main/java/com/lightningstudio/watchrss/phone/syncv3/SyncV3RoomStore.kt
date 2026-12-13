@@ -1,6 +1,10 @@
 package com.lightningstudio.watchrss.phone.syncv3
 
 import android.database.Cursor
+import com.lightningstudio.watchrss.phone.connection.bluetooth.NoteAssetSyncPayload
+import com.lightningstudio.watchrss.phone.syncv2.SyncV2BodyRepository
+import com.lightningstudio.watchrss.phone.syncv2.SyncV2NoteAssetNames
+import com.lightningstudio.watchrss.phone.data.book.BookPackageFiles
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2Codec
@@ -14,7 +18,7 @@ internal class SyncV3RoomStore(
     private val room: PhoneCompanionDatabase,
     private val scope: String,
     keys: SyncV3Keys,
-    device: String,
+    private val device: String,
     private val check: () -> Unit,
     private val diagnostic: (String) -> Unit = {},
     private val nowMillis: () -> Long = System::currentTimeMillis,
@@ -57,9 +61,33 @@ internal class SyncV3RoomStore(
                 serverClockOffsetMs INTEGER NOT NULL DEFAULT 0, keyRingVersion INTEGER NOT NULL DEFAULT 0,
                 needsBootstrap INTEGER NOT NULL DEFAULT 0)""")
             ensureColumn("syncv3_meta", "needsBootstrap", "INTEGER NOT NULL DEFAULT 0")
+            // Existing cursors predate epochs and know the original seven types. Keep this default fixed.
+            ensureColumn("syncv3_meta", "schemaEpoch", "INTEGER NOT NULL DEFAULT 1")
             db.execSQL("""CREATE TABLE IF NOT EXISTS syncv3_pending_body (
                 scope TEXT NOT NULL, noteId TEXT NOT NULL, contentSha256 TEXT NOT NULL,
                 PRIMARY KEY(scope,noteId))""")
+            db.execSQL("""CREATE TABLE IF NOT EXISTS syncv3_asset_scan (
+                scope TEXT NOT NULL, noteId TEXT NOT NULL, revision TEXT NOT NULL,
+                PRIMARY KEY(scope,noteId))""")
+            ensureColumn("syncv3_meta", "legacyAssetsQueued", "INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("INSERT OR IGNORE INTO syncv3_meta(scope) VALUES(?)", arrayOf(scope))
+            if (db.query("SELECT legacyAssetsQueued FROM syncv3_meta WHERE scope=?", arrayOf(scope)).use {
+                    it.moveToFirst() && it.getInt(0) == 0
+                }) {
+                // Old readers advanced their cursor even when only a V2 attachment locator existed.
+                val rows = db.v3Rows("""SELECT id,payload FROM syncv3_entity WHERE scope=? AND type='note'
+                    AND deleted=0 AND instr(payload,'legacyCarrierId')>0""", scope)
+                for (row in rows) {
+                    val payload = JSONObject(row.getString("payload"))
+                    if (payload.optJSONArray("attachments")?.objects().orEmpty().any {
+                            it.isNull("manifestCid") && !it.isNull("legacyCarrierId")
+                        }) {
+                        db.execSQL("INSERT OR IGNORE INTO syncv3_pending_body VALUES(?,?,?)",
+                            arrayOf(scope, row.getString("id"), payload.getString("contentSha256")))
+                    }
+                }
+                db.execSQL("UPDATE syncv3_meta SET legacyAssetsQueued=1 WHERE scope=?", arrayOf(scope))
+            }
             db.execSQL("""CREATE TABLE IF NOT EXISTS syncv3_note_commit (
                 scope TEXT NOT NULL, library TEXT NOT NULL, noteId TEXT NOT NULL, opId TEXT NOT NULL,
                 baseVersion TEXT NOT NULL, contentHash TEXT NOT NULL, localToken TEXT NOT NULL,
@@ -272,7 +300,30 @@ internal class SyncV3RoomStore(
         }
     }
     fun migrationIntents(head: SyncV2PhoneProduct.V3FenceHead? = null): List<SyncV3Intent> =
-        transaction { model.capture(emptyMap(), fence = head) }
+        transaction {
+            includeLegacyNotes(model.capture(emptyMap(), fence = head), emptySet(), head?.frozenNoteCopies.orEmpty())
+        }
+
+    // Do not create user-visible rows until the server returns a receipt. A
+    // device already on V3 can still repair V2 branches missed by an old driver.
+    private fun includeLegacyNotes(
+        captured: List<SyncV3Intent>, known: Set<SyncV3EntityKey>,
+        frozen: Map<String, SyncV3LegacyNotes.Copy> = emptyMap()
+    ): List<SyncV3Intent> {
+        val branches = SyncV3LegacyNotes.fromLocal(db) + frozen
+        if (branches.isEmpty()) return captured
+        val existing = captured.mapTo(hashSetOf()) { it.entity.key }
+        return captured + branches.values.mapNotNull { copy ->
+            val key = SyncV3EntityKey("note",copy.copyId)
+            if (key in known || key in existing) null else copy.intent(device)
+        }
+    }
+
+    private fun currentBranch(intent: SyncV3Intent): Boolean {
+        val branch = intent.legacyBranch ?: return false
+        return branch.stillOpen(db) &&
+            db.query("SELECT 1 FROM notes WHERE noteId=?", arrayOf(branch.copyId)).use { !it.moveToFirst() }
+    }
 
     override fun observeRemoteHlc(remoteHlc: String) {
         transaction { hlcClock.observeRemote(remoteHlc) }
@@ -307,8 +358,8 @@ internal class SyncV3RoomStore(
     }
 
     override fun needsBootstrap(): Boolean = transaction {
-        db.query("SELECT needsBootstrap FROM syncv3_meta WHERE scope=?", arrayOf(scope)).use {
-            it.moveToFirst() && it.getInt(0) != 0
+        db.query("SELECT needsBootstrap,schemaEpoch FROM syncv3_meta WHERE scope=?", arrayOf(scope)).use {
+            !it.moveToFirst() || it.getInt(0) != 0 || it.getInt(1) != SCHEMA_EPOCH
         }
     }
 
@@ -429,7 +480,7 @@ internal class SyncV3RoomStore(
         )
     }
 
-    fun shelvedPublishKeys(): Map<SyncV3EntityKey, String> = transaction {
+    override fun shelvedPublishKeys(): Map<SyncV3EntityKey, String> = transaction {
         db.query(
             "SELECT entityType,entityId,reason FROM sync3_publish_quarantine WHERE scope=?",
             arrayOf(scope)
@@ -564,7 +615,7 @@ internal class SyncV3RoomStore(
             !hasNoteBody(entity.key.id, hash)
         if (bodyMissing) return true
         for (attachment in p.optJSONArray("attachments")?.objects().orEmpty()) {
-            val cid = attachment.stringOrNull("manifestCid") ?: continue
+            val cid = attachment.syncV3AttachmentLocator() ?: continue
             if (cid !in assets) return true
         }
         return false
@@ -584,14 +635,8 @@ internal class SyncV3RoomStore(
             if (!hasNoteBody(entity.key.id, hash)) return false
         }
         for (attachment in p.optJSONArray("attachments")?.objects().orEmpty()) {
-            val cid = attachment.stringOrNull("manifestCid") ?: continue
-            if (cid in assets) continue
-            val key = attachment.stringOrNull("assetId") ?: return false
-            val savedAsset = db.query(
-                "SELECT 1 FROM note_assets WHERE storageKey=? AND deleted=0 LIMIT 1",
-                arrayOf(key)
-            ).use { it.moveToFirst() }
-            if (!savedAsset) return false
+            val cid = attachment.syncV3AttachmentLocator() ?: continue
+            if (cid !in assets) return false
         }
         return true
     }
@@ -642,7 +687,8 @@ internal class SyncV3RoomStore(
 
     override fun applyHydratedNote(entity: SyncV3Entity) = transaction {
         val (own, context) = savedContext(entity)
-        val current = own?.entity ?: entity
+        val current = own?.entity ?: return@transaction
+        if (current.version != entity.version) return@transaction
         if (current.deleted || current.key != entity.key) {
             db.execSQL("DELETE FROM syncv3_pending_body WHERE scope=? AND noteId=?", arrayOf(scope, entity.key.id))
             return@transaction
@@ -765,14 +811,20 @@ internal class SyncV3RoomStore(
             val ownToken = if (dirty(candidate, prior)) ownNoteCommitToken(library, entity) else null
             val ancestor = unsynced?.stringOrNull("baseContentHash")
             val unilateral = !entity.deleted && !ancestor.isNullOrEmpty() && ancestor == remote.stringOrNull("contentSha256")
-            val rebaseNote = unilateral || (ownToken != null && ownToken != candidate?.localToken)
+            // Business timestamps distinguish metadata edits from the migration clock.
+            val newerMetadata = if (initial && prior == null && key.type == "note" && !entity.deleted &&
+                candidate != null && unsynced == null) model.newerNoteMetadata(key.id, remote) else null
+            val metadataOnly = newerMetadata != null
+            val preserveRemoteCopy = newerMetadata?.flag("deleted") == true &&
+                newerMetadata.stringOrNull("contentHash") != remote.stringOrNull("contentSha256")
+            val rebaseNote = unilateral || metadataOnly || (ownToken != null && ownToken != candidate?.localToken)
             val divergentNote = !unilateral && ownToken == null && localHash != null && localNote != null && (
                 entity.deleted || localHash != remote.stringOrNull("contentSha256") ||
                     localNote.optString("title") != remote.optString("title") ||
                     localNote.stringOrNull("folderId") != remote.stringOrNull("folderId") ||
                     localNote.flag("pinned") != remote.flag("pinned")
                 )
-            if (divergentNote && !writable) {
+            if ((divergentNote || metadataOnly) && !writable) {
                 deferred = true
                 continue
             }
@@ -800,9 +852,28 @@ internal class SyncV3RoomStore(
             if (preserve && !rebaseNote && ownToken == null) continue
             try {
                 if (rebaseNote) {
-                    // Adopt only the wire base. Never mark a later edit clean, even when
-                    // a folder tombstone in this page also touched the same note.
-                    model.applyHydratedBody(entity, markdown, assets)
+                    if (preserveRemoteCopy) {
+                        // A later local tombstone wins the original id. Preserve the
+                        // concurrent remote edit and its authenticated blob references.
+                        val hash = remote.getString("contentSha256")
+                        val copyId = SyncV3LegacyNotes.idForHash(key.id, hash)
+                        val copy = entity.copy(key = key.copy(id = copyId), version = "0",
+                            payload = remote.copyJson().put("noteId", copyId).put("conflictOfNoteId", key.id))
+                        if (copy.key !in effective && copy.key !in local && entities.none { it.key == copy.key }) {
+                            saveConflictCopy(copy, effective)
+                            if (needsNoteHydration(copy)) db.execSQL(
+                                "INSERT OR REPLACE INTO syncv3_pending_body VALUES(?,?,?)", arrayOf(scope, copyId, hash))
+                        }
+                    } else if (newerMetadata != null && !newerMetadata.flag("deleted")) {
+                        val merged = remote.copyJson().put("title", newerMetadata.getString("title"))
+                            .put("folderId", newerMetadata.stringOrNull("folderId") ?: JSONObject.NULL)
+                            .put("pinned", newerMetadata.flag("pinned"))
+                        model.apply(entity.copy(payload = merged, hlc = requireNotNull(candidate).entity.hlc),
+                            effective, markdown, assets)
+                    } else {
+                        model.applyHydratedBody(entity, markdown, assets)
+                    }
+                    // Never mark a later edit clean, even if a folder was detached in this page.
                     rebasedNotes.add(key)
                 } else {
                     model.apply(entity, effective, markdown, assets)
@@ -832,7 +903,7 @@ internal class SyncV3RoomStore(
             effective[key] = entity
             save(entity, null)
             if (key.type == "note") {
-                if (!entity.deleted && needsNoteHydration(entity)) {
+                if (!preserveRemoteCopy && !entity.deleted && needsNoteHydration(entity)) {
                     db.execSQL(
                         "INSERT OR REPLACE INTO syncv3_pending_body VALUES(?,?,?)",
                         arrayOf(scope, key.id, entity.payload.optString("contentSha256"))
@@ -853,6 +924,14 @@ internal class SyncV3RoomStore(
                 }
             }
         }
+        // Backfill matched URLs through the same entity ID, never a new bookmark.
+        val sparse = SyncV3SparseBookmarks(db)
+        for (resolved in sparse.resolve(effective)) {
+            effective[resolved.key] = resolved
+            changed.remove(resolved.key)
+            save(resolved, null)
+        }
+        if (fullScan) model.sparseBookmarkPending = sparse.unresolved(effective.values)
         if (changed.isNotEmpty()) {
             val projected = if (fullScan) {
                 model.capture(effective).associateBy { it.entity.key }
@@ -874,6 +953,8 @@ internal class SyncV3RoomStore(
                    ON CONFLICT(scope) DO UPDATE SET needsBootstrap=0""",
                 arrayOf<Any>(scope, hlcClock.lastHlc(), hlcClock.serverClockOffsetMs)
             )
+            // Mark coverage only when the snapshot and cursor commit in this same transaction.
+            db.execSQL("UPDATE syncv3_meta SET schemaEpoch=? WHERE scope=?", arrayOf<Any>(SCHEMA_EPOCH, scope))
             if (snapshot && presentKeys.isNotEmpty()) {
                 for (qKey in quarantinedKeys) {
                     if (qKey !in presentKeys) {
@@ -924,20 +1005,85 @@ internal class SyncV3RoomStore(
         )
     }
 
+    private fun needsAttachmentRepair(entity: SyncV3Entity?): Boolean {
+        if (entity == null || entity.deleted || entity.version == "0" || isNotePendingHydrationInternal(entity.key.id)) return false
+        val located = entity.payload.optJSONArray("attachments")?.objects().orEmpty()
+            .filter { it.syncV3AttachmentLocator() != null }.map { it.getString("assetId") }.toSet()
+        val text = model.noteMarkdown(entity.key.id)
+        if (v3Cid(text.toByteArray()) != entity.payload.stringOrNull("contentSha256")) return false
+        return syncV3AssetKeys(text).any { it !in located }
+    }
+
+    private fun unscannedAssetNotes() = db.v3Rows("""SELECT e.id FROM syncv3_entity e
+            JOIN notes n ON n.noteId=e.id AND n.deleted=0
+            LEFT JOIN syncv3_asset_scan s ON s.scope=e.scope AND s.noteId=e.id AND s.revision=e.revision
+            LEFT JOIN syncv3_pending_body p ON p.scope=e.scope AND p.noteId=e.id
+            WHERE e.scope=? AND e.type='note' AND e.deleted=0 AND e.revision!='0'
+            AND s.noteId IS NULL AND p.noteId IS NULL AND instr(n.markdown,'assets/')>0""", scope)
+
+    override fun hasUnpublishedEdits(): Boolean {
+        val known = transaction { saved() }
+        val entities = known.mapValues { it.value.entity }
+        model.sparseBookmarkPending = SyncV3SparseBookmarks(db).unresolved(entities.values)
+        val local = includeLegacyNotes(model.capture(entities), known.keys)
+        check()
+        return local.any { dirty(it, known[it.entity.key]) } || rebases().isNotEmpty() ||
+            unscannedAssetNotes().any { needsAttachmentRepair(entities[SyncV3EntityKey("note", it.getString("id"))]) }
+    }
+
+    override fun pendingReason(): SyncV3PendingReason? = when {
+        model.naturalIdPending -> SyncV3PendingReason.NATURAL_ID
+        model.sparseBookmarkPending -> SyncV3PendingReason.BOOKMARK_METADATA
+        else -> null
+    }
+
     override fun pending(): List<SyncV3Intent> {
         check()
-        val known = saved()
+        val known = transaction {
+            val rows = saved().toMutableMap()
+            val sparse = SyncV3SparseBookmarks(db)
+            val entities = rows.mapValues { it.value.entity }
+            model.applyLateCursorAliases(entities)
+            for (resolved in sparse.resolve(entities)) {
+                val updated = rows.getValue(resolved.key).copy(entity = resolved, baseline = null)
+                rows[resolved.key] = updated
+                save(resolved, null, updated.conflict)
+            }
+            model.sparseBookmarkPending = sparse.unresolved(rows.values.map { it.entity })
+            rows
+        }
         val recovering = rebases()
         val shelved = publishQuarantineEntries()
         val savedHlcs = pendingHlcs()
         val now = nowMillis()
-        val captured = model.capture(known.mapValues { it.value.entity })
+        val captured = includeLegacyNotes(model.capture(known.mapValues { it.value.entity }), known.keys)
         check()
-        val suppressedBooks = captured.asSequence()
-            .filter { it.entity.key.type == "book" && it.localToken == recovering[it.entity.key] }
-            .filter { known[it.entity.key]?.let { row -> !row.entity.deleted && row.entity.version != "0" } != true }
-            .map { it.entity.key.id }
-            .toSet()
+        // V2 resolution can retire a virtual branch between capture and CAS.
+        // Clear only its obsolete clock, never a later edit to a materialized note.
+        val virtualClocks = savedHlcs.filterValues { it.first.startsWith("v2-conflict:") }
+        if (virtualClocks.isNotEmpty()) {
+            val live = captured.mapTo(hashSetOf()) { it.entity.key }
+            for ((key, stamp) in virtualClocks) if (key !in live) transaction {
+                db.execSQL("""DELETE FROM syncv3_pending_hlc WHERE scope=? AND type='note' AND id=? AND localToken=?
+                    AND NOT EXISTS (SELECT 1 FROM notes WHERE noteId=?)""",
+                    arrayOf(scope, key.id, stamp.first, key.id))
+            }
+        }
+        // Older clients silently omitted missing assets while acknowledging the full text.
+        // Recheck only changed or incomplete receipts. Never parse large Markdown in a write transaction.
+        val repairNotes = mutableSetOf<SyncV3EntityKey>()
+        val scanned = mutableListOf<SyncV3Entity>()
+        for (row in unscannedAssetNotes()) {
+            val key = SyncV3EntityKey("note", row.getString("id"))
+            val entity = known[key]?.entity ?: continue
+            if (needsAttachmentRepair(entity)) repairNotes.add(key) else scanned.add(entity)
+        }
+        if (scanned.isNotEmpty()) transaction {
+            for (entity in scanned) {
+                db.execSQL("INSERT OR REPLACE INTO syncv3_asset_scan VALUES(?,?,?)",
+                    arrayOf(scope, entity.key.id, entity.version))
+            }
+        }
 
         data class PendingCandidate(
             val intent: SyncV3Intent,
@@ -950,8 +1096,7 @@ internal class SyncV3RoomStore(
             val key = intent.entity.key
             val shelvedEntry = shelved[key]
             if (shelvedEntry != null && shelvedEntry.localToken == intent.localToken && now < shelvedEntry.nextRetryAt) null
-            else if (key.type == "book_progress" && key.id in suppressedBooks) null
-            else if (!dirty(intent, known[key]) || intent.localToken == recovering[key]) null
+            else if (!dirty(intent, known[key]) && key !in repairNotes) null
             else {
                 val token = intent.localToken
                 val existingHlc = if (token != null) {
@@ -1005,9 +1150,11 @@ internal class SyncV3RoomStore(
                     )
                 }
                 val (own, context) = savedContext(intent.entity)
-                val verified = model.capture(context, key).singleOrNull()
+                val verified = if (intent.legacyBranch != null) {
+                    intent.takeIf { own == null && currentBranch(it) }
+                } else model.capture(context, key).singleOrNull()
                 if (verified == null || verified.localToken != intent.localToken) return@mapNotNull null
-                if (!dirty(verified, own) || verified.localToken == currentRecovering[key]) return@mapNotNull null
+                if (!dirty(verified, own) && !(key in repairNotes && own?.entity?.version == known[key]?.entity?.version)) return@mapNotNull null
                 val shelvedEntry = currentShelved[key]
                 if (shelvedEntry != null && shelvedEntry.localToken == verified.localToken && txNow < shelvedEntry.nextRetryAt) {
                     return@mapNotNull null
@@ -1040,22 +1187,20 @@ internal class SyncV3RoomStore(
     }
 
     override fun dropMissingLocalBody(intent: SyncV3Intent) {
-        if ((!intent.rebasing && intent.entity.key.type != "book") || intent.localToken == null) return
-        val dropped = transaction {
+        if (intent.entity.key.type !in setOf("book", "note") || intent.localToken == null) return
+        val recorded = transaction {
             val key = intent.entity.key
+            if (rebases()[key] == intent.localToken) return@transaction false
             val (_, context) = savedContext(intent.entity)
             if (model.capture(context, key).singleOrNull()?.localToken != intent.localToken) {
                 return@transaction false
             }
+            // The token is diagnostic only. A restored file does not change the Room row.
             db.execSQL("INSERT OR REPLACE INTO syncv3_rebase VALUES(?,?,?,?)",
                 arrayOf(scope, key.type, key.id, intent.localToken))
-            clearPendingHlc(key)
             true
         }
-        if (dropped) {
-            val event = if (intent.rebasing) "sync_v3_rebase_dropped" else "sync_v3_missing_body_skipped"
-            diagnostic("$event:${intent.entity.key.type}:client_blob_unavailable")
-        }
+        if (recorded) diagnostic("sync_v3_missing_body_pending:${intent.entity.key.type}:client_blob_unavailable")
     }
 
     override fun recordNoteCommits(library: String, batch: List<Pair<SyncV3Intent, JSONObject>>) {
@@ -1103,7 +1248,8 @@ internal class SyncV3RoomStore(
         val (own, current) = savedContext(uploaded)
         val captured = model.capture(current, uploaded.key).singleOrNull()
         // WorkManager submits a CAS against the wire state. It may run after a local rename.
-        val matches = if (original.localToken != null) captured?.localToken == original.localToken
+        val matches = if (original.legacyBranch != null) captured == null && own == null
+            else if (original.localToken != null) captured?.localToken == original.localToken
             else !dirty(captured, own)
         if (matches || uploaded.deleted && uploaded.key.type in OWNERS) {
             model.apply(uploaded, current, markdown, assets)
@@ -1144,6 +1290,7 @@ internal class SyncV3RoomStore(
     }
 
     fun isCurrent(intent: SyncV3Intent): Boolean = transaction {
+        if (intent.legacyBranch != null) return@transaction currentBranch(intent)
         val (_, context) = savedContext(intent.entity)
         model.capture(context, intent.entity.key).singleOrNull()?.localToken == intent.localToken
     }
@@ -1190,6 +1337,9 @@ internal class SyncV3RoomStore(
     }
 
     private fun save(entity: SyncV3Entity, baseline: String?, conflict: Boolean = false) {
+        if (entity.key.type == "note") {
+            db.execSQL("DELETE FROM syncv3_asset_scan WHERE scope=? AND noteId=?", arrayOf(scope, entity.key.id))
+        }
         db.execSQL("INSERT OR REPLACE INTO syncv3_entity VALUES(?,?,?,?,?,?,?,?,?)",
             arrayOf<Any?>(scope, entity.key.type, entity.key.id, entity.version, entity.hlc,
                 entity.payload.toString(), entity.deleted, baseline, conflict))
@@ -1198,6 +1348,8 @@ internal class SyncV3RoomStore(
     private fun revision(entity: SyncV3Entity) = SyncV2Codec.d64(entity.version)
 
     companion object {
+        // N1–N5: bump when adding support for a previously skipped entity type.
+        internal const val SCHEMA_EPOCH = 1
         private val OWNERS = setOf("book", "channel", "folder")
         private const val EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         internal const val BASE_SHELVE_BACKOFF_MS = 60_000L
@@ -1272,5 +1424,35 @@ internal fun hasAdoptedCleanLibrary(db: SupportSQLiteDatabase, scope: String, li
         AND NOT EXISTS (SELECT 1 FROM sync3_quarantine WHERE scope=c.scope)
         AND NOT EXISTS (SELECT 1 FROM sync3_publish_quarantine WHERE scope=c.scope)
         AND NOT EXISTS (SELECT 1 FROM syncv3_pending_body WHERE scope=c.scope)
+        AND NOT EXISTS (SELECT 1 FROM syncv3_rebase WHERE scope=c.scope AND droppedToken IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM syncv3_pending_hlc WHERE scope=c.scope)""",
-        arrayOf(scope, library)).use { it.moveToFirst() }
+        arrayOf(scope, library)).use { it.moveToFirst() } &&
+        SyncV3LegacyNotes.fromLocal(db).keys.all { id ->
+            db.query("""SELECT 1 FROM syncv3_entity WHERE scope=? AND type='note' AND id=?
+                    AND revision!='0' AND conflict=0 AND baseline IS NOT NULL""",
+                arrayOf(scope, id)).use { it.moveToFirst() }
+        }
+
+
+internal fun JSONObject.syncV3AttachmentLocator(): String? =
+    stringOrNull("manifestCid") ?: stringOrNull("legacyCarrierId")?.let { "legacy:$it:" + getString("assetId") }
+
+
+// The V2 archive also accepts linked files, HTML images and longer storage keys.
+internal fun syncV3AssetKeys(text: String): Set<String> =
+    NoteAssetSyncPayload.referencedStorageKeys(text) + SyncV2BodyRepository.assetKeys(text)
+
+// SyncV2PhoneApply creates a synthetic digest while only the control row exists.
+// It is not a body revision. Never ignore a registered real digest or a tombstone.
+private val V2_ASSET_PLACEHOLDER = Regex("syncv2:[0-9a-f]{64}")
+internal fun JSONObject.syncV3MatchesAsset(digest: String, size: Long): Boolean {
+    val hash = stringOrNull("sha256") ?: return true
+    val bytes = optLong("byteCount", size)
+    return !flag("deleted") && (hash == digest && bytes == size || bytes == 0L && V2_ASSET_PLACEHOLDER.matches(hash))
+}
+
+internal fun SupportSQLiteDatabase.syncV3MayPublishAsset(key: String, revision: BookPackageFiles.Revision): Boolean {
+    val source = SyncV2NoteAssetNames.metadataSource(this)
+    return v3Rows("SELECT sha256,byteCount,deleted FROM $source WHERE storageKey=?", key)
+        .all { it.syncV3MatchesAsset(revision.sha256, revision.bytes) }
+}

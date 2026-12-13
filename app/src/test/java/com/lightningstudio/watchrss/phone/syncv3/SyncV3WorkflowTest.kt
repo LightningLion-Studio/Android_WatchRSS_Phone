@@ -292,8 +292,15 @@ class SyncV3WorkflowTest {
         val paths = mutableListOf<String>()
         val client = http { request ->
             paths.add(request.path)
+            if (request.path in setOf("migration/begin", "status")) {
+                assertEquals("1", request.header("X-WatchRSS-Migration-Integrity"))
+            }
+            if (request.path.startsWith("migration/") && request.path != "migration/begin") {
+                assertEquals(library, request.header("X-WatchRSS-Library-Id"))
+                assertEquals("7", request.header("X-WatchRSS-Migration-Attempt"))
+            }
             200 to when (request.path) {
-                "migration/begin" -> JSONObject().put("status", "granted").put("libraryId", library).put("state", "precopy")
+                "migration/begin" -> JSONObject().put("status", "granted").put("libraryId", library).put("state", "precopy").put("attempt", 7)
                 "status" -> fencedStatus()
                 "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
                 "bootstrap" -> JSONObject().put("libraryId", library).put("snapshotSeq", "0").put("entities", JSONArray())
@@ -456,16 +463,78 @@ class SyncV3WorkflowTest {
         assertEquals(1, legacy)
     }
 
+    @Test fun movedHeadStopsThisAttemptBeforeReprojecting() = runBlocking {
+        val calls = mutableListOf<String>()
+        val client = http { request ->
+            calls.add(request.path)
+            if (request.path != "migration/begin") assertEquals(library, request.header("X-WatchRSS-Library-Id"))
+            when (request.path) {
+                "migration/begin" -> 200 to JSONObject().put("status", "granted").put("attempt", 8)
+                    .put("libraryId", library).put("state", "precopy")
+                "status" -> 200 to fencedStatus()
+                "migration/fence" -> 200 to JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
+                "bootstrap" -> 200 to JSONObject().put("libraryId", library).put("snapshotSeq", "0")
+                    .put("entities", JSONArray()).put("hasMore", false)
+                "migration/activate" -> 409 to JSONObject().put("error", JSONObject().put("code", "conflict")
+                    .put("details", JSONObject().put("reason", "v2_head_moved")))
+                "migration/abort" -> {
+                    assertEquals("8", request.header("X-WatchRSS-Migration-Attempt"))
+                    200 to JSONObject()
+                }
+                else -> error(request.path)
+            }
+        }
+        val driver = SyncV3Migration(client, SyncV3Engine(client, codec, State()), codec, object : SyncV3Migration.Input {
+            override suspend fun preCopy(library: String) = Unit
+            override suspend fun project(fence: JSONObject, version: Long) = emptyList<SyncV3Intent>()
+        }, now = { 0L })
+        assertEquals("retry", driver.drive(SyncV3Migration.Admission(true,true,true,true,100), "head").status)
+        assertEquals(listOf("migration/begin", "migration/fence", "status", "bootstrap", "migration/activate", "migration/abort"), calls)
+    }
+
+    @Test fun lostActivationReplyDoesNotAbortOrTryASecondMigration() = runBlocking {
+        val calls = mutableListOf<String>()
+        val client = http { request ->
+            calls.add(request.path)
+            200 to when (request.path) {
+                "migration/begin" -> JSONObject().put("status","resumed").put("attempt", 4)
+                    .put("libraryId", library).put("state","fenced")
+                "status" -> fencedStatus()
+                "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
+                    .put("sourceManifestVersion", 1).put("commitOid", JSONObject.NULL).put("serverRevision", "0")
+                "bootstrap" -> JSONObject().put("libraryId", library).put("snapshotSeq", "0")
+                    .put("entities", JSONArray()).put("hasMore", false)
+                "migration/activate" -> {
+                    val manifest = request.json().getJSONObject("sourceManifest")
+                    assertEquals(1, manifest.getInt("version"))
+                    assertEquals(0, manifest.getInt("sourceCount"))
+                    assertEquals(4, request.header("X-WatchRSS-Migration-Attempt")!!.toInt())
+                    throw java.io.IOException("response lost")
+                }
+                else -> error(request.path)
+            }
+        }
+        val driver = SyncV3Migration(client, SyncV3Engine(client, codec, State()), codec, object : SyncV3Migration.Input {
+            override suspend fun preCopy(library: String) = error("already frozen")
+            override suspend fun project(fence: JSONObject, version: Long) = emptyList<SyncV3Intent>()
+            override fun sourceManifest() = SyncV3SourceManifest.empty()
+        }, now = { 0L })
+        assertEquals("retry", driver.drive(SyncV3Migration.Admission(true,true,true,true,100), "head").status)
+        assertEquals(listOf("migration/begin", "migration/fence", "status", "bootstrap", "migration/activate"), calls)
+    }
+
     @Test fun migrationSplitsLargeOpsAndImportsOwnersFirst() = runBlocking {
         val applied = mutableListOf<JSONObject>()
         val sizes = mutableListOf<Int>()
         val client = http { request ->
             200 to when (request.path) {
                 "migration/begin" -> JSONObject().put("status", "granted").put("state", "precopy")
-                    .put("libraryId", library)
+                    .put("libraryId", library).put("attempt", 9)
                 "status" -> fencedStatus(3)
                 "migration/fence" -> JSONObject().put("libraryId", library).put("fenceDeadlineMs", 999_999)
                 "migration/import" -> {
+                    assertEquals(library, request.header("X-WatchRSS-Library-Id"))
+                    assertEquals("9", request.header("X-WatchRSS-Migration-Attempt"))
                     val rows = request.json().getJSONArray("ops").objects()
                     assertTrue(rows.all { it.getLong("keyVersion") == 3L })
                     val bytes = checkNotNull(request.body).contentLength()

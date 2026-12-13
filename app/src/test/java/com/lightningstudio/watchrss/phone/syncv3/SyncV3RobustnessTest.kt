@@ -214,6 +214,7 @@ class SyncV3RobustnessTest {
 
         // Round 1: healthy folder applies, cursor advances to 10, 2 poison pills quarantined.
         assertTrue(engine.round(status1))
+        assertEquals(SyncV3PendingReason.KEY, engine.pendingReason)
         assertEquals("10", store.cursor()?.after)
         assertEquals(listOf("f-good"), db.v3Rows("SELECT folderId FROM note_folders").map { it.getString("folderId") })
         val quarantined1 = store.pullQuarantined().associateBy { it.key.id }
@@ -224,6 +225,7 @@ class SyncV3RobustnessTest {
         // Round 2: higher revision for f-tampered arrives -> clears quarantine and applies!
         phase = 2
         assertTrue(engine.round(status1))
+        assertEquals(SyncV3PendingReason.KEY, engine.pendingReason)
         assertEquals("11", store.cursor()?.after)
         assertEquals(setOf("f-k2"), store.pullQuarantined().map { it.key.id }.toSet())
         assertTrue(db.v3Rows("SELECT folderId FROM note_folders WHERE folderId='f-tampered'").isNotEmpty())
@@ -234,6 +236,8 @@ class SyncV3RobustnessTest {
         val status2 = JSONObject().put("libraryId", library).put("activeKeyVersion", 2).put("writable", false)
         assertTrue(engine.round(status2))
         assertEquals(2, bootstrapCount)
+        assertNull(engine.pendingReason)
+        assertFalse(store.hasUnpublishedEdits())
         assertTrue(store.pullQuarantined().isEmpty())
         assertEquals(setOf("f-good", "f-tampered", "f-k2"), db.v3Rows("SELECT folderId FROM note_folders").map { it.getString("folderId") }.toSet())
     }
@@ -263,12 +267,66 @@ class SyncV3RobustnessTest {
         }
         val engine = SyncV3Engine(client, codec, store, diagnostic = diagnostics::add)
         assertTrue(engine.round(JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", true)))
+        assertNull(engine.pendingReason)
         assertEquals(mapOf("future" to 4), engine.skippedUnknownTypes())
         assertEquals(setOf("s1", "s2", "u1", "u2"), store.entities().map { it.key.id }.toSet())
         assertEquals("8", store.cursor()?.after)
         assertTrue(store.pullQuarantined().isEmpty())
         assertTrue(diagnostics.toString(), diagnostics.isEmpty())
         assertTrue(store.pending().isEmpty())
+        val empty = http { req ->
+            assertEquals("updates", req.path)
+            assertEquals("8", req.url.queryParameter("after"))
+            200 to JSONObject().put("libraryId", library).put("hasMore", false)
+                .put("ops", JSONArray()).put("nextAfter", "8")
+        }
+        val restarted = SyncV3Engine(empty, codec, SyncV3RoomStore(room, "acct", keyRing, "phone", {}))
+        assertTrue(restarted.round(JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", true)))
+        assertTrue(restarted.skippedUnknownTypes().isEmpty())
+        assertNull(restarted.pendingReason)
+    }
+
+    @Test fun schemaUpgradeRetriesSnapshotAcrossRestartAndKeepsOfflineEdits() = runBlocking {
+        val keyRing = keys(1L to rootKey1)
+        val codec = SyncV3OpCodec(keyRing)
+        fun reopen() = SyncV3RoomStore(room, "acct", keyRing, "phone", {})
+        val old = reopen()
+        assertTrue(old.adopt(library, "4", emptyList(), union = false))
+        writer.upsert("note_folders", listOf("folderId"),
+            JSONObject().put("folderId", "offline").put("name", "Local").put("updatedAt", 1000L))
+        db.execSQL("UPDATE syncv3_meta SET schemaEpoch=? WHERE scope='acct'",
+            arrayOf(SyncV3RoomStore.SCHEMA_EPOCH - 1))
+        val status = JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", false)
+        var snapshots = 0
+        val client = http { req ->
+            val response = JSONObject().put("libraryId", library).put("hasMore", false)
+            when (req.path) {
+                "bootstrap" -> {
+                    if (++snapshots == 1) throw IOException("offline")
+                    val recovered = sealEnvelope(codec, "folder", "recovered", "1", "1735689600000-0000-watch",
+                        JSONObject().put("folderId", "recovered").put("name", "Recovered"))
+                    200 to response.put("entities", JSONArray().put(recovered)).put("snapshotSeq", "5")
+                }
+                "updates" -> {
+                    assertEquals("5", req.url.queryParameter("after"))
+                    200 to response.put("ops", JSONArray()).put("nextAfter", "5")
+                }
+                else -> error(req.path)
+            }
+        }
+        assertTrue(runCatching { SyncV3Engine(client, codec, reopen()).round(status) }.isFailure)
+        assertTrue(reopen().needsBootstrap())
+        assertEquals("4", reopen().cursor()?.after)
+        repeat(2) {
+            val engine = SyncV3Engine(client, codec, reopen())
+            assertTrue(engine.round(status))
+            assertEquals(SyncV3PendingReason.READ_ONLY, engine.pendingReason)
+            assertFalse(reopen().needsBootstrap())
+            assertTrue(db.v3Rows("SELECT id FROM syncv3_pending_hlc").isEmpty())
+        }
+        assertEquals(2, snapshots)
+        assertTrue(reopen().entities().any { it.key.id == "recovered" })
+        assertTrue(reopen().pending().any { it.entity.key.id == "offline" })
     }
 
     // --- P0-3 (Publish): Quota skips meta but keeps state; poison pill shelved; retryable throws ---
@@ -286,15 +344,18 @@ class SyncV3RobustnessTest {
         val pendingA = listOf(
             intent("folder", "meta-1"),
             intent("folder", "meta-2"),
+            intent("book", "new-book"),
+            intent("book_progress", "new-book"),
             intent("bookmark", "state-1")
         )
+        var full = true
         val storeA = MemoryStore(pendingA, shelved)
         val clientA = http { req ->
             when (req.path) {
                 "updates" -> 200 to JSONObject().put("libraryId", library).put("nextAfter", "1").put("hasMore", false).put("ops", JSONArray())
                 "ops" -> {
                     val ops = req.json().getJSONArray("ops").objects()
-                    if (ops.any { it.getString("entityType") == "folder" }) {
+                    if (full && ops.any { it.getString("entityType") == "folder" }) {
                         402 to JSONObject().put("error", JSONObject().put("code", "quota_exceeded"))
                     } else {
                         uploadedIds.addAll(ops.map { it.getString("entityId") })
@@ -310,6 +371,14 @@ class SyncV3RobustnessTest {
         val status = JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", true)
         assertTrue(engineA.round(status))
         assertEquals(listOf("state-1"), uploadedIds)
+        assertEquals(SyncV3PendingReason.QUOTA, engineA.pendingReason)
+        assertEquals(listOf("meta-1", "meta-2", "new-book", "new-book"), storeA.pending().map { it.entity.key.id })
+        full = false
+        repeat(2) {
+            assertTrue(engineA.round(status))
+            assertEquals(null, engineA.pendingReason)
+        }
+        assertEquals(listOf("state-1", "meta-1", "meta-2", "new-book", "new-book"), uploadedIds)
 
         // Case B: deterministic poison pill in a multi-op batch falls back and shelves only the bad item
         uploadedIds.clear()
@@ -337,7 +406,9 @@ class SyncV3RobustnessTest {
                 else -> error(req.path)
             }
         }
-        assertTrue(SyncV3Engine(clientB, codec, storeB).round(status))
+        val engineB = SyncV3Engine(clientB, codec, storeB)
+        assertTrue(engineB.round(status))
+        assertEquals(SyncV3PendingReason.QUARANTINE, engineB.pendingReason)
         assertEquals(listOf("good-1", "good-2"), uploadedIds)
         assertEquals(mapOf(SyncV3EntityKey("folder", "bad-payload") to "payload_too_large"), shelved)
 
@@ -1092,8 +1163,54 @@ class SyncV3RobustnessTest {
             }
         }
         val status = JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", true)
-        assertTrue(SyncV3Engine(client, codec, store).round(status))
+        val engine = SyncV3Engine(client, codec, store)
+        assertTrue(engine.round(status))
+        assertEquals(SyncV3PendingReason.QUOTA, engine.pendingReason)
         assertEquals(listOf("f-delete", "bm-state"), uploadedIds)
+    }
+
+    @Test fun missingContentAndAnEditDuringAcknowledgementRemainPendingUntilRecovered() = runBlocking {
+        val codec = SyncV3OpCodec(keys(1L to rootKey1))
+        val status = JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", true)
+        val sent = mutableListOf<String>()
+        fun intent(type: String, id: String) = SyncV3Intent(
+            SyncV3Entity(SyncV3EntityKey(type, id), "0", "1735689600000-0000-phone", JSONObject().put("id", id)),
+            "0", localToken = id
+        )
+        val rows = listOf(intent("book", "b"), intent("book_progress", "b"), intent("folder", "f"))
+        val store = MemoryStore(rows, mutableMapOf())
+        var available = false
+        val client = http { request ->
+            when (request.path) {
+                "updates" -> 200 to JSONObject().put("libraryId", library).put("nextAfter", "1")
+                    .put("hasMore", false).put("ops", JSONArray())
+                "ops" -> {
+                    val ops = request.json().getJSONArray("ops").objects()
+                    sent.addAll(ops.map { it.getString("entityType") })
+                    if (sent.size == 2) store.queue(intent("folder", "concurrent"))
+                    200 to JSONObject().put("results", JSONArray(ops.map {
+                        JSONObject().put("opId", it.getString("opId")).put("status", "applied").put("newVersion", "1")
+                    }))
+                }
+                else -> error(request.path)
+            }
+        }
+        val engine = SyncV3Engine(client, codec, store, prepareOutgoing = { _, _, row ->
+            if (!available && row.entity.key.type == "book") throw SyncV3MissingLocalBody()
+            row
+        })
+        assertTrue(engine.round(status))
+        assertEquals(SyncV3PendingReason.MISSING_BODY, engine.pendingReason)
+        assertEquals(listOf("folder"), sent)
+        available = true
+        assertTrue(engine.round(status))
+        assertEquals(SyncV3PendingReason.LOCAL_EDITS, engine.pendingReason)
+        assertEquals(listOf("folder", "book", "book_progress"), sent)
+        repeat(2) {
+            assertTrue(engine.round(status))
+            assertNull(engine.pendingReason)
+        }
+        assertEquals(listOf("folder", "book", "book_progress", "folder"), sent)
     }
 
     // --- R2 Astra P1-15 / P0-6 / P0-3 / P2-a: Strict boolean deleted, bookmark tombstone trimming, readRanges associativity ---
@@ -1223,9 +1340,11 @@ class SyncV3RobustnessTest {
         override fun apply(library: String, after: String, entities: List<SyncV3Entity>) {
             cursor = SyncV3Store.Cursor(library, after)
         }
-        override fun pending() = pendingIntents
+        private val remaining = pendingIntents.toMutableList()
+        fun queue(intent: SyncV3Intent) { remaining.add(intent) }
+        override fun pending() = remaining.toList()
         override fun dropMissingLocalBody(intent: SyncV3Intent) {}
-        override fun acknowledge(original: SyncV3Intent, uploaded: SyncV3Entity) {}
+        override fun acknowledge(original: SyncV3Intent, uploaded: SyncV3Entity) { remaining.remove(original) }
         override fun saveConflictCopy(intent: SyncV3Intent) {}
         override fun blob(cid: String): ByteArray? = null
         override fun itemTimes(channelId: String) = emptyMap<String, Long>()

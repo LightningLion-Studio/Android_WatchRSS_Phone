@@ -1,6 +1,9 @@
 package com.lightningstudio.watchrss.phone.syncv2
 
 import android.content.Context
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3LegacyNotes
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3MigrationPreflight
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3SourceManifest
 import com.lightningstudio.watchrss.phone.BuildConfig
 import com.lightningstudio.watchrss.phone.cloud.CloudKeyManager
 import com.lightningstudio.watchrss.phone.cloud.CloudHeadReply
@@ -226,7 +229,9 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
         val books: Map<String, SyncV2BodyCodec.MigrationCarrier>,
         val sourceIds: Map<String, String>,
         val detachedRssState: List<JSONObject>,
-        val assets: Map<String, SyncV2BodyCodec.MigrationCarrier> = emptyMap()
+        val assets: Map<String, SyncV2BodyCodec.MigrationCarrier> = emptyMap(),
+        val source: SyncV3SourceManifest = SyncV3SourceManifest.empty(),
+        val frozenNoteCopies: Map<String, SyncV3LegacyNotes.Copy> = emptyMap()
     )
 
     // Reopen the authenticated projection on a cold start. A free mutex says
@@ -325,8 +330,15 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
                 return SyncV2CloudClient.runCancellable {
                     val live = migrationRuntime(syncV2, userId)
                     live.cloud.resumePublish()
-                    // The round budget carries non-null results only.
-                    migrationBlocker(live).orEmpty()
+                    migrationBlocker(live)?.let { return@runCancellable it }
+                    SyncV3MigrationPreflight.localBlocker(database().openHelper.readableDatabase)
+                        ?.let { return@runCancellable it }
+                    // Inspect the authenticated current metadata, including on cold start.
+                    // Do not apply cloud rows to the business tables or publish here.
+                    live.cloud.readCurrentResult()
+                    migrationBlocker(live) ?: SyncV3MigrationPreflight.cloudBlocker {
+                        after -> live.projection.cloudRowsPage(after)
+                    }.orEmpty()
                 }
             } finally {
                 mutex.unlock()
@@ -390,8 +402,10 @@ internal class SyncV2PhoneProduct(private val context:Context,private val databa
                     .map { it.getJSONObject("value") }.filter {
                         (it.getString("sourceId") to it.getString("articleIdHash")) !in cached
                     }
+                val copies = SyncV3LegacyNotes.fromControl(control)
                 V3FenceHead(live.bodies?.migrationCarriers("book").orEmpty(), sources, detached,
-                    live.bodies?.migrationCarriers("asset").orEmpty())
+                    live.bodies?.migrationCarriers("asset").orEmpty(),
+                    source = SyncV3SourceManifest.fromControl(control, copies.keys, copies), frozenNoteCopies = copies)
             }
         }
     }

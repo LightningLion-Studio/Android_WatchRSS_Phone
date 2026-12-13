@@ -544,6 +544,24 @@ class PhoneCompanionRepository(
         true
     }
 
+    private val placeholderRepairs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** A web body saved as a WAF waiting page is refetched once per process when opened. */
+    internal suspend fun repairPlaceholderWebBody(article: PhoneArticleEntity): Boolean {
+        if (article.deleted || isArticleContentMarker(article.contentText)) return false
+        val text = article.contentText.ifBlank { article.contentHtml?.let { Jsoup.parse(it).text() }.orEmpty() }
+        if (!com.lightningstudio.watchrss.phone.data.importer.WafPlaceholder.matches(text)) return false
+        if (!placeholderRepairs.add(article.articleId)) return false
+        return try {
+            downloadWebArticleBodyOffline(article.articleId)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            placeholderRepairs.remove(article.articleId)
+            throw error
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     internal suspend fun downloadWebArticleBodyOffline(
         articleId: String,
         checkOwner: () -> Unit = {}

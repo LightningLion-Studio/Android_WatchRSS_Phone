@@ -1639,6 +1639,9 @@ class PhoneCloudSyncService(
             if (com.lightningstudio.watchrss.phone.BuildConfig.DEBUG) android.util.Log.d("WatchRssBody", "open textChars=${article.contentText.length} html=${!article.contentHtml.isNullOrBlank()} legacyFlat=$legacyFlatEpub deleted=${article.deleted}")
             if (article.deleted) return@withContext article
             val isImported = com.lightningstudio.watchrss.phone.data.model.ImportedContentIds.isImportedContentUrl(article.url)
+            if (!isImported && repository.repairPlaceholderWebBody(article)) {
+                return@withContext repository.getArticle(articleId) ?: article
+            }
             if (!legacyFlatEpub && repository.hasReadableLocalArticleBody(articleId)) return@withContext article
             if (!isImported) {
                 // Cloud-only bookmark / article whose body hasn't been persisted locally yet: fetch at Priority 1.

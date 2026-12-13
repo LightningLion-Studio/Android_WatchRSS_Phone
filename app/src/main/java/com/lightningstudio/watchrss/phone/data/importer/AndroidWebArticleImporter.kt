@@ -31,7 +31,7 @@ class AndroidWebArticleImporter(
             withContext(Dispatchers.IO) { staticImporter.importUrl(url) }
         }
         staticResult.getOrNull()
-            ?.takeIf { it.hasReadableContent() }
+            ?.takeIf { it.hasReadableContent() && !WafPlaceholder.matches(it) }
             ?.let { return it }
 
         val readabilityResult = runCatching { extractWithReadability(url) }
@@ -43,9 +43,11 @@ class AndroidWebArticleImporter(
             }
             ?.let { return it }
 
-        return staticResult.getOrElse { throwable ->
+        val fallback = staticResult.getOrElse { throwable ->
             readabilityResult.getOrElse { throw throwable }
         }
+        if (WafPlaceholder.matches(fallback)) throw IllegalStateException(WAF_PLACEHOLDER_MESSAGE)
+        return fallback
     }
 
     private suspend fun extractWithReadability(url: String): ImportedWebArticle {
@@ -152,7 +154,8 @@ class AndroidWebArticleImporter(
                 val article = runCatching {
                     parseReadabilityResult(url, raw)
                 }
-                complete(article)
+                // A WAF waiting page reloads itself after its script runs; the next onPageFinished extracts again.
+                if (article.getOrNull()?.let(WafPlaceholder::matches) != true) complete(article)
             }
         }
     }
@@ -212,6 +215,7 @@ class AndroidWebArticleImporter(
 
     private companion object {
         private const val WEBVIEW_TIMEOUT_MS = 18_000L
+        private const val WAF_PLACEHOLDER_MESSAGE = "原网页要求安全验证，暂时无法读取原文"
         private const val READABILITY_SETTLE_MS = 1_200L
         private const val MIN_READABLE_TEXT_CHARS = 120
         private const val MIN_LONG_TEXT_CHARS = 500

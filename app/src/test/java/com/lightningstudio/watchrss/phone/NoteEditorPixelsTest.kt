@@ -8,6 +8,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInput
+import com.mohamedrejeb.richeditor.model.RichTextState
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.platform.LocalFocusManager
@@ -52,6 +56,7 @@ class NoteEditorPixelsTest {
     @get:Rule val ui = createComposeRule()
     private val dao = NoteRepositoryTest.FakeNoteDao()
     private val repository = NoteRepository(dao, "pixel-test", now = { 123L })
+    private var viewport by mutableStateOf(800.dp)
     private var visible by mutableStateOf(false)
     private var generation by mutableStateOf(0)
     private var note by mutableStateOf<NoteEntity?>(null)
@@ -71,7 +76,7 @@ class NoteEditorPixelsTest {
             WatchRssPhoneTheme(dynamicColor = false) {
                 focus = LocalFocusManager.current
                 val scope = rememberCoroutineScope()
-                Box(Modifier.size(400.dp, 800.dp)) {
+                Box(Modifier.size(400.dp, viewport)) {
                     if (visible) key(generation) {
                         NoteEditor(note, repository, onSaved = { visible = false }, scope, syncCloud = {
                             val outgoing = repository.allNotes()
@@ -170,6 +175,134 @@ class NoteEditorPixelsTest {
             assertSamePixels("${label}_round${round + 1}", before, after)
         }
         return before
+    }
+
+    private fun tapBody(x: Float, y: Float, duration: Long = 120): TextRange {
+        val body = ui.onNodeWithTag("note_editor_body").fetchSemanticsNode().boundsInRoot
+        val field = input().fetchSemanticsNode().boundsInRoot
+        val point = body.topLeft + Offset(x, y)
+        assertTrue("Tap $point outside field $field", field.contains(point))
+        ui.onNode(isRoot() and hasAnyDescendant(hasTestTag("note_body_input"))).performTouchInput {
+            down(point)
+            advanceEventTime(duration)
+            up()
+        }
+        ui.waitForIdle()
+        input().assertIsFocused()
+        return input().fetchSemanticsNode().config[SemanticsProperties.TextSelectionRange]
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w360dp-h720dp-notnight-xhdpi")
+    fun successiveTapsMoveRichCursorAfterViewportResizeAndScroll() {
+        dao.editorModes["pixel-note"] = "pixel-test" to false
+        mount(NoteLosslessSamples.userVocabBytes().toString(Charsets.UTF_8).repeat(3))
+        // Simulate the available height while the IME is shown, then after it closes.
+        tapBody(190f, 540f)
+        ui.runOnIdle { viewport = 420.dp }
+        ui.waitForIdle()
+        repeat(3) {
+            assertNotEquals(tapBody(120f, 101f), tapBody(420f, 155f, 80))
+        }
+        ui.runOnIdle { viewport = 720.dp }
+        ui.waitForIdle()
+        assertNotEquals(tapBody(240f, 420f), tapBody(130f, 100f))
+        ui.onNodeWithTag("note_editor_body").performTouchInput { swipeUp() }
+        ui.waitForIdle()
+        ui.mainClock.advanceTimeBy(1000)
+        assertFalse(scroll.isScrollInProgress)
+        repeat(3) {
+            assertNotEquals(tapBody(240f, 400f), tapBody(80f, 60f))
+            ui.mainClock.advanceTimeBy(350)
+        }
+        // rc10 moves input past a generated list prefix. Never insert into or
+        // ahead of the marker, even if the layout maps a tap to its start.
+        val beforeMarker = editableText()
+        val marker = tapBody(240f, 400f)
+        assertTrue(marker.collapsed)
+        assertTrue(beforeMarker.startsWith("1. ", marker.start))
+        input().performTextInput("ZX")
+        ui.waitForIdle()
+        val afterPrefix = marker.start + "1. ".length
+        assertEquals(beforeMarker.take(afterPrefix) + "ZX" + beforeMarker.drop(afterPrefix), editableText())
+
+        val oldText = editableText()
+        // Tap inside a visible word. The rich editor protects generated list prefixes.
+        val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+        input().performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        val layout = layouts.single()
+        val textOrigin = input().fetchSemanticsNode().positionInRoot -
+            ui.onNodeWithTag("note_editor_body").fetchSemanticsNode().positionInRoot
+        val target = (oldText.length / 3 until oldText.lastIndex).first { index ->
+            oldText[index - 1].isLetter() && oldText[index].isLetter() &&
+                (layout.getBoundingBox(index).center + textOrigin).y in 300f..600f
+        }
+        val glyph = layout.getBoundingBox(target)
+        val point = Offset(glyph.left + glyph.width * 0.25f, glyph.center.y) + textOrigin
+        val cursor = tapBody(point.x, point.y)
+        assertEquals(TextRange(target), cursor)
+        input().performTextInput("ZX")
+        ui.waitForIdle()
+        assertEquals(oldText.substring(0, cursor.start) + "ZX" + oldText.substring(cursor.start), editableText())
+    }
+
+    // Robolectric lacks the surface used by the Android selection lens.
+    @org.robolectric.annotation.Implements(android.widget.Magnifier::class)
+    class TestMagnifier {
+        @org.robolectric.annotation.Implementation fun show(x: Float, y: Float) = Unit
+        @org.robolectric.annotation.Implementation fun dismiss() = Unit
+    }
+
+    @Test @Config(shadows = [TestMagnifier::class])
+    fun successiveTapsMoveRichCursorAfterLongPressAndPreview() {
+        dao.editorModes["pixel-note"] = "pixel-test" to false
+        mount(List(12) { "alpha beta gamma delta epsilon repeated long paragraph" }.joinToString("\n\n"))
+        fun checkRepeated() {
+            val first = tapBody(40f, 28f)
+            val second = tapBody(180f, 28f, 80)
+            assertTrue("cursor unchanged $first $second", second.collapsed && second.start > first.start)
+        }
+        checkRepeated()
+        ui.onNodeWithTag("note_editor_body").performTouchInput { longClick(Offset(70f, 28f)) }
+        ui.waitForIdle()
+        val selection = input().fetchSemanticsNode().config[SemanticsProperties.TextSelectionRange]
+        assertFalse("long press did not select $selection", selection.collapsed)
+        checkRepeated()
+        tool("预览")
+        ui.onNodeWithText("编辑").performClick()
+        ui.waitForIdle()
+        checkRepeated()
+    }
+
+    @Test fun richTapRecoveryDoesNotClaimDragsMultiTouchOrLongPresses() {
+        val editor = RichTextState()
+        val taps = mutableListOf<Offset>()
+        ui.setContent {
+            // Simulate a field that consumes touch but leaves its caret unchanged.
+            Box(Modifier.size(240.dp)
+                .onUnmovedRichTap(editor, { true }) { taps.add(it) }
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) awaitPointerEvent().changes.forEach { it.consume() }
+                    }
+                })
+        }
+        val origin = Offset(90f, 90f)
+        ui.onRoot().performTouchInput {
+            down(origin)
+            moveTo(Offset(180f, 180f))
+            moveTo(origin)
+            up()
+            down(0, origin)
+            down(1, Offset(150f, 150f))
+            up(1)
+            up(0)
+            longClick(origin)
+        }
+        ui.waitForIdle()
+        assertTrue("Recovered a non-tap $taps", taps.isEmpty())
+        ui.onRoot().performTouchInput { click(origin) }
+        ui.waitForIdle()
+        assertEquals(listOf(origin), taps)
     }
 
     private fun input() = ui.onNodeWithTag("note_body_input")

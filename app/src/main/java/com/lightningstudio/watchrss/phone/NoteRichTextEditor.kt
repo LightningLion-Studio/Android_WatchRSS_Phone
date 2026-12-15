@@ -190,6 +190,35 @@ internal fun computeCursorScrollTarget(
     return clamped.takeIf { it != currentScrollPx }
 }
 
+// rc10 can consume a tap on scrolled, wrapped text without moving its caret.
+// Observe the release after the native field, before IME resize scrolls to the old caret.
+internal fun Modifier.onUnmovedRichTap(
+    editor: RichTextState,
+    canRecover: () -> Boolean,
+    onTap: (Offset) -> Unit
+): Modifier = pointerInput(editor) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        val previous = editor.selection
+        if (!previous.collapsed || !canRecover() || editor.composition != null ||
+            currentEvent.changes.size != 1
+        ) return@awaitEachGesture
+        while (true) {
+            val change = awaitPointerEvent(PointerEventPass.Final).changes.singleOrNull()
+                ?: return@awaitEachGesture
+            if (change.id != down.id ||
+                change.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis ||
+                (change.position - down.position).getDistance() > viewConfiguration.touchSlop ||
+                editor.selection != previous || editor.composition != null || !canRecover()
+            ) return@awaitEachGesture
+            if (!change.pressed) {
+                if (change.previousPressed && change.isConsumed) onTap(change.position)
+                return@awaitEachGesture
+            }
+        }
+    }
+}
+
 @Composable
 internal fun NoteEditor(
     note: NoteEntity?,
@@ -505,7 +534,23 @@ internal fun NoteEditor(
                                             .padding(
                                                 horizontal = editorContentPadding,
                                                 vertical = editorVerticalPadding
-                                            ),
+                                            )
+                                            .onUnmovedRichTap(
+                                                editor = editor,
+                                                canRecover = { editorFocused && !editorScrollState.isScrollInProgress }
+                                            ) { position ->
+                                                val layout = editorTextLayout ?: return@onUnmovedRichTap
+                                                // rc10 uses identity offset mapping. This modifier is inside
+                                                // the padding and scroll container, in the text's local space.
+                                                if (layout.layoutInput.text.text != editor.annotatedString.text) {
+                                                    return@onUnmovedRichTap
+                                                }
+                                                val offset = layout.getOffsetForPosition(position)
+                                                if (offset != editor.selection.start) {
+                                                    editor.selection = TextRange(offset)
+                                                    keyboardController?.show()
+                                                }
+                                            },
                                         onTextLayout = { editorTextLayout = it }
                                     )
                                 }

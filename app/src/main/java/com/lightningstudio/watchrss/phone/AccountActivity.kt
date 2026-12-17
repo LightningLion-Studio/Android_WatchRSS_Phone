@@ -271,6 +271,7 @@ internal fun AccountScreen(
     returnWhenCloudReady: Boolean = false,
     forceReauthentication: Boolean = false,
     accessCoordinatorOverride: com.lightningstudio.watchrss.phone.account.AppAccessCoordinator? = null,
+    membershipLinksOverride: com.lightningstudio.watchrss.phone.rollout.WeChatMembershipLinks? = null,
     isAccountPageActive: () -> Boolean = { true }
 ) {
     val session by accountRepository.session.collectAsState()
@@ -307,7 +308,7 @@ internal fun AccountScreen(
             showCloudInventory = false
         }
     }
-    val purchaseLauncher = rememberWeChatPurchaseLauncher()
+    val purchaseLauncher = rememberWeChatPurchaseLauncher(membershipLinksOverride)
     val sectionRequester = remember { BringIntoViewRequester() }
     var sectionReady by remember(session?.userId, initialSection) { mutableStateOf(false) }
     val sectionAnchor = Modifier.bringIntoViewRequester(sectionRequester)

@@ -3046,6 +3046,7 @@ internal fun DashboardPage(
             message = uiState.syncStatusMessage,
             error = uiState.syncStatusError,
             isBusy = uiState.isBusy,
+            onRetry = onSyncLibrary,
             onExportLog = onExportBluetoothLog,
             onDismissMessage = onDismissMessage,
             onDismiss = { showSyncTaskDetails = false }

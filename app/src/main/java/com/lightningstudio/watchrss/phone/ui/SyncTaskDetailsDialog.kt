@@ -20,6 +20,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -35,6 +36,7 @@ internal fun SyncTaskDetailsDialog(
     message: String?,
     error: String?,
     isBusy: Boolean,
+    onRetry: () -> Unit,
     onExportLog: () -> Unit,
     onDismissMessage: () -> Unit,
     onDismiss: () -> Unit
@@ -87,6 +89,13 @@ internal fun SyncTaskDetailsDialog(
                     TextButton(onClick = { showGuide = true }) { Text("导入与同步入门") }
                     TextButton(onClick = onExportLog, enabled = !isBusy) { Text("导出技术日志") }
                     if (!isBusy && (!message.isNullOrBlank() || !error.isNullOrBlank())) {
+                        TextButton(
+                            onClick = {
+                                onRetry()
+                                onDismissMessage()
+                            },
+                            modifier = Modifier.testTag("sync_details_retry")
+                        ) { Text("重试同步") }
                         TextButton(onClick = onDismissMessage) { Text("清除结果提示") }
                     }
                 }

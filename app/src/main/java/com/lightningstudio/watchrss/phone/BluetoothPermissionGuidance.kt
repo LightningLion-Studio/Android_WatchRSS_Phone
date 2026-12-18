@@ -13,10 +13,16 @@ import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 
+/** S 及以上同时要求连接与广播权限，否则手表无法发现手机侧连接服务。 */
+private val bluetoothPermissions = arrayOf(
+    Manifest.permission.BLUETOOTH_CONNECT,
+    Manifest.permission.BLUETOOTH_ADVERTISE
+)
+
 internal fun hasBluetoothConnectPermission(context: Context): Boolean =
-    Build.VERSION.SDK_INT < Build.VERSION_CODES.S || ContextCompat.checkSelfPermission(
-        context, Manifest.permission.BLUETOOTH_CONNECT
-    ) == PackageManager.PERMISSION_GRANTED
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.S || bluetoothPermissions.all {
+        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+    }
 
 /** Called only after an explicit connection/sync/preview action. */
 internal fun explainBluetoothPermissions(

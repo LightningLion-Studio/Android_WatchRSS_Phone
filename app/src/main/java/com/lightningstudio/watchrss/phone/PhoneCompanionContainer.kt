@@ -254,6 +254,17 @@ class PhoneCompanionContainer(context: Context) {
         BluetoothDebugLog(appContext)
     }
 
+    val diagnosticLogCollector: com.lightningstudio.watchrss.phone.support.DiagnosticLogCollector by lazy {
+        com.lightningstudio.watchrss.phone.support.DiagnosticLogCollector(this)
+    }
+
+    val diagnosticLogReporter: com.lightningstudio.watchrss.phone.support.DiagnosticLogReporter by lazy {
+        com.lightningstudio.watchrss.phone.support.DiagnosticLogReporter(
+            appContext,
+            accountEnvironment.backendBaseUrl
+        )
+    }
+
     val onboardingDraftStore: OnboardingDraftStore by lazy {
         OnboardingDraftStore(appContext)
     }

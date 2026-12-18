@@ -7,6 +7,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,6 +29,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,6 +40,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -213,7 +223,8 @@ internal fun OnboardingBody(
             text = title,
             style = MaterialTheme.typography.headlineMedium,
             fontWeight = FontWeight.Bold,
-            textAlign = TextAlign.Center
+            textAlign = TextAlign.Center,
+            modifier = Modifier.semantics { heading() }
         )
         Spacer(Modifier.height(14.dp))
         Text(
@@ -233,12 +244,16 @@ internal fun OnboardingBody(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ConsentStep(
     step: com.lightningstudio.watchrss.phone.onboarding.OnboardingStep,
     actions: OnboardingActions
 ) {
     var checked by rememberSaveable { mutableStateOf(false) }
+    var missingConsent by rememberSaveable { mutableStateOf(false) }
+    val consentArea = remember { BringIntoViewRequester() }
+    val scope = rememberCoroutineScope()
     StepColumn {
         OnboardingBody(
             icon = Icons.Default.CheckCircle,
@@ -262,14 +277,30 @@ private fun ConsentStep(
                 ) { Text("查看《隐私政策》") }
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(checked = checked, onCheckedChange = { checked = it })
-            Text("我已阅读并同意《用户协议》和《隐私政策》")
+        Column(Modifier.bringIntoViewRequester(consentArea)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = checked, onCheckedChange = {
+                    checked = it
+                    missingConsent = false
+                })
+                Text("我已阅读并同意《用户协议》和《隐私政策》")
+            }
+            if (missingConsent) {
+                Text(
+                    "请先勾选复选框，确认已阅读并同意《用户协议》和《隐私政策》后继续。",
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Assertive }
+                )
+            }
         }
         StepActions {
             Button(
-                onClick = actions.onAcceptPolicies,
-                enabled = checked,
+                onClick = {
+                    if (checked) actions.onAcceptPolicies() else {
+                        missingConsent = true
+                        scope.launch { consentArea.bringIntoView() }
+                    }
+                },
                 modifier = Modifier.fillMaxWidth()
             ) { Text("同意并继续") }
             TextButton(
@@ -285,7 +316,11 @@ private fun LoginVirtualStep(step: com.lightningstudio.watchrss.phone.onboarding
     StepColumn {
         CircularProgressIndicator(Modifier.padding(24.dp))
         Spacer(Modifier.height(16.dp))
-        Text(step.title, style = MaterialTheme.typography.titleLarge)
+        Text(
+            step.title,
+            style = MaterialTheme.typography.titleLarge,
+            modifier = Modifier.semantics { heading() }
+        )
         Spacer(Modifier.height(8.dp))
         Text(
             step.body,

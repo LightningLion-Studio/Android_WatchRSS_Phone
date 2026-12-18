@@ -242,7 +242,7 @@ class MainActivity : ComponentActivity() {
                     PaidAccessTransparencyCard(
                         product = state.order.product,
                         modifier = Modifier.padding(top = 8.dp),
-                        compact = true
+                        compact = false
                     )
                     GateMessage(
                         title = "等待支付确认",
@@ -390,11 +390,11 @@ class MainActivity : ComponentActivity() {
                     startPaymentPolling()
                 }
                 .onFailure {
-                    Toast.makeText(
+                    LatestToast.show(
                         this@MainActivity,
                         it.message ?: "订单创建失败",
-                        Toast.LENGTH_LONG
-                    ).show()
+                        android.widget.Toast.LENGTH_LONG
+                    )
                 }
         }
     }

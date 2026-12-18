@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -122,7 +123,7 @@ class ProfileActivity : ComponentActivity() {
                         startActivity(
                             Intent(
                                 this@ProfileActivity,
-                                ContactDeveloperActivity::class.java
+                                HelpCenterActivity::class.java
                             )
                         )
                     },
@@ -288,9 +289,7 @@ private fun ProfileScreen(
                     onManageDataClick = onManageDataClick,
                     onAboutClick = { onDetailSelected(ProfileDetailPage.ABOUT) },
                     onDocumentLibraryClick = onDocumentLibraryClick,
-                    onContactDeveloperClick = {
-                        onDetailSelected(ProfileDetailPage.CONTACT)
-                    },
+                    onContactDeveloperClick = onContactDeveloperClick,
                     onBeianClick = onBeianClick
                 )
             }
@@ -426,21 +425,31 @@ private fun BeianNumberText(onClick: () -> Unit) {
     val context = LocalContext.current
     val beianText = "浙ICP备2024111886号-5A"
 
-    Text(
-        text = beianText,
-        fontSize = 12.sp,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.roundedCombinedClickable(
-            shape = RoundedCornerShape(8.dp),
-            onClick = onClick,
-            onLongClick = {
-                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val clip = ClipData.newPlainText("备案号", beianText)
-                clipboard.setPrimaryClip(clip)
-                Toast.makeText(context, "备案号已复制", Toast.LENGTH_SHORT).show()
-            }
+    Box(
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .roundedCombinedClickable(
+                shape = RoundedCornerShape(8.dp),
+                onClickLabel = "查看备案信息",
+                role = androidx.compose.ui.semantics.Role.Button,
+                onLongClickLabel = "复制备案号",
+                onClick = onClick,
+                onLongClick = {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    val clip = ClipData.newPlainText("备案号", beianText)
+                    clipboard.setPrimaryClip(clip)
+                    LatestToast.show(context, "备案号已复制")
+                }
+            )
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = beianText,
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-    )
+    }
 }
 
 @Composable
@@ -581,7 +590,7 @@ private fun ProfileNavigation(
             )
             ProfileEntry(
                 title = "帮助与客服",
-                supportingText = "加入用户群，反馈问题或提出建议",
+                supportingText = "离线帮助、在线更新说明与人工客服",
                 icon = Icons.Default.SupportAgent,
                 onClick = onContactDeveloperClick
             )

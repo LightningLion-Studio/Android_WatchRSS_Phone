@@ -38,6 +38,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -133,8 +134,7 @@ fun CapsuleFloatingButton(
     content: @Composable RowScope.() -> Unit
 ) {
     val surfaceAlpha = if (isSystemInDarkTheme()) 0.12f else 0.5f
-    val isDark = isSystemInDarkTheme()
-    val contentColor = if (isDark) Color.White else Color.Black
+    val contentColor = MaterialTheme.colorScheme.onSurface
     Box(
         modifier = modifier
             .liquidGlassBackdrop(
@@ -145,6 +145,7 @@ fun CapsuleFloatingButton(
             .roundedClickable(
                 shape = RoundedCornerShape(percent = 50),
                 enabled = enabled,
+                role = Role.Button,
                 onClick = onClick
             )
             .padding(PaddingValues(horizontal = 20.dp, vertical = 12.dp))

@@ -142,6 +142,7 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -388,6 +389,7 @@ fun MainScreen(
     onShowManualConflictOptions: () -> Unit,
     onDismissMessage: () -> Unit,
     onDismissSupportAlert: () -> Unit,
+    onUploadDiagnosticLogs: () -> Unit = {},
     onDownloadSourceOffline: (String) -> Unit = {},
     onDownloadArticleOffline: (String) -> Unit = {},
     tipSuppression: TipSuppressionState? = null,
@@ -2303,6 +2305,10 @@ fun MainScreen(
             title = alert.title,
             message = alert.message,
             errorDetails = alert.errorDetails,
+            reportState = alert.reportState,
+            reportCode = alert.reportCode,
+            reportDetail = alert.reportDetail,
+            onUploadDiagnosticLogs = onUploadDiagnosticLogs,
             onDismiss = onDismissSupportAlert
         )
     }
@@ -3023,6 +3029,28 @@ internal fun DashboardPage(
     modifier: Modifier = Modifier
 ) {
     val useDashboardTopBar = windowInfo.navigationType == AdaptiveNavigationType.Rail
+    var showSyncTaskDetails by remember { mutableStateOf(false) }
+    var showQuickStartGuide by remember { mutableStateOf(false) }
+    val hasNoContent = uiState.rssSources.isEmpty() &&
+        articlesBySource.values.all { it.isEmpty() } &&
+        uiState.importedContentArticles.isEmpty() &&
+        uiState.independentArticles.isEmpty()
+    if (showQuickStartGuide) {
+        QuickStartGuideDialog(onDismiss = { showQuickStartGuide = false })
+    }
+    if (showSyncTaskDetails) {
+        SyncTaskDetailsDialog(
+            transportLabel = uiState.syncTransportLabel,
+            progress = uiState.syncProgress,
+            phases = emptyList(),
+            message = uiState.syncStatusMessage,
+            error = uiState.syncStatusError,
+            isBusy = uiState.isBusy,
+            onExportLog = onExportBluetoothLog,
+            onDismissMessage = onDismissMessage,
+            onDismiss = { showSyncTaskDetails = false }
+        )
+    }
     Column(modifier = modifier.fillMaxSize()) {
         if (useDashboardTopBar) {
             MainTopBar(
@@ -3054,6 +3082,14 @@ internal fun DashboardPage(
                 ),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                if (hasNoContent) {
+                    item {
+                        HomeEmptyLibraryGuideCard(
+                            onImportFirstContent = onOpenImports,
+                            onViewQuickStart = { showQuickStartGuide = true }
+                        )
+                    }
+                }
                 if (showStorageCleanupReminder) {
                     item {
                         StorageCleanupReminderCard(
@@ -3086,7 +3122,8 @@ internal fun DashboardPage(
                                     onClearPhoneLibrary = onClearPhoneLibrary,
                                     onClearWatchLibrary = onClearWatchLibrary,
                                     onExportBluetoothLog = onExportBluetoothLog,
-                                    onDismissMessage = onDismissMessage
+                                    onDismissMessage = onDismissMessage,
+                                    onOpenTaskDetails = { showSyncTaskDetails = true }
                                 )
                                 DashboardCloudSyncBanner()
                                 DashboardImportCard(onClick = onOpenImports)
@@ -3124,7 +3161,8 @@ internal fun DashboardPage(
                             onClearPhoneLibrary = onClearPhoneLibrary,
                             onClearWatchLibrary = onClearWatchLibrary,
                             onExportBluetoothLog = onExportBluetoothLog,
-                            onDismissMessage = onDismissMessage
+                            onDismissMessage = onDismissMessage,
+                            onOpenTaskDetails = { showSyncTaskDetails = true }
                         )
                     }
                     item { DashboardCloudSyncBanner() }
@@ -3303,6 +3341,54 @@ private fun TokenUsageCard(
 }
 
 @Composable
+private fun HomeEmptyLibraryGuideCard(
+    onImportFirstContent: () -> Unit,
+    onViewQuickStart: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    ElevatedCard(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("home_empty_guide")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null)
+            Text(
+                text = "还没有阅读内容",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "先导入网页、RSS 或 TXT／EPUB，再连接手表同步。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+            Button(
+                onClick = onImportFirstContent,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("home_empty_import")
+            ) {
+                Text("导入第一份内容")
+            }
+            TextButton(
+                onClick = onViewQuickStart,
+                modifier = Modifier.testTag("home_empty_quick_start")
+            ) {
+                Text("查看四步入门")
+            }
+        }
+    }
+}
+
+@Composable
 private fun SyncStatusCard(
     transportLabel: String,
     message: String?,
@@ -3316,7 +3402,8 @@ private fun SyncStatusCard(
     onClearPhoneLibrary: () -> Unit,
     onClearWatchLibrary: () -> Unit,
     onExportBluetoothLog: () -> Unit,
-    onDismissMessage: () -> Unit
+    onDismissMessage: () -> Unit,
+    onOpenTaskDetails: () -> Unit = {}
 ) {
     var showForceSyncDialog by remember { mutableStateOf(false) }
     var destructiveAction by remember { mutableStateOf<DestructiveLibraryAction?>(null) }
@@ -3446,6 +3533,14 @@ private fun SyncStatusCard(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("日志")
                 }
+            }
+            TextButton(
+                onClick = onOpenTaskDetails,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("dashboard_sync_details")
+            ) {
+                Text("同步任务详情")
             }
         }
     }

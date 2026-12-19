@@ -206,7 +206,9 @@ class MainViewModel(
     private val backupService: WatchRssBackupService,
     private val tipManager: TipManager,
     private val onLocalContentChanged: () -> Unit = {},
-    private val offlineDownloadManager: OfflineDownloadManager? = null
+    private val offlineDownloadManager: OfflineDownloadManager? = null,
+    private val diagnosticLogReporter: com.lightningstudio.watchrss.phone.support.DiagnosticLogReporter? = null,
+    private val diagnosticLogCollector: com.lightningstudio.watchrss.phone.support.DiagnosticLogCollector? = null
 ) : ViewModel() {
     private var pendingLocalContentInspection: PhoneLocalContentImportInspection? = null
     private val _toastEvent = MutableSharedFlow<String>(extraBufferCapacity = 1)
@@ -324,6 +326,60 @@ class MainViewModel(
 
     fun dismissSupportAlert() {
         sessionState.value = sessionState.value.copy(supportAlert = null)
+    }
+
+    /**
+     * 经用户同意后收集手机与可读取的手表诊断日志，加密上传并回填 6 位排查码。
+     * 排查码 24 小时内有效，用于人工客服定位问题。
+     */
+    fun uploadDiagnosticLogs() {
+        val alert = sessionState.value.supportAlert ?: return
+        if (alert.reportState == "uploading" || alert.reportState == "uploaded") return
+        val collector = diagnosticLogCollector
+        val reporter = diagnosticLogReporter
+        if (collector == null || reporter == null) {
+            updateSupportAlertReport(
+                state = "failed",
+                detail = "诊断日志服务暂不可用，请稍后重试或直接联系客服。"
+            )
+            return
+        }
+        updateSupportAlertReport(state = "uploading", detail = "正在收集诊断日志…")
+        viewModelScope.launch {
+            try {
+                val (text, detail) = collector.collect()
+                val receipt = reporter.upload(text) { progress ->
+                    updateSupportAlertReport(state = "uploading", detail = progress)
+                }
+                updateSupportAlertReport(
+                    state = "uploaded",
+                    code = receipt.code,
+                    detail = "$detail 排查码 24 小时内有效，请复制后发给客服。"
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                updateSupportAlertReport(
+                    state = "failed",
+                    detail = e.message?.takeIf { it.isNotBlank() } ?: "上传失败，请稍后重试。"
+                )
+            }
+        }
+    }
+
+    private fun updateSupportAlertReport(
+        state: String,
+        code: String = "",
+        detail: String = ""
+    ) {
+        val alert = sessionState.value.supportAlert ?: return
+        sessionState.value = sessionState.value.copy(
+            supportAlert = alert.copy(
+                reportState = state,
+                reportCode = code,
+                reportDetail = detail
+            )
+        )
     }
 
     private fun showSupportAlert(title: String, message: String, errorDetails: String? = null) {

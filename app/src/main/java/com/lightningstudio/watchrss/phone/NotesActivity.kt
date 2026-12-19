@@ -192,9 +192,9 @@ private fun NotesScreen(
                 runCatching { syncCloud() }
                 count
             }.onSuccess { count ->
-                Toast.makeText(context, "已导入 $count 条备忘录", Toast.LENGTH_SHORT).show()
+                LatestToast.show(context, "已导入 $count 条备忘录")
             }.onFailure { throwable ->
-                Toast.makeText(context, "ZIP 导入失败：${throwable.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+                LatestToast.show(context, "ZIP 导入失败：${throwable.message ?: "未知错误"}", Toast.LENGTH_LONG)
             }
         }
     }
@@ -212,9 +212,9 @@ private fun NotesScreen(
                 runCatching { syncCloud() }
                 note
             }.onSuccess { note ->
-                Toast.makeText(context, "已导入备忘录：${note.title}", Toast.LENGTH_SHORT).show()
+                LatestToast.show(context, "已导入备忘录：${note.title}")
             }.onFailure { throwable ->
-                Toast.makeText(context, "Markdown 导入失败：${throwable.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+                LatestToast.show(context, "Markdown 导入失败：${throwable.message ?: "未知错误"}", Toast.LENGTH_LONG)
             }
         }
     }
@@ -227,9 +227,9 @@ private fun NotesScreen(
                 runCatching { syncCloud() }
                 count
             }.onSuccess { count ->
-                Toast.makeText(context, "已导入 $count 条备忘录", Toast.LENGTH_SHORT).show()
+                LatestToast.show(context, "已导入 $count 条备忘录")
             }.onFailure { throwable ->
-                Toast.makeText(context, "目录导入失败：${throwable.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+                LatestToast.show(context, "目录导入失败：${throwable.message ?: "未知错误"}", Toast.LENGTH_LONG)
             }
         }
     }

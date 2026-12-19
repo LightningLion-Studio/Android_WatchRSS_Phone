@@ -8,6 +8,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,6 +33,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -41,6 +46,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -208,6 +216,7 @@ private fun WelcomeStep(onContinue: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AgreementStep(
     onOpenAgreement: () -> Unit,
@@ -216,6 +225,9 @@ private fun AgreementStep(
     onReject: () -> Unit
 ) {
     var checked by rememberSaveable { mutableStateOf(false) }
+    var missingConsent by rememberSaveable { mutableStateOf(false) }
+    val consentArea = remember { BringIntoViewRequester() }
+    val scope = rememberCoroutineScope()
     Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
         OobeBody(
             icon = Icons.Default.Lock,
@@ -233,15 +245,31 @@ private fun AgreementStep(
                 }
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(checked = checked, onCheckedChange = { checked = it })
-            Text("我已阅读并同意《用户协议》和《隐私政策》")
+        Column(Modifier.bringIntoViewRequester(consentArea)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = checked, onCheckedChange = {
+                    checked = it
+                    missingConsent = false
+                })
+                Text("我已阅读并同意《用户协议》和《隐私政策》")
+            }
+            if (missingConsent) {
+                Text(
+                    "请先勾选复选框，确认已阅读并同意《用户协议》和《隐私政策》后继续。",
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Assertive }
+                )
+            }
         }
     }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Button(
-            onClick = onAccept,
-            enabled = checked,
+            onClick = {
+                    if (checked) onAccept() else {
+                        missingConsent = true
+                        scope.launch { consentArea.bringIntoView() }
+                    }
+                },
             modifier = Modifier.fillMaxWidth()
         ) {
             Text("同意并继续")

@@ -2040,6 +2040,7 @@ internal fun AccountScreen(
                     return@AccountPageScaffold
                 }
                 AccountIdentityPanel(summary = session?.phoneMasked ?: "未登录")
+                PublicLegalLinks()
                 val accessSummary = when (val access = appAccessState) {
                     is AppAccessState.Authorized -> access.summary
                     is AppAccessState.PurchaseRequired -> access.summary
@@ -2061,7 +2062,7 @@ internal fun AccountScreen(
                             }
                             PaidAccessTransparencyCard(
                                 product = accessSummary.product,
-                                compact = true
+                                compact = false
                             )
                             Button(onClick = { showPaymentAgreement = true }) {
                                 Text("购买手机版设备授权 ¥6")

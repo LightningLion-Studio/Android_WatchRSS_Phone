@@ -39,6 +39,8 @@ import com.lightningstudio.watchrss.phone.data.importer.classifyLocalFileImport
 import com.lightningstudio.watchrss.phone.data.note.NoteImportExportService
 import com.lightningstudio.watchrss.phone.pairing.WatchPairingDeepLink
 import com.lightningstudio.watchrss.phone.ui.MainScreen
+import com.lightningstudio.watchrss.phone.ui.shouldShowFirstUseGuide
+import com.lightningstudio.watchrss.phone.ui.shouldSuppressFirstUseGuideForNewIntent
 import com.lightningstudio.watchrss.phone.tips.TipParameters
 import com.lightningstudio.watchrss.phone.tips.TipParameterValues
 import com.lightningstudio.watchrss.phone.tips.ui.TipOverlayHost
@@ -82,6 +84,7 @@ class HomeActivity : ComponentActivity() {
     }
 
     private val pendingSupportDestination = mutableStateOf<String?>(null)
+    private val suppressQuickStartForNewIntent = mutableStateOf(false)
 
     private val viewModel: MainViewModel by viewModels {
         val container = (application as PhoneCompanionApplication).container
@@ -93,7 +96,9 @@ class HomeActivity : ComponentActivity() {
             container.backupService,
             container.tipManager,
             container::requestCloudSyncAfterLocalChange,
-            container.offlineDownloadManager
+            container.offlineDownloadManager,
+            container.diagnosticLogReporter,
+            container.diagnosticLogCollector
         )
     }
 
@@ -119,13 +124,11 @@ class HomeActivity : ComponentActivity() {
     private var homeScreenStartedAt: Long = 0L
 
     private val bluetoothPermissionsLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-            if (result.isNotEmpty() && result.all { (permission, granted) ->
-                    granted || permission == android.Manifest.permission.BLUETOOTH_SCAN
-                }) {
-                pendingBluetoothAction?.invoke()
-            }
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            val action = pendingBluetoothAction
             pendingBluetoothAction = null
+            if (hasRequiredBluetoothPermissions()) action?.invoke()
+            else showBluetoothPermissionDenied(this)
         }
 
     private val exportBackupLauncher =
@@ -193,6 +196,26 @@ class HomeActivity : ComponentActivity() {
                 WatchSyncBindingHost(viewModel)
                 ProvideReaderPreset(container.readerPresetRepository) {
                     val state by viewModel.uiState.collectAsState()
+                    val guidePreferences = remember {
+                        this@HomeActivity
+                            .getSharedPreferences("watchrss_quick_start", MODE_PRIVATE)
+                    }
+                    val quickStartVisible = androidx.compose.runtime.saveable.rememberSaveable {
+                        mutableStateOf(shouldShowFirstUseGuide(
+                            alreadySeen = guidePreferences.getBoolean("seen", false),
+                            action = intent.action,
+                            hasSupportDestination = intent.hasExtra(EXTRA_SUPPORT_DESTINATION)
+                        ))
+                    }
+                    LaunchedEffect(suppressQuickStartForNewIntent.value) {
+                        if (suppressQuickStartForNewIntent.value) quickStartVisible.value = false
+                    }
+                    if (quickStartVisible.value && pendingAnnouncement.value == null && pendingReviewPrompt.value == null) {
+                        com.lightningstudio.watchrss.phone.ui.QuickStartGuideDialog(onDismiss = {
+                            quickStartVisible.value = false
+                            guidePreferences.edit().putBoolean("seen", true).apply()
+                        })
+                    }
                     val updateState by appUpdateDownloader.state.collectAsState()
                     val currentStorageUsedBytes by storageUsedBytes
                     val currentStorageCleanableBytes by storageCleanableBytes
@@ -201,7 +224,7 @@ class HomeActivity : ComponentActivity() {
 
                     LaunchedEffect(Unit) {
                         viewModel.toastEvent.collect { msg ->
-                            Toast.makeText(this@HomeActivity, msg, Toast.LENGTH_SHORT).show()
+                            LatestToast.show(this@HomeActivity, msg)
                         }
                     }
 
@@ -312,6 +335,7 @@ class HomeActivity : ComponentActivity() {
                     onShowManualConflictOptions = viewModel::showManualConflictOptions,
                     onDismissMessage = viewModel::clearMessage,
                     onDismissSupportAlert = viewModel::dismissSupportAlert,
+                    onUploadDiagnosticLogs = viewModel::uploadDiagnosticLogs,
                     onImportFile = ::selectLocalFile,
                     onDownloadSourceOffline = viewModel::downloadSourceOffline,
                     onDownloadArticleOffline = viewModel::downloadArticleOffline,
@@ -455,26 +479,25 @@ class HomeActivity : ComponentActivity() {
                 pendingReviewPrompt.value = moment
             }
         }
-        ensureBluetoothPermissions {
-            (application as PhoneCompanionApplication).startWatchBaseStationIfPermitted()
-        }
+        // Reuse permissions already granted; first launch must not request them.
+        (application as PhoneCompanionApplication).startWatchBaseStationIfPermitted()
     }
 
     private fun launchStoreUpdateOrFallback(versionCode: Int) {
         if (OppoMarketLauncher.launchUpdate(this, versionCode)) return
 
-        Toast.makeText(this, "无法打开 OPPO 软件商店，正在检查 APK 更新", Toast.LENGTH_SHORT).show()
+        LatestToast.show(this, "无法打开 OPPO 软件商店，正在检查 APK 更新")
         lifecycleScope.launch {
             // The user explicitly requested this update, so a prior "later" dismissal
             // must not hide an otherwise usable APK fallback.
             val announcement = announcementRepository.check(includeDismissed = true)
             pendingAnnouncement.value = announcement
             if (announcement == null) {
-                Toast.makeText(
+                LatestToast.show(
                     this@HomeActivity,
                     "软件商店不可用，未能获取可用的 APK 更新",
-                    Toast.LENGTH_LONG
-                ).show()
+                    android.widget.Toast.LENGTH_LONG
+                )
             }
         }
     }
@@ -522,6 +545,13 @@ class HomeActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         pendingSupportDestination.value = intent.getStringExtra(EXTRA_SUPPORT_DESTINATION)
+        if (shouldSuppressFirstUseGuideForNewIntent(
+                action = intent.action,
+                hasSupportDestination = intent.hasExtra(EXTRA_SUPPORT_DESTINATION)
+            )
+        ) {
+            suppressQuickStartForNewIntent.value = true
+        }
         handleInboundIntent(intent)
     }
 
@@ -540,9 +570,24 @@ class HomeActivity : ComponentActivity() {
             action()
             return
         }
-        pendingBluetoothAction = action
-        bluetoothPermissionsLauncher.launch(missing.toTypedArray())
+        explainBluetoothPermissions(
+            this, missing.toTypedArray(),
+            onRequest = {
+                pendingBluetoothAction = action
+                bluetoothPermissionsLauncher.launch(missing.toTypedArray())
+            },
+            onCancel = { pendingBluetoothAction = null }
+        )
     }
+
+    private fun hasRequiredBluetoothPermissions(): Boolean =
+        android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S || listOf(
+            android.Manifest.permission.BLUETOOTH_CONNECT,
+            android.Manifest.permission.BLUETOOTH_ADVERTISE
+        ).all { permission ->
+            ContextCompat.checkSelfPermission(this, permission) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
 
     private fun exportBluetoothLog() {
         // Probing a paired watch can take a few seconds. Show progress before the

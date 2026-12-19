@@ -13,6 +13,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
@@ -28,6 +31,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.kyant.backdrop.*
 import com.kyant.backdrop.backdrops.*
@@ -72,7 +76,8 @@ fun GlassTabBar(
                         mediumMaxWidth = 560.dp,
                         expandedMaxWidth = 640.dp
                     )
-                    .fillMaxHeight(),
+                    .fillMaxHeight()
+                    .selectableGroup(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -83,8 +88,10 @@ fun GlassTabBar(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
-                            .roundedClickable(
-                                shape = RoundedCornerShape(16.dp),
+                            .clip(RoundedCornerShape(16.dp))
+                            .selectable(
+                                selected = isSelected,
+                                role = Role.Tab,
                                 onClick = { onTabSelected(tab) }
                             )
                             .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -118,6 +125,7 @@ fun GlassButton(
             .roundedClickable(
                 shape = RoundedCornerShape(percent = 50),
                 enabled = enabled,
+                role = Role.Button,
                 onClick = onClick
             )
             .padding(horizontal = 8.dp, vertical = 6.dp),
@@ -144,7 +152,8 @@ fun LiquidGlassSegment(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val primaryColor = MaterialTheme.colorScheme.primary
+    val selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer
+    val selectedContentColor = MaterialTheme.colorScheme.onSecondaryContainer
     val isDark = isSystemInDarkTheme()
     Box(
         modifier = modifier
@@ -169,7 +178,9 @@ fun LiquidGlassSegment(
             .padding(horizontal = 4.dp, vertical = 4.dp)
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .selectableGroup(),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -178,7 +189,9 @@ fun LiquidGlassSegment(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .clickable(
+                        .selectable(
+                            selected = isSelected,
+                            role = Role.Tab,
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                             onClick = { onSelect(index) }
@@ -199,7 +212,7 @@ fun LiquidGlassSegment(
                                         lens(8f.dp.toPx(), 16f.dp.toPx())
                                     },
                                     onDrawSurface = {
-                                        drawRect(primaryColor.copy(alpha = 0.7f))
+                                        drawRect(selectedContainerColor)
                                     }
                                 )
                         )
@@ -207,7 +220,11 @@ fun LiquidGlassSegment(
                     Text(
                         text = label,
                         style = MaterialTheme.typography.labelLarge,
-                        color = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (isSelected) {
+                            selectedContentColor
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                 }
             }

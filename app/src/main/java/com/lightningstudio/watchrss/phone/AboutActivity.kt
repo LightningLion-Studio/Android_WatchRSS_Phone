@@ -76,6 +76,7 @@ fun AboutScreen(
     val remoteItems by produceState(emptyList<AboutSectionItem>(), app) {
         value = app.container.aboutSectionRepository.load()
     }
+    val context = LocalContext.current
     var visible by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
@@ -140,6 +141,13 @@ fun AboutScreen(
                             if (remoteItems.isNotEmpty()) {
                                 RemoteAboutSection(remoteItems)
                             }
+                            LegalDocumentSection(
+                                title = "付费服务协议",
+                                description = "查看手机版设备授权的付费内容与退款规则",
+                                onClick = {
+                                    context.startActivity(LegalDocumentActivity.createIntent(context, LegalDocument.PAID_SERVICE_AGREEMENT))
+                                }
+                            )
                             Spacer(modifier = Modifier.height(64.dp))
                         }
                     }
@@ -283,19 +291,29 @@ private fun BeianNumberText(onClick: () -> Unit) {
     val context = LocalContext.current
     val beianText = "浙ICP备2024111886号-5A"
 
-    Text(
-        text = beianText,
-        fontSize = 12.sp,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.roundedCombinedClickable(
-            shape = RoundedCornerShape(8.dp),
-            onClick = onClick,
-            onLongClick = {
-                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val clip = ClipData.newPlainText("备案号", beianText)
-                clipboard.setPrimaryClip(clip)
-                Toast.makeText(context, "备案号已复制", Toast.LENGTH_SHORT).show()
-            }
+    Box(
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .roundedCombinedClickable(
+                shape = RoundedCornerShape(8.dp),
+                onClickLabel = "查看备案信息",
+                role = androidx.compose.ui.semantics.Role.Button,
+                onLongClickLabel = "复制备案号",
+                onClick = onClick,
+                onLongClick = {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    val clip = ClipData.newPlainText("备案号", beianText)
+                    clipboard.setPrimaryClip(clip)
+                    LatestToast.show(context, "备案号已复制")
+                }
+            )
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = beianText,
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-    )
+    }
 }

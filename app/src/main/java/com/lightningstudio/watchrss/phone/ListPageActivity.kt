@@ -117,7 +117,9 @@ class ListPageActivity : ComponentActivity() {
             container.backupService,
             container.tipManager,
             container::requestCloudSyncAfterLocalChange,
-            container.offlineDownloadManager
+            container.offlineDownloadManager,
+            container.diagnosticLogReporter,
+            container.diagnosticLogCollector
         )
     }
     private val noteImportService by lazy {
@@ -154,7 +156,7 @@ class ListPageActivity : ComponentActivity() {
 
                 LaunchedEffect(Unit) {
                     viewModel.toastEvent.collect { msg ->
-                        Toast.makeText(this@ListPageActivity, msg, Toast.LENGTH_SHORT).show()
+                        LatestToast.show(this@ListPageActivity, msg)
                     }
                 }
 
@@ -231,6 +233,7 @@ class ListPageActivity : ComponentActivity() {
                     },
                     onDismissMessage = viewModel::clearMessage,
                     onDismissSupportAlert = viewModel::dismissSupportAlert,
+                    onUploadDiagnosticLogs = viewModel::uploadDiagnosticLogs,
                     onDownloadSourceOffline = viewModel::downloadSourceOffline,
                     onDownloadArticleOffline = viewModel::downloadArticleOffline,
                 )
@@ -450,6 +453,7 @@ fun ListPageScreen(
     onImportFile: () -> Unit,
     onDismissMessage: () -> Unit,
     onDismissSupportAlert: () -> Unit,
+    onUploadDiagnosticLogs: () -> Unit = {},
     onDownloadSourceOffline: (String) -> Unit = {},
     onDownloadArticleOffline: (String) -> Unit = {}
 ) {
@@ -522,6 +526,8 @@ fun ListPageScreen(
                         AppCard(
                             interactionModifier = Modifier.roundedClickable(
                                 shape = RoundedCornerShape(16.dp),
+                                onClickLabel = "关闭提示",
+                                role = androidx.compose.ui.semantics.Role.Button,
                                 onClick = onDismissMessage
                             )
                         ) {
@@ -536,6 +542,8 @@ fun ListPageScreen(
                         AppCard(
                             interactionModifier = Modifier.roundedClickable(
                                 shape = RoundedCornerShape(16.dp),
+                                onClickLabel = "关闭提示",
+                                role = androidx.compose.ui.semantics.Role.Button,
                                 onClick = onDismissMessage
                             )
                         ) {
@@ -549,7 +557,8 @@ fun ListPageScreen(
                     }
                     if (uiState.error != null || uiState.message?.contains("失败") == true) {
                         SupportContactInlineFooter(
-                            hint = "操作遇到问题？联系客服并提供上方提示"
+                            hint = "操作遇到问题？联系客服并提供上方提示",
+                            topic = com.lightningstudio.watchrss.phone.help.HelpTopic.IMPORT
                         )
                     }
                 }
@@ -561,6 +570,10 @@ fun ListPageScreen(
                     title = alert.title,
                     message = alert.message,
                     errorDetails = alert.errorDetails,
+                    reportState = alert.reportState,
+                    reportCode = alert.reportCode,
+                    reportDetail = alert.reportDetail,
+                    onUploadDiagnosticLogs = onUploadDiagnosticLogs,
                     onDismiss = onDismissSupportAlert
                 )
             }

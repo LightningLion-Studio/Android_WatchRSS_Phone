@@ -105,6 +105,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.SpanStyle
@@ -989,6 +990,23 @@ private const val NoteEditorImageUrlPrefix = "watchrss-note-image:"
 
 private fun String.escapeMarkdownLabel(): String = replace("\\", "\\\\").replace("]", "\\]")
 
+private fun String.unescapeMarkdownLabel(): String {
+    val result = StringBuilder(length)
+    var index = 0
+    while (index < length) {
+        val current = this[index]
+        val next = getOrNull(index + 1)
+        if (current == '\\' && next != null && (next == '\\' || next == '[' || next == ']')) {
+            result.append(next)
+            index += 2
+        } else {
+            result.append(current)
+            index++
+        }
+    }
+    return result.toString()
+}
+
 private fun String.toNoteEditorImagePayload(): NoteEditorImagePayload? {
     if (!startsWith(NoteEditorImageUrlPrefix)) return null
     val encoded = removePrefix(NoteEditorImageUrlPrefix)
@@ -1009,10 +1027,10 @@ private val NoteEditorHtmlLinkRegex = Regex(
     """(?is)<a\b[^>]*\bhref=[\"'](watchrss-note-image:[^\"']+)[\"'][^>]*>.*?</a>"""
 )
 private val NoteEditorMarkdownLinkRegex = Regex(
-    """\[[^]]*]\((watchrss-note-image:[^)\s]+)\)"""
+    """\[(?:\\.|[^\]])*\]\((watchrss-note-image:[^)\s]+)\)"""
 )
 private val NoteMarkdownImageRegex = Regex(
-    """!\[([^]]*)]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)"""
+    """!\[((?:\\.|[^\]])*)\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)"""
 )
 
 internal fun String.toNoteEditorMarkup(): String {
@@ -1025,7 +1043,7 @@ internal fun String.toNoteEditorMarkup(): String {
         if (!path.startsWith("assets/")) return@replace match.value
         val payload = NoteEditorImagePayload(
             path = path,
-            description = match.groupValues[1],
+            description = match.groupValues[1].unescapeMarkdownLabel(),
             widthSp = 320,
             heightSp = 240
         )
@@ -1912,8 +1930,13 @@ private fun ColorMenuItem(option: NoteTextColor, selected: Boolean, onClick: () 
     Row(
         modifier = Modifier
             .width(148.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
+            .clickable(
+                onClickLabel = "设置文字颜色：${option.label}",
+                role = Role.Button,
+                onClick = onClick
+            )
             .padding(horizontal = 8.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {

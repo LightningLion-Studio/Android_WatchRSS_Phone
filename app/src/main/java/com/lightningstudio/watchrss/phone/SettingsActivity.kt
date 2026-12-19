@@ -123,6 +123,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.input.pointer.pointerInput
@@ -131,6 +132,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -588,15 +590,29 @@ internal fun ReaderSettingsHost(
             watchPreviewStarting = false
         }
     }
+    fun missingBluetoothPermissions(): Array<String> = if (
+        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+    ) {
+        listOf(
+            android.Manifest.permission.BLUETOOTH_CONNECT,
+            android.Manifest.permission.BLUETOOTH_ADVERTISE
+        ).filter { permission ->
+            ContextCompat.checkSelfPermission(context, permission) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        }.toTypedArray()
+    } else {
+        emptyArray()
+    }
+    fun hasRequiredBluetoothPermissions(): Boolean = missingBluetoothPermissions().isEmpty()
     val bluetoothPermissionLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-            val canConnect = result.isNotEmpty() && ContextCompat.checkSelfPermission(
-                context, android.Manifest.permission.BLUETOOTH_CONNECT
-            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-            if (syncAfterPermission && canConnect) syncNow()
-            if (previewAfterPermission && canConnect) startWatchPreview()
+            val shouldSync = syncAfterPermission
+            val shouldPreview = previewAfterPermission
             syncAfterPermission = false
             previewAfterPermission = false
+            if (hasRequiredBluetoothPermissions()) {
+                if (shouldSync) syncNow()
+                if (shouldPreview) startWatchPreview()
+            } else if (shouldSync || shouldPreview) showBluetoothPermissionDenied(context)
         }
     fun missingWatchPermissions(): Array<String> =
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S)
@@ -609,7 +625,11 @@ internal fun ReaderSettingsHost(
         val missing = missingWatchPermissions()
         if (missing.isEmpty()) syncNow() else {
             syncAfterPermission = true
-            bluetoothPermissionLauncher.launch(missing)
+            explainBluetoothPermissions(
+                context, missing,
+                onRequest = { bluetoothPermissionLauncher.launch(missing) },
+                onCancel = { syncAfterPermission = false; previewAfterPermission = false }
+            )
         }
     }
 
@@ -621,7 +641,11 @@ internal fun ReaderSettingsHost(
         val missing = missingWatchPermissions()
         if (missing.isEmpty()) startWatchPreview() else {
             previewAfterPermission = true
-            bluetoothPermissionLauncher.launch(missing)
+            explainBluetoothPermissions(
+                context, missing,
+                onRequest = { bluetoothPermissionLauncher.launch(missing) },
+                onCancel = { syncAfterPermission = false; previewAfterPermission = false }
+            )
         }
     }
 
@@ -1133,7 +1157,8 @@ internal fun ReaderSettingsHost(
                                 SettingsPage.APP -> "应用功能"
                                 SettingsPage.BACKGROUND_IMPORT -> "背景导入设置"
                                 SettingsPage.STORAGE -> "存储空间"
-                            }
+                            },
+                            modifier = Modifier.semantics { heading() }
                         )
                     },
                     navigationIcon = {
@@ -2623,9 +2648,6 @@ private fun PresetEditor(
                         checked = watchPreviewEnabled || watchPreviewStarting,
                         onCheckedChange = onWatchPreviewChanged
                     )
-                },
-                modifier = Modifier.clickable {
-                    onWatchPreviewChanged(!(watchPreviewEnabled || watchPreviewStarting))
                 }
             )
         }
@@ -2911,7 +2933,12 @@ private fun CategoryTypographyEntry(
                     )
                 }
             },
-            modifier = Modifier.clickable(enabled = enabled, onClick = onOpen)
+            modifier = Modifier.clickable(
+                enabled = enabled,
+                onClickLabel = "调整分类字体",
+                role = Role.Button,
+                onClick = onOpen
+            )
         )
     }
 }
@@ -3578,7 +3605,11 @@ private fun FontImportSourceDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
-                        .clickable(onClick = onSystemFont)
+                        .clickable(
+                            onClickLabel = "选择系统字体",
+                            role = Role.Button,
+                            onClick = onSystemFont
+                        )
                 )
                 ListItem(
                     headlineContent = { Text("自定义文件") },
@@ -3592,7 +3623,11 @@ private fun FontImportSourceDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
-                        .clickable(onClick = onCustomFile)
+                        .clickable(
+                            onClickLabel = "从文件导入字体",
+                            role = Role.Button,
+                            onClick = onCustomFile
+                        )
                 )
             }
         },
@@ -3651,7 +3686,11 @@ private fun FontAssetCard(
     ElevatedCard(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onDetails)
+            .clickable(
+                onClickLabel = "查看 ${font.displayName} 字体详情",
+                role = Role.Button,
+                onClick = onDetails
+            )
     ) {
         ListItem(
             headlineContent = {
@@ -3805,7 +3844,17 @@ private fun BackgroundAssetThumbnail(
         modifier = Modifier
             .fillMaxWidth()
             .aspectRatio(1f)
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(
+                        onClickLabel = "编辑视频背景",
+                        role = Role.Button,
+                        onClick = onClick
+                    )
+                } else {
+                    Modifier
+                }
+            ),
         shape = RoundedCornerShape(8.dp)
     ) {
         Box(
@@ -4366,7 +4415,7 @@ private fun AppFeatureSettings(
             }
             SettingsEntry("重置新手提示", "清除所有提示的显示与关闭记录", Icons.Default.Sync) {
                 container.tipManager.resetTips()
-                Toast.makeText(context, "新手提示已重置", Toast.LENGTH_SHORT).show()
+                LatestToast.show(context, "新手提示已重置")
             }
         }
         SettingsEntry("备案信息", "在关于页面查看", Icons.Default.Settings) {
@@ -4703,7 +4752,11 @@ private fun ResourceDropdownRow(
             Box(Modifier.weight(1f)) {
                 OutlinedButton(
                     onClick = { expanded = true },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics {
+                            contentDescription = "$label：$selectedName，点按选择"
+                        }
                 ) {
                     Text(
                         selectedName,
@@ -4726,7 +4779,12 @@ private fun ResourceDropdownRow(
                     }
                 }
             }
-            OutlinedButton(onClick = onImport) {
+            OutlinedButton(
+                onClick = onImport,
+                modifier = Modifier.semantics {
+                    contentDescription = importLabel
+                }
+            ) {
                 Icon(Icons.Default.Add, contentDescription = null)
                 Text(" $importLabel")
             }
@@ -4767,7 +4825,7 @@ private fun ColorField(label: String, color: Long, onColor: (Long) -> Unit) {
             Box(
                 Modifier
                     .padding(end = 10.dp)
-                    .height(40.dp)
+                    .height(48.dp)
                     .weight(0.2f)
                     .background(Color(color), RoundedCornerShape(8.dp))
                     .border(
@@ -4777,7 +4835,7 @@ private fun ColorField(label: String, color: Long, onColor: (Long) -> Unit) {
                     )
                     .clip(RoundedCornerShape(8.dp))
                     .semantics { contentDescription = "打开${label}调色盘" }
-                    .clickable {
+                    .clickable(role = Role.Button, onClickLabel = "打开${label}调色盘") {
                         if (pickerOpen) {
                             pickerOpen = false
                         } else {

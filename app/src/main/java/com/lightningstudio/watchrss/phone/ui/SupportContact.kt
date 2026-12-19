@@ -7,6 +7,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.widget.Toast
+import com.lightningstudio.watchrss.phone.LatestToast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.QrCode
@@ -25,19 +27,25 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -45,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import com.lightningstudio.watchrss.phone.ContactDeveloperActivity
+import com.lightningstudio.watchrss.phone.help.HelpTopic
 
 const val WATCH_RSS_QQ_GROUP_NUMBER = "1083518433"
 const val WATCH_RSS_QQ_GROUP_URL = "https://qm.qq.com/q/cJNTQuxfoW"
@@ -70,7 +79,10 @@ enum class SupportContactPriority {
 data class SupportContactAlertUi(
     val title: String,
     val message: String,
-    val errorDetails: String? = null
+    val errorDetails: String? = null,
+    val reportState: String = "idle",
+    val reportCode: String = "",
+    val reportDetail: String = ""
 )
 
 fun generateQRCode(content: String, size: Int = 512): Bitmap {
@@ -103,7 +115,7 @@ fun Context.joinWatchRssQQGroup() {
 fun Context.copyWatchRssQQGroupNumber() {
     val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     clipboard.setPrimaryClip(ClipData.newPlainText("QQ群号", WATCH_RSS_QQ_GROUP_NUMBER))
-    Toast.makeText(this, "群号已复制", Toast.LENGTH_SHORT).show()
+    LatestToast.show(this, "群号已复制")
 }
 
 /**
@@ -162,14 +174,19 @@ fun SupportContactFooter(
 @Composable
 fun SupportContactInlineFooter(
     hint: String,
+    topic: HelpTopic = HelpTopic.SYNC,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    SupportContactFooter(
-        hint = hint,
-        onClick = { context.openContactDeveloperActivity() },
-        modifier = modifier
-    )
+    Column(modifier) {
+        TextButton(onClick = {
+            context.startActivity(com.lightningstudio.watchrss.phone.HelpCenterActivity.createIntent(context, topic))
+        }) { Text("查看基础帮助与更新说明") }
+        SupportContactFooter(
+            hint = hint,
+            onClick = { context.openContactDeveloperActivity() }
+        )
+    }
 }
 
 /**
@@ -238,10 +255,15 @@ fun SupportContactBlockingAlert(
     title: String,
     message: String,
     errorDetails: String? = null,
+    reportState: String = "idle",
+    reportCode: String = "",
+    reportDetail: String = "",
     confirmText: String = "联系客服",
     dismissText: String = "稍后再试",
+    onUploadDiagnosticLogs: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
+    var consented by remember(title, reportState) { mutableStateOf(false) }
     val context = LocalContext.current
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -261,27 +283,60 @@ fun SupportContactBlockingAlert(
                     text = message,
                     style = MaterialTheme.typography.bodyMedium
                 )
-                errorDetails?.takeIf { it.isNotBlank() }?.let {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.errorContainer
-                        )
-                    ) {
+                Text(
+                    text = "可勾选上传诊断日志，生成 6 位排查码交给工作人员；排查码 24 小时内有效。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                when (reportState) {
+                    "idle", "failed" -> {
                         Text(
-                            text = it,
-                            modifier = Modifier.padding(12.dp),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer
+                            text = "经您同意后，收集手机及可读取的手表诊断日志，加密上传到腕上RSS自有服务器，供人工客服排查。",
+                            style = MaterialTheme.typography.bodySmall
                         )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = consented,
+                                onCheckedChange = { checked ->
+                                    consented = checked
+                                    if (checked) onUploadDiagnosticLogs()
+                                },
+                                enabled = reportState == "idle" || reportState == "failed",
+                                modifier = Modifier.testTag("diag_consent")
+                            )
+                            Text("同意上传诊断日志", style = MaterialTheme.typography.bodyMedium)
+                        }
+                        if (reportState == "failed") {
+                            Text(
+                                text = reportDetail,
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                    "uploading" -> {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Text(reportDetail, style = MaterialTheme.typography.bodySmall)
+                    }
+                    "uploaded" -> {
+                        Text("排查码（24 小时内有效）")
+                        SelectionContainer {
+                            Text(
+                                reportCode,
+                                style = MaterialTheme.typography.headlineMedium,
+                                modifier = Modifier.testTag("diag_code")
+                            )
+                        }
+                        Button(onClick = {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("排查码", reportCode))
+                            LatestToast.show(context, "排查码已复制")
+                        }) { Text("复制排查码") }
+                        if (reportDetail.isNotBlank()) {
+                            Text(reportDetail, style = MaterialTheme.typography.bodySmall)
+                        }
                     }
                 }
-                Text(
-                    text = "可加入 QQ 群 $WATCH_RSS_QQ_GROUP_NUMBER 寻求帮助",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth()
-                )
             }
         },
         confirmButton = {
@@ -315,6 +370,10 @@ fun SupportContactEntry(
     blockingTitle: String = "需要帮助",
     blockingMessage: String = "当前操作遇到异常，是否联系客服协助解决？",
     blockingErrorDetails: String? = null,
+    blockingReportState: String = "idle",
+    blockingReportCode: String = "",
+    blockingReportDetail: String = "",
+    onUploadDiagnosticLogs: () -> Unit = {},
     blockingVisible: Boolean = false,
     onBlockingDismiss: () -> Unit = {}
 ) {
@@ -340,6 +399,10 @@ fun SupportContactEntry(
                     title = blockingTitle,
                     message = blockingMessage,
                     errorDetails = blockingErrorDetails,
+                    reportState = blockingReportState,
+                    reportCode = blockingReportCode,
+                    reportDetail = blockingReportDetail,
+                    onUploadDiagnosticLogs = onUploadDiagnosticLogs,
                     onDismiss = onBlockingDismiss
                 )
             }

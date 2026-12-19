@@ -86,7 +86,7 @@ enum class SupportContactPriority {
  * 阻断式客服 Alert 的状态数据。
  */
 data class SupportContactAlertUi(
-    /** 每次弹出递增；后台上传只写回同一个弹窗。 */
+    /** 每次弹出递增，区分先后弹出的客服弹窗。 */
     val id: Long = 0,
     val title: String,
     val message: String,
@@ -95,6 +95,13 @@ data class SupportContactAlertUi(
     val reportCode: String = "",
     val reportDetail: String = ""
 )
+
+/** 复制诊断日志码并提示；客服弹窗按钮与弹窗关闭后的后台上传完成共用。 */
+fun copySupportLogCode(context: Context, code: String) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    clipboard.setPrimaryClip(ClipData.newPlainText("日志码", code))
+    LatestToast.show(context, "日志码 $code 已复制")
+}
 
 fun generateQRCode(content: String, size: Int = 512): Bitmap {
     val writer = QRCodeWriter()
@@ -328,7 +335,7 @@ fun SupportContactBlockingAlert(
                         )
                     }
                     "uploaded" -> {
-                        Text("排查码（24 小时内有效）", style = MaterialTheme.typography.bodyMedium)
+                        Text("日志码（24 小时内有效）", style = MaterialTheme.typography.bodyMedium)
                         SelectionContainer {
                             Text(
                                 reportCode,
@@ -337,10 +344,8 @@ fun SupportContactBlockingAlert(
                             )
                         }
                         OutlinedButton(onClick = {
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            clipboard.setPrimaryClip(ClipData.newPlainText("排查码", reportCode))
-                            LatestToast.show(context, "排查码已复制")
-                        }) { Text("复制排查码") }
+                            copySupportLogCode(context, reportCode)
+                        }) { Text("复制日志码") }
                         if (reportDetail.isNotBlank()) {
                             Text(
                                 text = reportDetail,
@@ -352,7 +357,7 @@ fun SupportContactBlockingAlert(
                     else -> {
                         Text(
                             text = "也可上传诊断日志：经您同意后，收集手机及可读取的手表诊断日志，加密上传到腕上RSS自有服务器，" +
-                                "生成 6 位排查码交给客服排查。排查码 24 小时内有效。",
+                                "生成 6 位日志码交给客服排查。日志码 24 小时内有效。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

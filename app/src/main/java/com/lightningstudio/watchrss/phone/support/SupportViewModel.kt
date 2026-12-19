@@ -62,7 +62,7 @@ class SupportViewModel internal constructor(
             try {
                 val (text, detail) = collectLogs()
                 val code = uploadLogs(text) { progress -> if (mutable.value.user == user) updateMessage(id) { it.copy(logDetail = progress) } }
-                check(code.matches(Regex("[0-9]{6}"))) { "日志上传服务未返回有效报错代码" }
+                check(code.matches(Regex("[0-9]{6}"))) { "日志上传服务未返回有效日志码" }
                 if (mutable.value.user == user) {
                     saveReceipt(id, "uploaded", code)
                     updateMessage(id) { it.copy(logState = "uploaded", logCode = code, logDetail = detail) }

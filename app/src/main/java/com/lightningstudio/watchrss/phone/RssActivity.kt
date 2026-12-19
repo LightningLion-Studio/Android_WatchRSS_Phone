@@ -138,6 +138,11 @@ class RssActivity : ComponentActivity() {
                         LatestToast.show(this@RssActivity, msg)
                     }
                 }
+                LaunchedEffect(Unit) {
+                    viewModel.supportLogCodeEvent.collect { code ->
+                        com.lightningstudio.watchrss.phone.ui.copySupportLogCode(this@RssActivity, code)
+                    }
+                }
 
                 val uriHandler = LocalUriHandler.current
 

@@ -46,12 +46,12 @@ internal fun SupportLogConsent(message: SupportMessage, agree: () -> Unit, decli
                 Button(onClick = agree, modifier = Modifier.testTag("support_log_retry")) { Text("重试上传日志") }
             }
             "uploaded" -> {
-                Text("日志上传成功。请复制这串报错代码，去群里寻找人工客服。")
+                Text("日志上传成功。请复制这串日志码，去群里寻找人工客服。")
                 SelectionContainer { Text(message.logCode, style = MaterialTheme.typography.headlineMedium, modifier = Modifier.testTag("support_log_code")) }
                 if (message.logDetail.isNotBlank()) Text(message.logDetail, style = MaterialTheme.typography.bodySmall)
                 Button(onClick = {
-                    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("报错代码", message.logCode))
-                    LatestToast.show(context, "报错代码已复制")
+                    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("日志码", message.logCode))
+                    LatestToast.show(context, "日志码已复制")
                 }, modifier = Modifier.testTag("support_log_copy")) { Text("点击复制") }
             }
         }

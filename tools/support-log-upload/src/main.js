@@ -17,7 +17,7 @@ window.uploadSupportLog = async (content) => {
     window.SupportLog.status('正在上传日志…');
     const { data: file } = await db.storage.uploadFile(path, new File([encryptedBlob], path, { type: 'application/octet-stream' }));
     const code = String(100000 + crypto.getRandomValues(new Uint32Array(1))[0] % 900000);
-    window.SupportLog.status('正在保存报错代码…');
+    window.SupportLog.status('正在保存日志码…');
     const logId = id();
     await db.transact([
       db.tx.logs[logId].update({ code, encryptedAesKey, fileSize: encryptedBlob.size,

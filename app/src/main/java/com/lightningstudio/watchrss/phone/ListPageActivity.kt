@@ -159,6 +159,11 @@ class ListPageActivity : ComponentActivity() {
                         LatestToast.show(this@ListPageActivity, msg)
                     }
                 }
+                LaunchedEffect(Unit) {
+                    viewModel.supportLogCodeEvent.collect { code ->
+                        com.lightningstudio.watchrss.phone.ui.copySupportLogCode(this@ListPageActivity, code)
+                    }
+                }
 
                 val uriHandler = LocalUriHandler.current
 

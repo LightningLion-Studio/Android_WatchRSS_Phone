@@ -215,6 +215,9 @@ class MainViewModel(
     private var pendingLocalContentInspection: PhoneLocalContentImportInspection? = null
     private val _toastEvent = MutableSharedFlow<String>(extraBufferCapacity = 1)
     val toastEvent: SharedFlow<String> = _toastEvent.asSharedFlow()
+    private val _supportLogCodeEvent = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    /** 诊断日志在客服弹窗关闭后才上传完成：界面收到日志码后复制并提示。 */
+    val supportLogCodeEvent: SharedFlow<String> = _supportLogCodeEvent.asSharedFlow()
     private val watchBindingPrompts = WatchSyncBindingPrompts()
     val watchSyncBindingEvents: SharedFlow<WatchSyncBindingEvent> = watchBindingPrompts.events
     val watchSyncBindingPrompt: StateFlow<WatchSyncBindingEvent?> = watchBindingPrompts.prompt
@@ -224,6 +227,8 @@ class MainViewModel(
 
     private val sessionState = MutableStateFlow(MainUiState())
     private val nextSupportAlertId = java.util.concurrent.atomic.AtomicLong()
+    private var diagnosticUploadJob: Job? = null
+    private var diagnosticUploadDetail = ""
     private var librarySyncSelection: CompletableDeferred<MainBluetoothDeviceUi?>? = null
     private var clearWatchJob: Job? = null
     private var clearWatchSelection: CompletableDeferred<PhoneBluetoothWatchDevice?>? = null
@@ -333,57 +338,58 @@ class MainViewModel(
     }
 
     /**
-     * 经用户同意后收集手机与可读取的手表诊断日志，加密上传并回填 6 位排查码。
-     * 排查码 24 小时内有效，用于人工客服定位问题。
+     * 经用户同意后收集手机与可读取的手表诊断日志，加密上传并回填 6 位日志码。
+     * 日志码 24 小时内有效，用于人工客服定位问题。
      *
-     * 进度回调在 IO 线程触发，切回主线程后用原子 update 写回，并只写回发起上传时的同一个弹窗；
-     * 弹窗已关闭或已换成新弹窗时，旧任务的结果丢弃，已上传的日志随即撤回。
+     * 进度回调在 IO 线程触发，切回主线程后用原子 update 写回当前显示的客服弹窗。
+     * 弹窗关闭后上传在后台继续，不撤回：完成时若有新弹窗，结果显示在新弹窗里；
+     * 没有弹窗时，成功发 [supportLogCodeEvent]（复制日志码并提示），失败发 toast。
      */
     fun uploadDiagnosticLogs() {
         val alert = sessionState.value.supportAlert ?: return
-        if (alert.reportState == "uploading" || alert.reportState == "uploaded") return
+        if (diagnosticUploadJob?.isActive == true || alert.reportState == "uploaded") return
         val collector = diagnosticLogCollector
         val reporter = diagnosticLogReporter
         if (collector == null || reporter == null) {
             updateSupportAlertReport(
-                alertId = alert.id,
                 state = "failed",
                 detail = "诊断日志服务暂不可用，请稍后重试或直接联系客服。"
             )
             return
         }
-        if (!updateSupportAlertReport(alert.id, state = "uploading", detail = "正在收集诊断日志…")) return
-        viewModelScope.launch {
+        diagnosticUploadDetail = "正在收集诊断日志…"
+        updateSupportAlertReport(state = "uploading", detail = diagnosticUploadDetail)
+        diagnosticUploadJob = viewModelScope.launch {
             try {
                 val (text, detail) = collector.collect()
                 val receipt = reporter.upload(text) { progress ->
                     // 回调在 IO 线程：切回主线程写，与其他 sessionState 写入串行。
                     viewModelScope.launch {
-                        updateSupportAlertReport(alert.id, state = "uploading", detail = progress)
+                        if (diagnosticUploadJob?.isActive != true) return@launch
+                        diagnosticUploadDetail = progress
+                        updateSupportAlertReport(state = "uploading", detail = progress)
                     }
                 }
                 val shown = updateSupportAlertReport(
-                    alertId = alert.id,
                     state = "uploaded",
                     code = receipt.code,
-                    detail = "$detail 请复制排查码发给客服。"
+                    detail = "$detail 请复制日志码发给客服。"
                 )
-                if (!shown) runCatching { reporter.delete(receipt) }
+                if (!shown) _supportLogCodeEvent.tryEmit(receipt.code)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                updateSupportAlertReport(
-                    alertId = alert.id,
+                val shown = updateSupportAlertReport(
                     state = "failed",
                     detail = e.message?.takeIf { it.isNotBlank() } ?: "上传失败，请稍后重试。"
                 )
+                if (!shown) _toastEvent.tryEmit("诊断日志上传失败，请稍后重试")
             }
         }
     }
 
-    /** 原子写回诊断日志状态；弹窗已不是 [alertId] 时不写，返回 false。 */
+    /** 原子写回当前客服弹窗的诊断日志状态；没有弹窗时不写，返回 false。 */
     private fun updateSupportAlertReport(
-        alertId: Long,
         state: String,
         code: String = "",
         detail: String = ""
@@ -391,9 +397,9 @@ class MainViewModel(
         var applied = false
         sessionState.update { current ->
             val alert = current.supportAlert
-            applied = alert?.id == alertId
-            if (!applied) current else current.copy(
-                supportAlert = alert!!.copy(
+            applied = alert != null
+            if (alert == null) current else current.copy(
+                supportAlert = alert.copy(
                     reportState = state,
                     reportCode = code,
                     reportDetail = detail
@@ -409,7 +415,10 @@ class MainViewModel(
                 id = nextSupportAlertId.incrementAndGet(),
                 title = title,
                 message = message,
-                errorDetails = errorDetails
+                errorDetails = errorDetails,
+                // 上传仍在后台进行时，新弹窗接着显示进度与结果。
+                reportState = if (diagnosticUploadJob?.isActive == true) "uploading" else "idle",
+                reportDetail = if (diagnosticUploadJob?.isActive == true) diagnosticUploadDetail else ""
             )
         )
     }

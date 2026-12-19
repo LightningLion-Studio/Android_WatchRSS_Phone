@@ -24,16 +24,21 @@ internal fun hasBluetoothConnectPermission(context: Context): Boolean =
         ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
     }
 
-/** Called only after an explicit connection/sync/preview action. */
+/** 连接/同步/预览前，或首次启动时调用；[skipIfSettingsRequired] 为真且只能去设置开启时直接取消。 */
 internal fun explainBluetoothPermissions(
     context: Context,
     permissions: Array<String>,
+    skipIfSettingsRequired: Boolean = false,
     onRequest: () -> Unit,
     onCancel: () -> Unit
 ) {
     val preferences = context.getSharedPreferences("bluetooth_permission_guidance", Context.MODE_PRIVATE)
     val needsSettings = context is Activity && permissions.any {
         preferences.getBoolean(it, false) && !ActivityCompat.shouldShowRequestPermissionRationale(context, it)
+    }
+    if (needsSettings && skipIfSettingsRequired) {
+        onCancel()
+        return
     }
     val discovery = Manifest.permission.BLUETOOTH_ADVERTISE in permissions
     AlertDialog.Builder(context)

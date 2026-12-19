@@ -103,6 +103,7 @@ class HomeActivity : ComponentActivity() {
     }
 
     private var pendingBluetoothAction: (() -> Unit)? = null
+    private var notifyBluetoothDenial = true
     private val announcementRepository by lazy { PhoneAnnouncementRepository(this) }
     private val appUpdateDownloader by lazy { AppUpdateDownloader(this) }
     private val noteImportService by lazy {
@@ -128,7 +129,7 @@ class HomeActivity : ComponentActivity() {
             val action = pendingBluetoothAction
             pendingBluetoothAction = null
             if (hasRequiredBluetoothPermissions()) action?.invoke()
-            else showBluetoothPermissionDenied(this)
+            else if (notifyBluetoothDenial) showBluetoothPermissionDenied(this)
         }
 
     private val exportBackupLauncher =
@@ -216,6 +217,24 @@ class HomeActivity : ComponentActivity() {
                             guidePreferences.edit().putBoolean("seen", true).apply()
                         })
                     }
+                    // 首次启动申请蓝牙权限，让手表在用户点「同步」前也能连上手机侧连接服务。
+                    // 等四步入门关闭后再申请，权限说明不与入门弹窗互相遮挡；旋转重建不重复申请。
+                    val startupBluetoothRequested = androidx.compose.runtime.saveable.rememberSaveable {
+                        mutableStateOf(false)
+                    }
+                    LaunchedEffect(quickStartVisible.value) {
+                        if (!quickStartVisible.value && !startupBluetoothRequested.value) {
+                            startupBluetoothRequested.value = true
+                            if (!hasRequiredBluetoothPermissions()) {
+                                ensureBluetoothPermissions(
+                                    action = {
+                                        (application as PhoneCompanionApplication).startWatchBaseStationIfPermitted()
+                                    },
+                                    fromStartup = true
+                                )
+                            }
+                        }
+                    }
                     val updateState by appUpdateDownloader.state.collectAsState()
                     val currentStorageUsedBytes by storageUsedBytes
                     val currentStorageCleanableBytes by storageCleanableBytes
@@ -225,6 +244,11 @@ class HomeActivity : ComponentActivity() {
                     LaunchedEffect(Unit) {
                         viewModel.toastEvent.collect { msg ->
                             LatestToast.show(this@HomeActivity, msg)
+                        }
+                    }
+                    LaunchedEffect(Unit) {
+                        viewModel.supportLogCodeEvent.collect { code ->
+                            com.lightningstudio.watchrss.phone.ui.copySupportLogCode(this@HomeActivity, code)
                         }
                     }
 
@@ -479,7 +503,7 @@ class HomeActivity : ComponentActivity() {
                 pendingReviewPrompt.value = moment
             }
         }
-        // Reuse permissions already granted; first launch must not request them.
+        // 已有权限时立即启动；缺权限时由入门关闭后的启动申请补上。
         (application as PhoneCompanionApplication).startWatchBaseStationIfPermitted()
     }
 
@@ -555,7 +579,8 @@ class HomeActivity : ComponentActivity() {
         handleInboundIntent(intent)
     }
 
-    private fun ensureBluetoothPermissions(action: () -> Unit) {
+    /** [fromStartup] 为启动时的自动申请：系统已不再弹窗时不打扰，被拒后不弹拒绝说明。 */
+    private fun ensureBluetoothPermissions(action: () -> Unit, fromStartup: Boolean = false) {
         val permissions = buildList {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
                 add(android.Manifest.permission.BLUETOOTH_CONNECT)
@@ -572,7 +597,9 @@ class HomeActivity : ComponentActivity() {
         }
         explainBluetoothPermissions(
             this, missing.toTypedArray(),
+            skipIfSettingsRequired = fromStartup,
             onRequest = {
+                notifyBluetoothDenial = !fromStartup
                 pendingBluetoothAction = action
                 bluetoothPermissionsLauncher.launch(missing.toTypedArray())
             },

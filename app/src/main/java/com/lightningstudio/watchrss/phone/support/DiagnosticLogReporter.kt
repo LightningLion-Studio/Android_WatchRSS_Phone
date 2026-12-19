@@ -102,7 +102,7 @@ class DiagnosticLogReporter(context: Context, private val baseUrl: String) {
                     charCount = json.getInt("charCount"),
                     deleteToken = json.getString("deleteToken")
                 )
-                require(receipt.code.matches(PICKUP_CODE_PATTERN)) { "服务未返回有效排查码" }
+                require(receipt.code.matches(PICKUP_CODE_PATTERN)) { "服务未返回有效日志码" }
                 require(receipt.deleteToken.matches(DELETE_TOKEN_PATTERN)) { "服务未返回有效删除凭据" }
                 if (!receipts.edit()
                         .putString(receipt.id, "${receipt.code}|${receipt.deleteToken}")

@@ -63,9 +63,26 @@ internal class SupportLogUploader(private val context: Context) {
     }
 }
 
+/** 常见平台登录 Cookie 名；日志里可能不带 `cookie` 前缀单独出现。 */
+private val PLATFORM_COOKIE_NAMES = listOf(
+    "SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "buvid3", "buvid4", "sid",
+    "sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss", "sid_ucp_v1", "ssid_ucp_v1",
+    "passport_csrf_token", "passport_csrf_token_default", "ttwid", "msToken", "odin_tt", "s_v_web_id"
+)
+
+private val COOKIE_LINE = Regex("(?im)^(.*?\\b(?:set-)?cookie\\s*[:=]\\s*).*$")
+private val PLATFORM_COOKIE_PAIR = Regex(
+    "(?<![A-Za-z0-9_])(" + PLATFORM_COOKIE_NAMES.joinToString("|") { Regex.escape(it) } + ")(\"?\\s*[=:]\\s*\"?)[^\\s;,&\"]+"
+)
+/** 11 位大陆手机号；两侧不能紧挨数字，避免误伤时间戳等更长数字串。 */
+private val PHONE_NUMBER = Regex("(?<![0-9])1[3-9][0-9]{9}(?![0-9])")
+
 internal fun redactSupportLog(text: String): String = text
+    .replace(COOKIE_LINE, "$1[redacted]")
     .replace(Regex("(?i)(\"(?:access_token|refresh_token|password|authorization|cookie|secret|api_key|token)\"\\s*:\\s*\")[^\"]*\""), "$1[redacted]\"")
     .replace(Regex("(?i)(bearer\\s+)[^\\s\"']+"), "$1[redacted]")
     .replace(Regex("(?i)((?:access_token|refresh_token|password|passwd|authorization|cookie|secret|api_key|token)\\s*[=:]\\s*)[^\\s,;]+"), "$1[redacted]")
+    .replace(PLATFORM_COOKIE_PAIR, "$1$2[redacted]")
     .replace(Regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+"), "[redacted-token]")
     .replace(Regex("(https?://[^\\s?#]+)\\?[^\\s]+"), "$1?[redacted]")
+    .replace(PHONE_NUMBER, "[redacted-phone]")

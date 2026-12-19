@@ -124,6 +124,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.input.pointer.pointerInput
@@ -2646,9 +2647,14 @@ private fun PresetEditor(
                 trailingContent = {
                     Switch(
                         checked = watchPreviewEnabled || watchPreviewStarting,
-                        onCheckedChange = onWatchPreviewChanged
+                        onCheckedChange = null
                     )
-                }
+                },
+                modifier = Modifier.toggleable(
+                    value = watchPreviewEnabled || watchPreviewStarting,
+                    role = Role.Switch,
+                    onValueChange = onWatchPreviewChanged
+                )
             )
         }
         SectionTitle("正文")

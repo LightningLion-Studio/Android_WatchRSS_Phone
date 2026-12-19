@@ -91,7 +91,9 @@ data class MainUiState(
     val llmTokenUsageStats: PhoneLlmTokenUsageStatisticsPojo? = null,
     val llmTokenUsageDaily: List<PhoneLlmTokenUsageDailyPojo> = emptyList(),
     val supportAlert: SupportContactAlertUi? = null,
-    val offlineDownloadStates: Map<String, OfflineDownloadState> = emptyMap()
+    val offlineDownloadStates: Map<String, OfflineDownloadState> = emptyMap(),
+    /** 资料库各列表已从数据库读到首个结果；此前空列表不代表资料库为空。 */
+    val libraryLoaded: Boolean = false
 )
 
 data class MainSyncProgressUi(
@@ -221,6 +223,7 @@ class MainViewModel(
     fun openWatchPairing() = watchBindingPrompts.openWatchPairing()
 
     private val sessionState = MutableStateFlow(MainUiState())
+    private val nextSupportAlertId = java.util.concurrent.atomic.AtomicLong()
     private var librarySyncSelection: CompletableDeferred<MainBluetoothDeviceUi?>? = null
     private var clearWatchJob: Job? = null
     private var clearWatchSelection: CompletableDeferred<PhoneBluetoothWatchDevice?>? = null
@@ -275,7 +278,8 @@ class MainViewModel(
             watchLater = lists.watchLater,
             llmTokenUsageStats = llmStats,
             llmTokenUsageDaily = llmDaily,
-            offlineDownloadStates = offlineStates
+            offlineDownloadStates = offlineStates,
+            libraryLoaded = true
         )
     }.stateIn(
         viewModelScope,
@@ -325,12 +329,15 @@ class MainViewModel(
     }
 
     fun dismissSupportAlert() {
-        sessionState.value = sessionState.value.copy(supportAlert = null)
+        sessionState.update { it.copy(supportAlert = null) }
     }
 
     /**
      * 经用户同意后收集手机与可读取的手表诊断日志，加密上传并回填 6 位排查码。
      * 排查码 24 小时内有效，用于人工客服定位问题。
+     *
+     * 进度回调在 IO 线程触发，切回主线程后用原子 update 写回，并只写回发起上传时的同一个弹窗；
+     * 弹窗已关闭或已换成新弹窗时，旧任务的结果丢弃，已上传的日志随即撤回。
      */
     fun uploadDiagnosticLogs() {
         val alert = sessionState.value.supportAlert ?: return
@@ -339,27 +346,34 @@ class MainViewModel(
         val reporter = diagnosticLogReporter
         if (collector == null || reporter == null) {
             updateSupportAlertReport(
+                alertId = alert.id,
                 state = "failed",
                 detail = "诊断日志服务暂不可用，请稍后重试或直接联系客服。"
             )
             return
         }
-        updateSupportAlertReport(state = "uploading", detail = "正在收集诊断日志…")
+        if (!updateSupportAlertReport(alert.id, state = "uploading", detail = "正在收集诊断日志…")) return
         viewModelScope.launch {
             try {
                 val (text, detail) = collector.collect()
                 val receipt = reporter.upload(text) { progress ->
-                    updateSupportAlertReport(state = "uploading", detail = progress)
+                    // 回调在 IO 线程：切回主线程写，与其他 sessionState 写入串行。
+                    viewModelScope.launch {
+                        updateSupportAlertReport(alert.id, state = "uploading", detail = progress)
+                    }
                 }
-                updateSupportAlertReport(
+                val shown = updateSupportAlertReport(
+                    alertId = alert.id,
                     state = "uploaded",
                     code = receipt.code,
-                    detail = "$detail 排查码 24 小时内有效，请复制后发给客服。"
+                    detail = "$detail 请复制排查码发给客服。"
                 )
+                if (!shown) runCatching { reporter.delete(receipt) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 updateSupportAlertReport(
+                    alertId = alert.id,
                     state = "failed",
                     detail = e.message?.takeIf { it.isNotBlank() } ?: "上传失败，请稍后重试。"
                 )
@@ -367,24 +381,32 @@ class MainViewModel(
         }
     }
 
+    /** 原子写回诊断日志状态；弹窗已不是 [alertId] 时不写，返回 false。 */
     private fun updateSupportAlertReport(
+        alertId: Long,
         state: String,
         code: String = "",
         detail: String = ""
-    ) {
-        val alert = sessionState.value.supportAlert ?: return
-        sessionState.value = sessionState.value.copy(
-            supportAlert = alert.copy(
-                reportState = state,
-                reportCode = code,
-                reportDetail = detail
+    ): Boolean {
+        var applied = false
+        sessionState.update { current ->
+            val alert = current.supportAlert
+            applied = alert?.id == alertId
+            if (!applied) current else current.copy(
+                supportAlert = alert!!.copy(
+                    reportState = state,
+                    reportCode = code,
+                    reportDetail = detail
+                )
             )
-        )
+        }
+        return applied
     }
 
     private fun showSupportAlert(title: String, message: String, errorDetails: String? = null) {
         sessionState.value = sessionState.value.copy(
             supportAlert = SupportContactAlertUi(
+                id = nextSupportAlertId.incrementAndGet(),
                 title = title,
                 message = message,
                 errorDetails = errorDetails

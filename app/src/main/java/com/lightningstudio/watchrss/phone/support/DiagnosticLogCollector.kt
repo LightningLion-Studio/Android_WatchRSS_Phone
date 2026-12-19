@@ -1,18 +1,24 @@
 package com.lightningstudio.watchrss.phone.support
 
 import com.lightningstudio.watchrss.phone.PhoneCompanionContainer
+import com.lightningstudio.watchrss.phone.connection.bluetooth.WatchDebugLogForegroundRestricted
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** 客服页与客服弹窗共用的诊断日志采集：手机 logcat + 可读取的手表日志，统一脱敏。 */
 class DiagnosticLogCollector(private val container: PhoneCompanionContainer) {
     suspend fun collect(): Pair<String, String> {
+        var watchHint: String? = null
         val watch = withTimeoutOrNull(WATCH_LOG_TIMEOUT_MS) {
             try {
                 container.bluetoothSyncManager.collectWatchDebugLog().text
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: WatchDebugLogForegroundRestricted) {
+                watchHint = e.message
+                null
             } catch (_: Exception) {
                 null
             }
@@ -39,7 +45,7 @@ class DiagnosticLogCollector(private val container: PhoneCompanionContainer) {
             )
         }
         val detail = if (watch == null) {
-            "未能读取手表日志，本次上传手机诊断日志。"
+            "本次上传了手机诊断日志。" + (watchHint ?: "未能读取手表日志。")
         } else {
             "已包含手机和手表诊断日志。"
         }

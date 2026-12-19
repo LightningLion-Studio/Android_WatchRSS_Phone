@@ -68,10 +68,9 @@ internal fun QuickStartGuideDialog(onDismiss: () -> Unit) {
                 Text(if (step == 3) "完成" else "下一步")
             }
         },
-        dismissButton = {
-            TextButton(onClick = { if (step == 0) onDismiss() else step-- }) {
-                Text(if (step == 0) "跳过" else "上一步")
-            }
+        // 第 1 步正文已有「跳过引导」，这里不再重复放「跳过」。
+        dismissButton = if (step == 0) null else {
+            { TextButton(onClick = { step-- }) { Text("上一步") } }
         }
     )
 }

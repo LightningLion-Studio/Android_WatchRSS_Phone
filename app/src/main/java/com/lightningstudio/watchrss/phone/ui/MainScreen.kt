@@ -3031,7 +3031,9 @@ internal fun DashboardPage(
     val useDashboardTopBar = windowInfo.navigationType == AdaptiveNavigationType.Rail
     var showSyncTaskDetails by remember { mutableStateOf(false) }
     var showQuickStartGuide by remember { mutableStateOf(false) }
-    val hasNoContent = uiState.rssSources.isEmpty() &&
+    // 首个数据库结果到达前列表恒为空，此时不显示空库引导，避免闪现。
+    val hasNoContent = uiState.libraryLoaded &&
+        uiState.rssSources.isEmpty() &&
         articlesBySource.values.all { it.isEmpty() } &&
         uiState.importedContentArticles.isEmpty() &&
         uiState.independentArticles.isEmpty()

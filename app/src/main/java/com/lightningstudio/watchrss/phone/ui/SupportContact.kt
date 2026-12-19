@@ -15,6 +15,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
@@ -28,6 +32,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.LinearProgressIndicator
@@ -46,6 +51,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -77,6 +86,8 @@ enum class SupportContactPriority {
  * 阻断式客服 Alert 的状态数据。
  */
 data class SupportContactAlertUi(
+    /** 每次弹出递增；后台上传只写回同一个弹窗。 */
+    val id: Long = 0,
     val title: String,
     val message: String,
     val errorDetails: String? = null,
@@ -263,7 +274,7 @@ fun SupportContactBlockingAlert(
     onUploadDiagnosticLogs: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
-    var consented by remember(title, reportState) { mutableStateOf(false) }
+    var consented by remember(title, message) { mutableStateOf(false) }
     val context = LocalContext.current
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -276,50 +287,48 @@ fun SupportContactBlockingAlert(
         },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
                     text = message,
                     style = MaterialTheme.typography.bodyMedium
                 )
-                Text(
-                    text = "可勾选上传诊断日志，生成 6 位排查码交给工作人员；排查码 24 小时内有效。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                when (reportState) {
-                    "idle", "failed" -> {
-                        Text(
-                            text = "经您同意后，收集手机及可读取的手表诊断日志，加密上传到腕上RSS自有服务器，供人工客服排查。",
-                            style = MaterialTheme.typography.bodySmall
+                errorDetails?.takeIf { it.isNotBlank() }?.let {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer
                         )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(
-                                checked = consented,
-                                onCheckedChange = { checked ->
-                                    consented = checked
-                                    if (checked) onUploadDiagnosticLogs()
-                                },
-                                enabled = reportState == "idle" || reportState == "failed",
-                                modifier = Modifier.testTag("diag_consent")
-                            )
-                            Text("同意上传诊断日志", style = MaterialTheme.typography.bodyMedium)
-                        }
-                        if (reportState == "failed") {
-                            Text(
-                                text = reportDetail,
-                                color = MaterialTheme.colorScheme.error,
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
+                    ) {
+                        Text(
+                            text = it,
+                            modifier = Modifier.padding(12.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
                     }
+                }
+                Text(
+                    text = "可加入 QQ 群 $WATCH_RSS_QQ_GROUP_NUMBER 寻求帮助",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                HorizontalDivider()
+                when (reportState) {
                     "uploading" -> {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
-                        Text(reportDetail, style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            text = reportDetail,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                        )
                     }
                     "uploaded" -> {
-                        Text("排查码（24 小时内有效）")
+                        Text("排查码（24 小时内有效）", style = MaterialTheme.typography.bodyMedium)
                         SelectionContainer {
                             Text(
                                 reportCode,
@@ -327,13 +336,54 @@ fun SupportContactBlockingAlert(
                                 modifier = Modifier.testTag("diag_code")
                             )
                         }
-                        Button(onClick = {
+                        OutlinedButton(onClick = {
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             clipboard.setPrimaryClip(ClipData.newPlainText("排查码", reportCode))
                             LatestToast.show(context, "排查码已复制")
                         }) { Text("复制排查码") }
                         if (reportDetail.isNotBlank()) {
-                            Text(reportDetail, style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                text = reportDetail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    else -> {
+                        Text(
+                            text = "也可上传诊断日志：经您同意后，收集手机及可读取的手表诊断日志，加密上传到腕上RSS自有服务器，" +
+                                "生成 6 位排查码交给客服排查。排查码 24 小时内有效。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = consented,
+                                    role = Role.Checkbox,
+                                    onValueChange = { consented = it }
+                                )
+                                .testTag("diag_consent"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(checked = consented, onCheckedChange = null)
+                            Spacer(modifier = Modifier.size(8.dp))
+                            Text("同意上传诊断日志", style = MaterialTheme.typography.bodyMedium)
+                        }
+                        OutlinedButton(
+                            onClick = onUploadDiagnosticLogs,
+                            enabled = consented,
+                            modifier = Modifier.testTag("diag_upload")
+                        ) { Text(if (reportState == "failed") "重新上传" else "上传诊断日志") }
+                        if (reportState == "failed" && reportDetail.isNotBlank()) {
+                            Text(
+                                text = reportDetail,
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                            )
                         }
                     }
                 }

@@ -9,6 +9,7 @@ import com.lightningstudio.watchrss.phone.WeChatPurchaseResult
 import com.lightningstudio.watchrss.phone.cloud.CloudKeyManager
 import com.lightningstudio.watchrss.phone.network.CloudHttpDeadline
 import com.lightningstudio.watchrss.phone.openPurchaseInWeChat
+import com.lightningstudio.watchrss.phone.testMembershipLinks
 import com.lightningstudio.watchrss.phone.purchaseTestAppAccessStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -191,7 +192,7 @@ class WeChatHandoffHttpTest {
                 val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
                 val activity = controller.get()
                 val result = async(start = CoroutineStart.UNDISPATCHED) {
-                    activity.openPurchaseInWeChat(
+                    activity.openPurchaseInWeChat(testMembershipLinks,
                         withCurrentSession = { action -> repository.withCurrentWeChatPurchaseSession(purchase, action) }
                     ) { repository.createWeChatHandoff(purchase) }
                 }
@@ -229,7 +230,7 @@ class WeChatHandoffHttpTest {
             val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
             val activity = controller.get()
             try {
-                val result = activity.openPurchaseInWeChat(
+                val result = activity.openPurchaseInWeChat(testMembershipLinks,
                     withCurrentSession = { action -> repository.withCurrentWeChatPurchaseSession(purchase, action) }
                 ) {
                     val handoff = repository.createWeChatHandoff(purchase)
@@ -444,7 +445,7 @@ class WeChatHandoffHttpTest {
             // Hold two issuers in virtual time to exercise the final guard even if cancellation
             // and the timeout happen in the opposite order from the HTTP watcher.
             fun pendingTimeout() = scope.async {
-                activity.openPurchaseInWeChat(
+                activity.openPurchaseInWeChat(testMembershipLinks,
                     withCurrentSession = { action -> repository.withCurrentWeChatPurchaseSession(purchase, action) }
                 ) { awaitCancellation() }
             }
@@ -455,7 +456,7 @@ class WeChatHandoffHttpTest {
             scheduler.runCurrent()
 
             val issuing = async(start = CoroutineStart.UNDISPATCHED) {
-                activity.openPurchaseInWeChat(
+                activity.openPurchaseInWeChat(testMembershipLinks,
                     withCurrentSession = { action -> repository.withCurrentWeChatPurchaseSession(purchase, action) }
                 ) { repository.createWeChatHandoff(purchase) }
             }

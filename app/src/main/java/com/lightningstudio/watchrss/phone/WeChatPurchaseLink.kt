@@ -8,6 +8,7 @@ import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -26,6 +27,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.lightningstudio.watchrss.phone.account.WECHAT_HANDOFF_TIMEOUT_MILLIS
 import com.lightningstudio.watchrss.phone.account.WeChatHandoff
+import com.lightningstudio.watchrss.phone.rollout.WeChatMembershipLinks
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -36,18 +38,20 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-private const val WECHAT_CLOUD_MEMBERSHIP_URL = "https://wxmpurl.cn/kck25HzrRpc"
-
 private const val PURCHASE_COOLDOWN_MILLIS = 1_000L
 
 internal enum class WeChatPurchaseResult { OPENED, NO_HANDLER, CANCELLED }
 
 internal suspend fun Context.openPurchaseInWeChat(
+    links: WeChatMembershipLinks,
     canDispatch: () -> Boolean = { true },
     withCurrentSession: (() -> WeChatPurchaseResult) -> WeChatPurchaseResult? = { it() },
     requestHandoff: (suspend () -> WeChatHandoff)? = null
 ): WeChatPurchaseResult {
-    val handoff = requestHandoff?.let { request ->
+    links.prepareMembershipLink()
+    currentCoroutineContext().ensureActive()
+    val link = links.activeMembershipLink()
+    val handoff = requestHandoff?.takeIf { link != null && canDispatch() }?.let { request ->
         withTimeoutOrNull(WECHAT_HANDOFF_TIMEOUT_MILLIS) {
             try {
                 request()
@@ -65,8 +69,10 @@ internal suspend fun Context.openPurchaseInWeChat(
             return@withCurrentSession WeChatPurchaseResult.CANCELLED
         }
 
-        val baseUri = WECHAT_CLOUD_MEMBERSHIP_URL.toUri()
-        val uri = if (handoff != null && handoff.expiresAtMillis > System.currentTimeMillis()) {
+        // A foreground refresh can revoke or rotate a link while issuance is in flight.
+        val baseUri = links.activeMembershipLink()?.url?.toUri()
+            ?: return@withCurrentSession WeChatPurchaseResult.NO_HANDLER
+        val uri = if (link?.url == baseUri.toString() && handoff != null && handoff.expiresAtMillis > System.currentTimeMillis()) {
             baseUri.buildUpon().appendQueryParameter("cq", "t=${handoff.token}").build()
         } else {
             baseUri
@@ -74,6 +80,8 @@ internal suspend fun Context.openPurchaseInWeChat(
         try {
             startActivity(Intent(Intent.ACTION_VIEW, uri))
             WeChatPurchaseResult.OPENED
+        } catch (_: SecurityException) {
+            WeChatPurchaseResult.NO_HANDLER
         } catch (_: ActivityNotFoundException) {
             WeChatPurchaseResult.NO_HANDLER
         }
@@ -83,7 +91,8 @@ internal suspend fun Context.openPurchaseInWeChat(
 internal class WeChatPurchaseLauncher(
     private val activity: Activity,
     private val lifecycle: Lifecycle,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val links: WeChatMembershipLinks
 ) : DefaultLifecycleObserver {
     var busy by mutableStateOf(false)
         private set
@@ -105,7 +114,7 @@ internal class WeChatPurchaseLauncher(
         busy = true
         purchase = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                when (activity.openPurchaseInWeChat(::canDispatch, withCurrentSession, requestHandoff)) {
+                when (activity.openPurchaseInWeChat(links, ::canDispatch, withCurrentSession, requestHandoff)) {
                     WeChatPurchaseResult.OPENED -> {
                         awaitingReturn = true
                         coolingDown = true
@@ -140,11 +149,12 @@ internal class WeChatPurchaseLauncher(
 }
 
 @Composable
-internal fun rememberWeChatPurchaseLauncher(): WeChatPurchaseLauncher? {
+internal fun rememberWeChatPurchaseLauncher(override: WeChatMembershipLinks?): WeChatPurchaseLauncher? {
     val activity = LocalActivity.current ?: return null
     val owner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
-    val launcher = remember(activity, owner) { WeChatPurchaseLauncher(activity, owner.lifecycle, scope) }
+    val links = override ?: (activity.application as? PhoneCompanionApplication)?.container?.clientConfig ?: return null
+    val launcher = remember(activity, owner, links) { WeChatPurchaseLauncher(activity, owner.lifecycle, scope, links) }
     DisposableEffect(launcher, owner) {
         owner.lifecycle.addObserver(launcher)
         onDispose {
@@ -160,13 +170,17 @@ internal fun CloudMembershipPurchaseButton(enabled: Boolean, onClick: () -> Unit
     OutlinedButton(onClick = onClick, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
         Text("购买云同步会员")
     }
+    Text(
+        "链接失效时，请在微信搜索小程序「腕上RSS」，登录后依次选择「我的」→「会员与购买」→「云会员」。",
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
 }
 
 @Composable
 internal fun WeChatPurchaseFallbackDialog(onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        text = { Text("请打开微信，搜索小程序「腕上RSS」，登录后购买云同步会员。") },
+        text = { Text("请打开微信，搜索小程序「腕上RSS」，登录后依次选择「我的」→「会员与购买」→「云会员」。") },
         confirmButton = { TextButton(onClick = onDismiss) { Text("知道了") } }
     )
 }

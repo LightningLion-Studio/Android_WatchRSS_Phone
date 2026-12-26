@@ -40,6 +40,7 @@ private const val CONFIG_EXPIRATION_MS = 7L * 24 * 60 * 60 * 1000
 internal const val SESSION_CONFIG_WAIT_MS = 1500L
 // FIX1 could persist an elapsed anchor reconstructed from wall time.
 private const val FETCHED_ELAPSED = "fetched_elapsed_at_download"
+private const val MANAGED_MEMBERSHIP_LINK = "managed_wechat_membership_link"
 private const val FETCHED_BOOT = "fetched_boot_at_download"
 
 internal data class ClientConfig(
@@ -47,7 +48,8 @@ internal data class ClientConfig(
     val ttlSeconds: Long = MAX_CONFIG_TTL_SECONDS,
     val features: Map<String, FeatureRollout> = emptyMap(),
     val stale: Boolean = false,
-    val cacheLoaded: Boolean = true
+    val cacheLoaded: Boolean = true,
+    val membershipLink: WeChatMembershipLink? = null
 ) {
     fun rollout(feature: RegisteredFeature) =
         if (!cacheLoaded && feature.evaluateAt == EvaluateAt.SESSION) feature.defaults.copy(percent = 0)
@@ -61,7 +63,7 @@ internal class ClientConfigRepository(
     private val scope: CoroutineScope,
     private val http: OkHttpClient = OkHttpClient.Builder().callTimeout(8, TimeUnit.SECONDS).build(),
     private val now: () -> Long = System::currentTimeMillis
-) {
+) : WeChatMembershipLinks {
     private val endpoint = "${environment.backendBaseUrl}/functions/v1/client-config".toHttpUrlOrNull()
         ?.newBuilder()
         ?.addQueryParameter("platform", "phone")
@@ -76,7 +78,7 @@ internal class ClientConfigRepository(
     }
 
     private data class Storage(val prefs: SharedPreferences, val boot: Int)
-    private data class CacheSnapshot(val loaded: Boolean, val cached: Cached? = null)
+    private data class CacheSnapshot(val loaded: Boolean, val cached: Cached? = null, val linkManaged: Boolean = false)
 
     private val cache = MutableStateFlow(CacheSnapshot(loaded = false))
     private val debugOverrides = MutableStateFlow(emptyMap<String, FeatureOverride>())
@@ -95,7 +97,10 @@ internal class ClientConfigRepository(
             val wire = prefs.getString("debug_override_${feature.key}", null)
             FeatureOverride.entries.firstOrNull { it.wire == wire }?.let { feature.key to it }
         }.toMap()
-        cache.value = CacheSnapshot(loaded = true, cached = readCache(prefs, boot))
+        cache.value = CacheSnapshot(
+            loaded = true, cached = readCache(prefs, boot),
+            linkManaged = prefs.getBoolean(MANAGED_MEMBERSHIP_LINK, false)
+        )
         Storage(prefs, boot)
     }
 
@@ -155,14 +160,18 @@ internal class ClientConfigRepository(
                     if (config.version < (cache.value.cached?.config?.version ?: 0)) return@use
                     val fetchedAt = now()
                     val elapsed = SystemClock.elapsedRealtime()
+                    val managed = cache.value.linkManaged || json.has(WeChatMembershipLink.FIELD)
+                    // Android JSON may serialize a rejected integral Double as a valid Long.
+                    if (managed && config.membershipLink == null) json.put(WeChatMembershipLink.FIELD, JSONObject.NULL)
                     prefs.edit {
+                        putBoolean(MANAGED_MEMBERSHIP_LINK, managed)
                         putString("last_config", json.toString())
                         putString("install_id", installId)
                         putLong("fetched_at", fetchedAt)
                         putLong(FETCHED_ELAPSED, elapsed)
                         putInt(FETCHED_BOOT, boot)
                     }
-                    cache.value = CacheSnapshot(loaded = true, cached = Cached(config, elapsed, fetchedAt))
+                    cache.value = CacheSnapshot(loaded = true, cached = Cached(config, elapsed, fetchedAt), linkManaged = managed)
                     accepted = true
                 }
             } catch (cancelled: CancellationException) {
@@ -195,6 +204,26 @@ internal class ClientConfigRepository(
     suspend fun snapshotForSession(waitForRefresh: Boolean = true): ClientConfig {
         withTimeoutOrNull(SESSION_CONFIG_WAIT_MS) { awaitSessionConfig(waitForRefresh) }
         return currentSnapshot()
+    }
+
+    override suspend fun prepareMembershipLink() {
+        // Do not wait for the 10 minute rollout TTL if the link is already unavailable.
+        // Reuse any foreground refresh and cap waiting even if the network is down.
+        withTimeoutOrNull(SESSION_CONFIG_WAIT_MS) {
+            storage.await()
+            if (activeMembershipLink() == null) refreshNow() else refreshIfStale()?.await()
+        }
+    }
+
+    override fun activeMembershipLink(): WeChatMembershipLink? {
+        val snapshot = cache.value
+        if (!snapshot.loaded) return null
+        val link = if (snapshot.linkManaged) {
+            snapshot.cached?.takeUnless { it.isExpired() }?.config?.membershipLink
+        } else {
+            WeChatMembershipLink.transition
+        }
+        return link?.takeIf { it.usableAt(now()) }
     }
 
     fun currentSnapshot(): ClientConfig {
@@ -282,7 +311,8 @@ internal fun parseClientConfig(json: JSONObject): ClientConfig {
     return ClientConfig(
         version = integer(json, "configVersion", 0, 9_007_199_254_740_991L),
         ttlSeconds = integer(json, "ttlSeconds", 0, Long.MAX_VALUE).coerceAtMost(MAX_CONFIG_TTL_SECONDS),
-        features = rollouts
+        features = rollouts,
+        membershipLink = WeChatMembershipLink.parse(json.optJSONObject(WeChatMembershipLink.FIELD))
     )
 }
 

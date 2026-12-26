@@ -118,6 +118,7 @@ class WeChatPurchaseNavigationTest {
     }
 
     private fun startPurchase() {
+        compose.onNodeWithText("链接失效时，请在微信搜索小程序「腕上RSS」，登录后依次选择「我的」→「会员与购买」→「云会员」。").assertExists()
         compose.onNodeWithText("购买云同步会员").performScrollTo().performClick()
         compose.onNodeWithText("跳转微信").performClick()
         assertTrue("No handoff request received", issueStarted.await(2, TimeUnit.SECONDS))
@@ -187,6 +188,7 @@ class WeChatPurchaseNavigationTest {
                         runAction = { action -> scope.launch { action() } },
                         initialSection = AccountSection.CLOUD_SYNC,
                         accessCoordinatorOverride = coordinator,
+                        membershipLinksOverride = testMembershipLinks,
                         isAccountPageActive = detailOpen
                     )
                 } else {

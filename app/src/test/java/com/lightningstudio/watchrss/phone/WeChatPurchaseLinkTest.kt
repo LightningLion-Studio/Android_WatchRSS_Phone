@@ -13,6 +13,8 @@ import com.lightningstudio.watchrss.phone.account.WeChatHandoff
 import com.lightningstudio.watchrss.phone.account.WeChatHandoffUnavailable
 import com.lightningstudio.watchrss.phone.account.parseWeChatHandoff
 import com.lightningstudio.watchrss.phone.ui.theme.WatchRssPhoneTheme
+import com.lightningstudio.watchrss.phone.rollout.WeChatMembershipLink
+import com.lightningstudio.watchrss.phone.rollout.WeChatMembershipLinks
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -32,19 +34,62 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
+internal val testMembershipLinks = WeChatMembershipLinks { WeChatMembershipLink.transition }
+
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [35])
 class WeChatPurchaseLinkTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
-    private val baseUrl = "https://wxmpurl.cn/kck25HzrRpc"
+    private val baseUrl = "https://wxmpurl.cn/t4gO0PlGuHn"
     private val fixtureToken = "A_-".repeat(14) + "A"
+
+    @Test
+    fun unavailableLinkSkipsIssuanceAndOpensNothing() = runBlocking {
+        val activity = compose.activity
+        val result = activity.openPurchaseInWeChat(WeChatMembershipLinks { null }) {
+            throw AssertionError("unexpected handoff")
+        }
+        assertEquals(WeChatPurchaseResult.NO_HANDLER, result)
+        assertNull(shadowOf(activity).nextStartedActivity)
+    }
+
+    @Test
+    fun currentRemoteLinkReceivesCqButRotationDuringIssuanceDropsItAndRevocationStopsDispatch() = runBlocking {
+        val activity = compose.activity
+        val remote = requireNotNull(WeChatMembershipLink.parse(org.json.JSONObject()
+            .put("url", "https://wxmpurl.cn/LiveLink").put("expiresAt", 1_799_914_706_000L)))
+        var current: WeChatMembershipLink? = remote
+        val links = WeChatMembershipLinks { current }
+        val handoff = WeChatHandoff(fixtureToken, Long.MAX_VALUE)
+        assertEquals(WeChatPurchaseResult.OPENED, activity.openPurchaseInWeChat(links) { handoff })
+        assertEquals(remote.url + "?cq=t%3D$fixtureToken", shadowOf(activity).nextStartedActivity.dataString)
+        current = WeChatMembershipLink.transition
+        assertEquals(WeChatPurchaseResult.OPENED, activity.openPurchaseInWeChat(links) {
+            current = remote
+            handoff
+        })
+        assertEquals(remote.url, shadowOf(activity).nextStartedActivity.dataString)
+        assertEquals(WeChatPurchaseResult.NO_HANDLER, activity.openPurchaseInWeChat(links) {
+            current = null
+            handoff
+        })
+        assertNull(shadowOf(activity).nextStartedActivity)
+    }
+
+    @Test
+    fun deniedIntentOpensManualHelp() = runBlocking {
+        val context = object : ContextWrapper(compose.activity) {
+            override fun startActivity(intent: Intent) = throw SecurityException()
+        }
+        assertEquals(WeChatPurchaseResult.NO_HANDLER, context.openPurchaseInWeChat(testMembershipLinks))
+    }
 
     @Test
     fun opensTheCloudMembershipUrlWithEncodedCq() = runBlocking {
         val activity = compose.activity
 
-        assertEquals(WeChatPurchaseResult.OPENED, activity.openPurchaseInWeChat { WeChatHandoff(fixtureToken, Long.MAX_VALUE) })
+        assertEquals(WeChatPurchaseResult.OPENED, activity.openPurchaseInWeChat(testMembershipLinks) { WeChatHandoff(fixtureToken, Long.MAX_VALUE) })
 
         val intent = shadowOf(activity).nextStartedActivity
         val uri = requireNotNull(intent.data)
@@ -61,7 +106,7 @@ class WeChatPurchaseLinkTest {
     fun opensTheBaseUrlWhenSignedOut() = runBlocking {
         val activity = compose.activity
 
-        assertEquals(WeChatPurchaseResult.OPENED, activity.openPurchaseInWeChat())
+        assertEquals(WeChatPurchaseResult.OPENED, activity.openPurchaseInWeChat(testMembershipLinks))
 
         val intent = shadowOf(activity).nextStartedActivity
         assertEquals(Intent.ACTION_VIEW, intent.action)
@@ -72,7 +117,7 @@ class WeChatPurchaseLinkTest {
     @Test
     fun fallsBackWithoutAnErrorWhenIssuanceFails() = runBlocking {
         val activity = compose.activity
-        assertEquals(WeChatPurchaseResult.OPENED, activity.openPurchaseInWeChat { throw WeChatHandoffUnavailable() })
+        assertEquals(WeChatPurchaseResult.OPENED, activity.openPurchaseInWeChat(testMembershipLinks) { throw WeChatHandoffUnavailable() })
         assertEquals(baseUrl, shadowOf(activity).nextStartedActivity.dataString)
     }
 
@@ -81,7 +126,7 @@ class WeChatPurchaseLinkTest {
         val activity = compose.activity
         val nonCanonical = fixtureToken.dropLast(1) + "B"
 
-        assertEquals(WeChatPurchaseResult.OPENED, activity.openPurchaseInWeChat {
+        assertEquals(WeChatPurchaseResult.OPENED, activity.openPurchaseInWeChat(testMembershipLinks) {
             parseWeChatHandoff("""{"token":"$nonCanonical","expiresAt":${Long.MAX_VALUE}}""")
         })
 
@@ -92,7 +137,7 @@ class WeChatPurchaseLinkTest {
     fun finishingActivityDoesNotDispatchThePurchase() = runBlocking {
         val activity = compose.activity
 
-        activity.openPurchaseInWeChat {
+        activity.openPurchaseInWeChat(testMembershipLinks) {
             activity.finish()
             WeChatHandoff(fixtureToken, Long.MAX_VALUE)
         }
@@ -106,7 +151,7 @@ class WeChatPurchaseLinkTest {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val activity = controller.get()
 
-        val result = activity.openPurchaseInWeChat {
+        val result = activity.openPurchaseInWeChat(testMembershipLinks) {
             controller.pause().stop().destroy()
             WeChatHandoff(fixtureToken, Long.MAX_VALUE)
         }
@@ -131,7 +176,7 @@ class WeChatPurchaseLinkTest {
         val activity = controller.get()
         val scheduler = TestCoroutineScheduler()
         val scope = CoroutineScope(StandardTestDispatcher(scheduler))
-        val launcher = WeChatPurchaseLauncher(activity, activity.lifecycle, scope)
+        val launcher = WeChatPurchaseLauncher(activity, activity.lifecycle, scope, testMembershipLinks)
         activity.lifecycle.addObserver(launcher)
         var issues = 0
         fun click() {
@@ -169,7 +214,7 @@ class WeChatPurchaseLinkTest {
     fun inactivePageBlocksDispatchEvenBeforeItsCancellationRuns() = runBlocking {
         val activity = compose.activity
         var pageActive = true
-        val result = activity.openPurchaseInWeChat(canDispatch = { pageActive }) {
+        val result = activity.openPurchaseInWeChat(testMembershipLinks, canDispatch = { pageActive }) {
             pageActive = false
             WeChatHandoff(fixtureToken, Long.MAX_VALUE)
         }
@@ -180,7 +225,7 @@ class WeChatPurchaseLinkTest {
     @Test
     fun doesNotSendAnExpiredHandoff() = runBlocking {
         val activity = compose.activity
-        assertEquals(WeChatPurchaseResult.OPENED, activity.openPurchaseInWeChat { WeChatHandoff(fixtureToken, 1L) })
+        assertEquals(WeChatPurchaseResult.OPENED, activity.openPurchaseInWeChat(testMembershipLinks) { WeChatHandoff(fixtureToken, 1L) })
         assertEquals(baseUrl, shadowOf(activity).nextStartedActivity.dataString)
     }
 
@@ -192,7 +237,7 @@ class WeChatPurchaseLinkTest {
         val scope = CoroutineScope(StandardTestDispatcher(scheduler))
         var cancelled = false
         val opened = scope.async {
-            activity.openPurchaseInWeChat {
+            activity.openPurchaseInWeChat(testMembershipLinks) {
                 try {
                     awaitCancellation()
                 } finally {
@@ -220,7 +265,7 @@ class WeChatPurchaseLinkTest {
         val activity = compose.activity
         val scheduler = TestCoroutineScheduler()
         val scope = CoroutineScope(StandardTestDispatcher(scheduler))
-        val opened = scope.async { activity.openPurchaseInWeChat { awaitCancellation() } }
+        val opened = scope.async { activity.openPurchaseInWeChat(testMembershipLinks) { awaitCancellation() } }
 
         scheduler.runCurrent()
         opened.cancel()
@@ -237,7 +282,7 @@ class WeChatPurchaseLinkTest {
             }
         }
 
-        assertEquals(WeChatPurchaseResult.NO_HANDLER, context.openPurchaseInWeChat())
+        assertEquals(WeChatPurchaseResult.NO_HANDLER, context.openPurchaseInWeChat(testMembershipLinks))
     }
 
     @Test fun fallbackOnlyShowsTheManualInstructionsAndDismisses() {
@@ -248,7 +293,7 @@ class WeChatPurchaseLinkTest {
             }
         }
 
-        compose.onNodeWithText("请打开微信，搜索小程序「腕上RSS」，登录后购买云同步会员。").assertExists()
+        compose.onNodeWithText("请打开微信，搜索小程序「腕上RSS」，登录后依次选择「我的」→「会员与购买」→「云会员」。").assertExists()
         assertTrue(compose.onAllNodesWithText("打开支付链接").fetchSemanticsNodes().isEmpty())
         compose.onNodeWithText("知道了").performClick()
         assertEquals(1, dismissed)

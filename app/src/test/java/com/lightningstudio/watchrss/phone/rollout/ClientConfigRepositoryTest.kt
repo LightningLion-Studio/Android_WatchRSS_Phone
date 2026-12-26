@@ -67,6 +67,116 @@ class ClientConfigRepositoryTest {
     @org.junit.After
     fun stopRefreshes() { scope.cancel() }
 
+    private fun response(link: Any? = null, version: Int = 1) = MockResponse().setBody(
+        JSONObject(config(version, 100, null)).put("wechatMembershipLink", link).toString()
+    )
+
+    private fun membership(expires: Long) = JSONObject()
+        .put("url", "https://wxmpurl.cn/LiveLink")
+        .put("expiresAt", expires)
+
+    @Test
+    fun onlyAllowsStrictWechatLinkAndIntegerMilliseconds() {
+        val value = membership(1_799_914_706_000L)
+        listOf("http://wxmpurl.cn/ABCDEF", "https://wxmpurl.cn:443/ABCDEF",
+            "https://wxmpurl.cn@other.test/ABCDEF", "https://wxmpurl.cn.other.test/ABCDEF",
+            "https://wxmpurl.cn/ABCDEF/a", "https://wxmpurl.cn/ABCDEF?cq=x",
+            "https://wxmpurl.cn/ABCDEF#", "https://wxmpurl.cn/ABCDE", "https://wxmpurl.cn/ABCDEF\n",
+            "https://wxmpurl.cn/" + "a".repeat(65), "https://wxmpurl.cn/ABC_123").forEach {
+            assertNull(WeChatMembershipLink.parse(value.put("url", it)))
+        }
+        value.put("url", "https://wxmpurl.cn/Abc123")
+        assertTrue(WeChatMembershipLink.parse(value) != null)
+        assertNull(WeChatMembershipLink.parse(value.put("extra", 1)))
+        value.remove("extra")
+        listOf("1799914706000", 1799914706, 1799914706000.0, JSONObject.NULL, -1L).forEach {
+            assertNull(WeChatMembershipLink.parse(value.put("expiresAt", it)))
+        }
+    }
+
+    @Test
+    fun missingFieldUsesBoundedTransitionAndExpiryForcesRefreshUnderFreshTtl() = runBlocking {
+        MockWebServer().use { server ->
+            clock = 1_799_914_706_000L - 60_001L
+            val repo = repository(server)
+            server.enqueue(response())
+            repo.prepareMembershipLink()
+            assertEquals("https://wxmpurl.cn/t4gO0PlGuHn", repo.activeMembershipLink()?.url)
+            advanceClock(1)
+            assertNull(repo.activeMembershipLink())
+            server.enqueue(response(membership(clock + 60_001)))
+            repo.prepareMembershipLink()
+            assertEquals("https://wxmpurl.cn/LiveLink", repo.activeMembershipLink()?.url)
+            advanceClock(1)
+            assertNull(repo.activeMembershipLink())
+            server.enqueue(response(membership(clock + 100_000)))
+            repo.prepareMembershipLink()
+            assertEquals("https://wxmpurl.cn/LiveLink", repo.activeMembershipLink()?.url)
+            assertEquals(3, server.requestCount)
+        }
+    }
+
+    @Test
+    fun revokedLinkSurvivesOlderResponseMissingFieldAndRestart() = runBlocking {
+        MockWebServer().use { server ->
+            clock = 1_790_000_000_000L
+            val repo = repository(server)
+            server.enqueue(response(membership(clock + 100_000)))
+            repo.refreshNow()
+            assertEquals("https://wxmpurl.cn/LiveLink", repo.activeMembershipLink()?.url)
+            server.enqueue(response(JSONObject.NULL, 2))
+            repo.refreshNow()
+            assertNull(repo.activeMembershipLink())
+            server.enqueue(response(membership(clock + 100_000), 1))
+            repo.refreshNow()
+            assertNull(repo.activeMembershipLink())
+            server.enqueue(response(version = 2))
+            repo.refreshNow()
+            val restarted = repository(server)
+            restarted.awaitSessionConfig(false)
+            assertNull(restarted.activeMembershipLink())
+            server.enqueue(response(membership(clock + 100_000), 3))
+            restarted.prepareMembershipLink()
+            assertEquals("https://wxmpurl.cn/LiveLink", restarted.activeMembershipLink()?.url)
+        }
+    }
+
+    @Test
+    fun malformedFieldDoesNotEnableTransitionAfterRestartOrBreakOtherRollouts() = runBlocking {
+        MockWebServer().use { server ->
+            clock = 1_790_000_000_000L
+            val repo = repository(server)
+            for (link in listOf(JSONObject.NULL, "invalid", membership(clock - 1),
+                membership(clock + 100_000).put("extra", true))) {
+                server.enqueue(response(link))
+                repo.refreshNow()
+                assertNull(repo.activeMembershipLink())
+                assertEquals(100, repo.currentSnapshot().rollout(feature).percent)
+            }
+            server.enqueue(MockResponse().setBody(config(1, 100, null).replaceFirst("{",
+                """{"wechatMembershipLink":{"url":"https://wxmpurl.cn/ABCDEF","expiresAt":1799914706000.0},""")))
+            repo.refreshNow()
+            assertNull(repo.activeMembershipLink())
+            val restarted = repository(server)
+            restarted.awaitSessionConfig(false)
+            assertNull(restarted.activeMembershipLink())
+        }
+    }
+
+    @Test
+    fun firstTimeoutUsesTransitionAndDelayedRevocationAppliesToSubsequentDispatch() = runBlocking {
+        MockWebServer().use { server ->
+            val repo = repository(server)
+            server.enqueue(response(JSONObject.NULL).setBodyDelay(2100, TimeUnit.MILLISECONDS))
+            repo.prepareMembershipLink()
+            assertEquals(WeChatMembershipLink.transition, repo.activeMembershipLink())
+            repo.refreshIfStale()?.await()
+            assertNull(repo.activeMembershipLink())
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+
     @Test
     fun optionalBleFeaturesDefaultOffAndParseIndependentServerRules() {
         val entries = listOf(FeatureRegistry.bleNoteParts, FeatureRegistry.bleLegacyChunkResume, FeatureRegistry.bleSyncOperation)

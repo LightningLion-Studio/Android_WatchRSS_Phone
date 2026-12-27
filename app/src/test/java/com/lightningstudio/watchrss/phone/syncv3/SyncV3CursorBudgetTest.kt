@@ -136,4 +136,46 @@ class SyncV3CursorBudgetTest {
         store.acknowledge(repair, repair.entity.copy(version = "3"))
         assertTrue(store().pending().isEmpty())
     }
+
+    @Test fun independentClocksAreNotCollapsedEvenWhenTheCursorRemainsTooLarge() {
+        fill(1, 109)
+        val incoming = snapshot()
+        val payload = incoming.single { it.key.type == "channel_cursor" }.payload
+        db.execSQL("UPDATE phone_articles SET readingPositionChangedAt=0")
+        repeat(108) { i ->
+            val stamp = SyncV3HlcClock.format(clock + i, 0, device)
+            payload.getJSONObject("itemStamps").put(item(i), JSONObject()
+                .put("read", JSONObject().put("hlc", stamp).put("v", 0)))
+        }
+        val store = store()
+        assertTrue(store.adopt("library", "1", incoming, union = false, writable = true))
+        set(108, true, clock + 1100)
+        val one = store.pending().single()
+        assertEquals(109, one.entity.payload.getJSONObject("itemStamps").length())
+        assertEquals("client_state_limit", assertThrows(SyncV3Error::class.java) { one.write(codec, 1) }.code)
+        store.shelvePublish(one, "client_state_limit")
+        val reopened = store()
+        assertTrue(reopened.pending().isEmpty())
+        assertEquals("client_state_limit", reopened.shelvedPublishKeys()[one.entity.key])
+    }
+
+    @Test fun twoConsecutiveConflictsDoNotResurrectOlderRead() {
+        fill(1, 3)
+        set(1, true, clock + 1000)
+        val incoming = snapshot()
+        val before = incoming.single { it.key.type == "channel_cursor" }
+        val store = store()
+        assertTrue(store.adopt("library", "1", incoming, union = false, writable = true))
+        set(1, false, clock + 1500)
+        val correction = store.pending().single()
+        val times = mapOf(item(1) to clock)
+        val first = SyncV3Merge.channelCursor(correction.entity.payload, before.payload, times)
+        val late = before.payload.copyJson()
+        late.getJSONObject("itemStamps").getJSONObject(item(1)).getJSONObject("read")
+            .put("hlc", SyncV3HlcClock.format(clock + 1200, 0, device))
+        val result = SyncV3Merge.channelCursor(first, late, times)
+        assertTrue(result.getJSONArray("extraReadItemIds").strings().isEmpty())
+        assertEquals(clock + 1500, stampTime(result.getJSONObject("itemStamps").getJSONObject(item(1))
+            .getJSONObject("read").getString("hlc")))
+    }
 }

@@ -941,7 +941,17 @@ internal class SyncV3RoomStore(
             for (key in changed) {
                 if (key in rebasedNotes) continue
                 val entity = effective[key] ?: continue
-                save(entity, projected[key]?.localToken)
+                val projectedIntent = projected[key]
+                // A late remote read may have lost to a newer local unread. Do not
+                // acknowledge the corrective projection until the server confirms it.
+                val correctingRead = key.type == "channel_cursor" && !entity.deleted &&
+                    entity.payload.optLong("readCursorTimeMs") == 0L && projectedIntent != null &&
+                    entity.payload.optJSONArray("extraReadItemIds")?.strings()?.any { id ->
+                        val vote = projectedIntent.entity.payload.optJSONObject("itemStamps")
+                            ?.optJSONObject(id)?.optJSONObject("read")
+                        vote?.optInt("v") == 0
+                    } == true
+                save(entity, projectedIntent?.localToken.takeUnless { correctingRead })
             }
         }
         // A deferred snapshot still owns the locators projected from it.
@@ -1096,7 +1106,21 @@ internal class SyncV3RoomStore(
             val key = intent.entity.key
             val shelvedEntry = shelved[key]
             if (shelvedEntry != null && shelvedEntry.localToken == intent.localToken && now < shelvedEntry.nextRetryAt) null
-            else if (!dirty(intent, known[key]) && key !in repairNotes) null
+            else if (!dirty(intent, known[key]) && key !in repairNotes) {
+                if (key.type == "channel_cursor" && shelvedEntry != null &&
+                    shelvedEntry.localToken != intent.localToken) transaction {
+                    // An edit reverted to the confirmed baseline has no subsequent
+                    // upload ACK to retire its obsolete size-limit marker.
+                    val (own, context) = savedContext(intent.entity)
+                    if (own != null && !own.conflict && own.baseline == intent.localToken &&
+                        model.capture(context, key).singleOrNull()?.localToken == own.baseline) {
+                        db.execSQL("""DELETE FROM sync3_publish_quarantine WHERE scope=? AND entityType='channel_cursor'
+                            AND entityId=? AND localToken=? AND reason IN ('client_state_limit','payload_too_large')""",
+                            arrayOf(scope, key.id, shelvedEntry.localToken))
+                    }
+                }
+                null
+            }
             else {
                 val token = intent.localToken
                 val existingHlc = if (token != null) {

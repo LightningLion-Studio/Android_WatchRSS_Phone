@@ -386,7 +386,12 @@ internal object SyncV3Merge {
         val stamps = JSONObject()
         for ((id, time) in itemTimes) {
             val vote = votes.getValue(id)
-            if ((time <= floor) == (vote.value == 1)) continue
+            if ((time <= floor) == (vote.value == 1)) {
+                if (floor == 0L && vote.value == 0 && vote.hlc > merged.getString("readCursorHlc")) {
+                    stamps.put(id, JSONObject().put("read", vote.json()))
+                }
+                continue
+            }
             (if (time <= floor) unread else extra).add(id)
             stamps.put(id, JSONObject().put("read", vote.json()))
         }

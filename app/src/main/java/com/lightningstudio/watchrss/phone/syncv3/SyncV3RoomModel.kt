@@ -428,8 +428,11 @@ internal class SyncV3RoomModel(
             if (clock <= stampTime(stamp)) continue
             latest = maxOf(latest, clock)
             unread.remove(item)
-            extra.remove(item)
-            if (read == (time > 0 && time <= floor)) stamps.remove(item)
+            val wasRead = extra.remove(item)
+            // Preserve a correction to an older read through a CAS retry.
+            if (!read && floor == 0L && wasRead) {
+                stamps.put(item, JSONObject().put("read", JSONObject().put("hlc", hlc(clock)).put("v", 0)))
+            } else if (read == (time > 0 && time <= floor)) stamps.remove(item)
             else {
                 (if (read) extra else unread).add(item)
                 stamps.put(item, JSONObject().put("read", JSONObject().put("hlc", hlc(clock)).put("v", if (read) 1 else 0)))
@@ -462,11 +465,32 @@ internal class SyncV3RoomModel(
             }
         }
         if (unread.size > 256 || extra.size > 256) throw SyncV3Error("client_state_limit")
-        return latest to JSONObject().put("channelId", id).put("readCursorTimeMs", floor)
+        val payload = JSONObject().put("channelId", id).put("readCursorTimeMs", floor)
             .put("readCursorHlc", if (floor != old?.optLong("readCursorTimeMs") && floor > 0) hlc(latest) else floorHlc)
             .put("itemStamps", stamps).put("extraReadItemIds", JSONArray(extra.sorted()))
             .put("unreadExceptionItemIds", JSONArray(unread.sorted()))
             .put("privateHistoryHeadCid", old?.opt("privateHistoryHeadCid") ?: JSONObject.NULL)
+        // A nearly full legacy cursor can overflow on the next read. Only remove
+        // known, non-exception votes exactly matching the default value and HLC.
+        if (old != null && floor == 0L && stamps.length() > 0 &&
+            jsonBytes(SyncV3Payload.overlay("channel_cursor", payload, old, null, hlc(latest))).size > 16384 - 16) {
+            val redundant = stamps.keys().asSequence().filter { item ->
+                val entry = stamps.optJSONObject(item) ?: return@filter false
+                val vote = entry.optJSONObject("read") ?: return@filter false
+                item !in extra && item !in unread && entry.length() == 1 && vote.length() == 2 &&
+                    vote.opt("hlc") == floorHlc && vote.opt("v") == 0
+            }.toList()
+            for (batch in redundant.chunked(400)) {
+                val placeholders = batch.joinToString(",") { "?" }
+                db.query("""SELECT articleId FROM phone_articles a WHERE rssSourceUrl=? AND deleted=0
+                    AND articleId IN ($placeholders) AND COALESCE(NULLIF(importedAt,0),updatedAt)>0
+                    AND NOT EXISTS(SELECT 1 FROM imported_book_chapters c WHERE c.articleId=a.articleId)""",
+                    (listOf(source) + batch).toTypedArray()).use { rows ->
+                    while (rows.moveToNext()) stamps.remove(rows.getString(0))
+                }
+            }
+        }
+        return latest to payload
     }
 
     fun itemTimes(known: Collection<SyncV3Entity>, id: String): Map<String, Long> {

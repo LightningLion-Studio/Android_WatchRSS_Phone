@@ -11,7 +11,8 @@ class CloudDashboardTest {
             val ui = cloudDashboardPresentation(true, true, false, CloudSyncPhase.IDLE, member,
                 syncMessage = reason.message, syncReason = reason.code)
             if (reason == com.lightningstudio.watchrss.phone.syncv3.SyncV3PendingReason.ATTACHMENT_RECOVERY) {
-                assertEquals("正文已同步，附件待找回", ui.status)
+                assertEquals("正文已同步", ui.status)
+                assertTrue(ui.detail!!.startsWith("附件待找回"))
                 assertTrue(ui.detail!!.contains("保留原图"))
                 assertEquals("重试同步", ui.actionLabel)
                 continue

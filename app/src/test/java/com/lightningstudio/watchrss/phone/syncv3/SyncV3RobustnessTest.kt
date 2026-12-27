@@ -1169,6 +1169,28 @@ class SyncV3RobustnessTest {
         assertEquals(listOf("f-delete", "bm-state"), uploadedIds)
     }
 
+    @Test fun blockedBodiesReportDirectionAndCountsWithoutPayloadOrIdentifiers() = runBlocking {
+        val diagnostics = mutableListOf<String>()
+        val memory = MemoryStore(emptyList(), mutableMapOf())
+        val store = object : SyncV3Store by memory {
+            override fun shelvedPublishKeys() = mapOf(
+                SyncV3EntityKey("book", "private-key") to "client_blob_unavailable",
+                SyncV3EntityKey("book", "private-other") to "client_blob_unavailable",
+                SyncV3EntityKey("note", "private-note") to "client_state_limit")
+            override fun pullQuarantined() = listOf(SyncV3Store.QuarantineRecord(
+                SyncV3EntityKey("untrusted", "private-id"), "1", "client_blob_unavailable", 1, 22))
+        }
+        val client = http { request ->
+            check(request.path == "updates")
+            200 to JSONObject().put("libraryId", library).put("nextAfter", "1")
+                .put("hasMore", false).put("ops", JSONArray())
+        }
+        val engine = SyncV3Engine(client, SyncV3OpCodec(keys(1L to rootKey1)), store, diagnostic = diagnostics::add)
+        assertTrue(engine.round(JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", false)))
+        assertEquals(SyncV3PendingReason.MISSING_BODY, engine.pendingReason)
+        assertEquals(listOf("sync_v3_body_blocked:pull:unknown:1", "sync_v3_body_blocked:publish:book:2"), diagnostics)
+    }
+
     @Test fun missingContentAndAnEditDuringAcknowledgementRemainPendingUntilRecovered() = runBlocking {
         val codec = SyncV3OpCodec(keys(1L to rootKey1))
         val status = JSONObject().put("libraryId", library).put("activeKeyVersion", 1).put("writable", true)

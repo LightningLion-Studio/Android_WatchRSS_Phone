@@ -32,3 +32,15 @@
 ## 本机验证边界
 
 先在既有 release 类上运行 4 项测试，通过 1 项。再用 Kotlin 2.2.21 单独编译变更的 3 份运行代码，沿用相同的本机依赖和 Robolectric 环境，4 项全部通过。包含上述项目的 5 组测试通过 51/51。加上独立时钟仍超限时保留原记录，以及连续两次冲突后保留新未读的测试，频道专项通过 6/6。重叠用例只计一次。未改变 V3 协议或服务器限制。无法证明能无损精简的超限记录仍会保留。未验证真机手表与手机间的同步。手机另有[缺少文件提示](2026-12-27-missing-body.md)，不属于本报告的验证范围。
+
+## Gradle 复核
+
+默认 JVM 堆配置首次编译报告 `GC overhead limit exceeded`。本次命令改用 8 GiB 堆，未修改仓库构建配置。修复前的 Gradle 测试 4 项失败 3 项，与直接编译结果一致。应用代码 `42baf92c`，补充测试 `d85ca3e1`。修复后按下列命令运行，核对 XML 结果为频道 6 项、自然标识 9 项、Room 7 项、增量 3 项、协议向量 28 项，共 53/53 通过，0 跳过。未纳入后来其他故障的运行代码。
+
+```sh
+./gradlew --offline --max-workers=4 '-Dorg.gradle.jvmargs=-Xmx8g -Dfile.encoding=UTF-8' \
+  -Pkotlin.compiler.execution.strategy=in-process :app:testDebugUnitTest \
+  --tests '*SyncV3CursorBudgetTest' --tests '*SyncV3NaturalIdTest' \
+  --tests '*SyncV3PhoneRoomTest' --tests '*SyncV3RoomStoreIncrementalTest' \
+  --tests '*SyncV3GoldenVectorsTest'
+```

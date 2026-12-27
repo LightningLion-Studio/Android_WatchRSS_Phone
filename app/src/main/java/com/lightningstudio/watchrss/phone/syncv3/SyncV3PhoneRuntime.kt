@@ -288,11 +288,12 @@ internal class SyncV3PhoneRuntime(
                 val attachments = syncV3AssetKeys(text).sorted().map { key ->
                     existing[key]?.takeIf { !it.isNull("manifestCid") || !it.isNull("legacyCarrierId") } ?: run {
                         val db = database.openHelper.readableDatabase
-                        val file = NoteAssetFiles.readable(db, files, key)?.takeIf(File::isFile)
                         val source = SyncV2NoteAssetNames.metadataSource(db)
                         val metadata = db.v3Rows(
                             "SELECT mimeType,displayName,sha256,byteCount FROM $source WHERE storageKey=? AND deleted=0 LIMIT 1", key
                         ).firstOrNull() ?: existing[key]
+                        val file = NoteAssetFiles.readable(db, files, key)?.takeIf(File::isFile)
+                            ?: restoreMissingAlias(key, source, metadata)
                         val selected = NoteAssetFiles.reference(db, key)
                         fun matches(digest: String, size: Long): Boolean =
                             (selected == null || selected.sha256 == digest && selected.bytes == size) &&
@@ -307,6 +308,8 @@ internal class SyncV3PhoneRuntime(
                                     .put("legacyCarrierId", carrier.id)
                             } else {
                                 // Keep the entire edit pending, including the Markdown asset locator.
+                                if (metadata == null && selected == null && carrier == null)
+                                    reportUnregisteredAsset(intent, text, hash, key, source)
                                 throw SyncV3MissingLocalBody(when {
                                     carrier != null -> MissingBodySource.NOTE_CARRIER
                                     selected != null -> MissingBodySource.NOTE_REFERENCE
@@ -331,6 +334,76 @@ internal class SyncV3PhoneRuntime(
         }
         val references = (staged + engine.references(library, payload)).sorted()
         return intent.copy(entity = row.copy(payload = payload), references = references, legacyCarriers = engine.carriers(payload))
+    }
+
+    private fun reportUnregisteredAsset(intent: SyncV3Intent, text: String, hash: String, key: String, source: String) {
+        val db = database.openHelper.readableDatabase
+        val prior = store.entity(intent.entity.key)
+        val origin = when {
+            intent.legacyBranch != null -> "conflict"
+            prior == null || prior.version == "0" -> "new"
+            prior.payload.stringOrNull("contentSha256") == hash -> "same"
+            else -> "edit"
+        }
+        val kind = when {
+            key in com.lightningstudio.watchrss.phone.connection.bluetooth.NoteAssetSyncPayload.referencedStorageKeys(text) -> "image"
+            text.contains("](assets/$key", ignoreCase = true) -> "link"
+            else -> "html"
+        }
+        val shape = when {
+            Regex("(?i)[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:[.].*)?").matches(key) -> "uuid"
+            Regex("(?i)[a-f0-9]{64}(?:[.].*)?").matches(key) -> "digest"
+            else -> "other"
+        }
+        val record = when {
+            db.query("SELECT 1 FROM $source WHERE storageKey=? AND deleted<>0", arrayOf(key)).use { it.moveToFirst() } -> "deleted"
+            db.query("SELECT 1 FROM note_assets WHERE assetId=? AND deleted=0", arrayOf(key)).use { it.moveToFirst() } -> "id"
+            else -> "absent"
+        }
+        diagnostic("sync_v3_asset_gap:$origin:$kind:$shape:$record")
+    }
+
+    // A V2 import may have registered two filenames for one image. Only a current
+    // real digest and size authorize recovery. Never guess by name or change Markdown.
+    private fun restoreMissingAlias(key: String, source: String, metadata: JSONObject?): File? {
+        val digest = metadata?.stringOrNull("sha256")?.takeIf { it.matches(Regex("[0-9a-f]{64}")) } ?: return null
+        val size = metadata.optLong("byteCount")
+        if (size !in 1L..MAX_NOTE_BLOB) return null
+        val expected = BookPackageFiles.Revision(digest, size)
+        val db = database.openHelper.writableDatabase
+        val previous = NoteAssetFiles.selection(db, key)
+        if (previous != null && previous.revision != expected || NoteAssetFiles.current(db, files, key).exists()) return null
+        fun bound(name: String) = db.query(
+            "SELECT 1 FROM $source WHERE storageKey=? AND sha256=? AND byteCount=? AND deleted=0",
+            arrayOf<Any>(name, digest, size)
+        ).use { it.moveToFirst() } && db.syncV3MayPublishAsset(name, expected)
+        if (!bound(key) || NoteAssetFiles.ownerKeys(db, key).isEmpty()) return null
+        val candidates = db.v3Rows("SELECT storageKey FROM $source WHERE sha256=? AND byteCount=? AND deleted=0 AND storageKey<>? LIMIT 16",
+            digest, size, key)
+        for (candidate in candidates) {
+            val other = candidate.getString("storageKey")
+            if (!NoteAssetFiles.isSafe(other) || !bound(other)) continue
+            val original = NoteAssetFiles.verifiedOriginal(db, files, other, expected) { check() } ?: continue
+            val bytes = original.file.readBytes()
+            if (bytes.size.toLong() != size || v3Cid(bytes) != digest || !original.isCurrent()) continue
+            check()
+            if (previous != null) {
+                NoteAssetFiles.restoreReferenced(db, files, key, bytes)
+            } else {
+                val target = NoteAssetFiles.legacy(files, key)
+                db.beginTransactionNonExclusive()
+                try {
+                    check()
+                    if (!bound(key) || !bound(other) || NoteAssetFiles.selection(db, key) != null ||
+                        NoteAssetFiles.ownerKeys(db, key).isEmpty() || !original.isCurrent() || target.exists()) return null
+                    com.lightningstudio.watchrss.phone.data.local.CloudExportFileWitness.writeBytes(target, bytes, null)
+                    db.setTransactionSuccessful()
+                } finally { db.endTransaction() }
+                NoteAssetFiles.published()
+            }
+            return NoteAssetFiles.verifiedOriginal(db, files, key, expected) { check() }?.file
+        }
+        return null
     }
 
     private fun pack(kind: SyncV3BlobKind, version: Long, plain: ByteArray, staged: MutableSet<String>): String {

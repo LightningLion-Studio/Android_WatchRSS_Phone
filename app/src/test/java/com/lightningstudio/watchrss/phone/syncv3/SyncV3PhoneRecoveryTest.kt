@@ -206,9 +206,7 @@ class SyncV3PhoneRecoveryTest {
         assertTrue(store.pending().isEmpty())
     }
 
-    @Test fun historicalImageGapKeepsReferencePendingAndResumesOnlyAfterRealBytes() = runBlocking {
-        val key = "12345678-abcd-4567-8aaa-abcdefabcdef.jpg"
-        val text = "![Photo](assets/$key)"
+    private fun acknowledgedNoteWithoutList(text: String): Server {
         val raw = text.toByteArray()
         val hash = v3Cid(raw)
         val server = Server()
@@ -220,6 +218,37 @@ class SyncV3PhoneRecoveryTest {
             .put("noteId", "note").put("contentSha256", hash).put("contentBytes", raw.size)
             .put("contentCid", content.cid).put("attachments", JSONArray()))
         store.adopt(library, "1", listOf(note), union = false)
+        return server
+    }
+
+    @Test fun historicalGapCannotHideAnotherUploadableImageOrUnrelatedMissingBook() = runBlocking {
+        val key = "12345678-abcd-4567-8aaa-abcdefabcdef.jpg"
+        val other = "22345678-abcd-4567-8aaa-abcdefabcdef.jpg"
+        val text = "![Photo](assets/$key)\n![Other](assets/$other)"
+        val server = acknowledgedNoteWithoutList(text)
+        runtime(server).use { assertTrue(it.round(status())); assertEquals(SyncV3PendingReason.ATTACHMENT_RECOVERY, it.pendingReason) }
+        val file = NoteAssetFiles.legacy(scratch.root, other)
+        file.parentFile!!.mkdirs()
+        file.writeBytes(byteArrayOf(1, 2, 3))
+        runtime(server).use { assertTrue(it.round(status())); assertEquals(SyncV3PendingReason.MISSING_BODY, it.pendingReason) }
+        assertTrue(file.delete())
+        writeBook(missingBook, false)
+        runtime(server).use { assertTrue(it.round(status())); assertEquals(SyncV3PendingReason.MISSING_BODY, it.pendingReason) }
+        assertTrue(server.ops.isEmpty())
+        assertEquals(setOf("book", "note"), store.pending().map { it.entity.key.type }.toSet())
+    }
+
+    @Test fun historicalImageCannotMaskSecondLinkWithSameName() = runBlocking {
+        val key = "12345678-abcd-4567-8aaa-abcdefabcdef.jpg"
+        val server = acknowledgedNoteWithoutList("![Photo](assets/$key)\n[File](assets/$key)")
+        runtime(server).use { assertTrue(it.round(status())); assertEquals(SyncV3PendingReason.MISSING_BODY, it.pendingReason) }
+        assertTrue(server.ops.isEmpty())
+    }
+
+    @Test fun historicalImageGapKeepsReferencePendingAndResumesOnlyAfterRealBytes() = runBlocking {
+        val key = "12345678-abcd-4567-8aaa-abcdefabcdef.jpg"
+        val text = "![Photo](assets/$key)"
+        val server = acknowledgedNoteWithoutList(text)
         repeat(2) {
             runtime(server).use {
                 assertTrue(it.round(status()))

@@ -353,13 +353,15 @@ internal class SyncV3PhoneRuntime(
             prior.payload.stringOrNull("contentSha256") == hash -> "same"
             else -> "edit"
         }
+        val images = com.lightningstudio.watchrss.phone.connection.bluetooth.NoteAssetSyncPayload.referencedStorageKeys(text)
+        val uuid = Regex("(?i)[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:[.].*)?")
         val kind = when {
-            key in com.lightningstudio.watchrss.phone.connection.bluetooth.NoteAssetSyncPayload.referencedStorageKeys(text) -> "image"
+            key in images -> "image"
             text.contains("](assets/$key", ignoreCase = true) -> "link"
             else -> "html"
         }
         val shape = when {
-            Regex("(?i)[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:[.].*)?").matches(key) -> "uuid"
+            uuid.matches(key) -> "uuid"
             Regex("(?i)[a-f0-9]{64}(?:[.].*)?").matches(key) -> "digest"
             else -> "other"
         }
@@ -374,7 +376,13 @@ internal class SyncV3PhoneRuntime(
             prior != null && prior.version == intent.expectedVersion && prior.payload.optJSONArray("attachments")?.length() == 0 &&
             prior.payload.optLong("contentBytes", -1) == text.toByteArray().size.toLong() &&
             prior.payload.stringOrNull("contentCid")?.matches(Regex("[0-9a-f]{64}")) == true &&
-            intent.localToken != null) {
+            intent.localToken != null && com.lightningstudio.watchrss.phone.syncv2.SyncV2BodyRepository.onlyImageReferences(text) &&
+            images == syncV3AssetKeys(text) && images.all { name ->
+                check()
+                uuid.matches(name) && NoteAssetFiles.selection(db, name) == null && !NoteAssetFiles.legacy(files, name).exists() &&
+                    !db.query("SELECT 1 FROM $source WHERE storageKey=? OR assetId=? OR assetId=? LIMIT 1",
+                        arrayOf(name, name, name.substringBefore('.'))).use { it.moveToFirst() }
+            }) {
             historicalGaps[intent.entity.key] = prior.version to intent.localToken
         }
     }

@@ -424,6 +424,10 @@ internal class SyncV2BodyRepository(private val db:SupportSQLiteDatabase,private
             Regex("(?i)watchrss://import/online-v1/[0-9a-f]{64}").matches(url) || Regex("watchrss://import/instance-v1/[a-f0-9]{32}(?:/|$)").find(url)?.range?.first==0
         /** Same literal link/image/HTML mapping as PodJS notes/cloud-assets.ts. */
         private val reference=Regex("""<(?:img|a)\b[^>]*\b(?:src|href)\s*=\s*(?:"assets/([^"<>]+)"|'assets/([^'<>]+)'|assets/([^\s<>]+))[^>]*>|!?\[[^\]]*\]\(assets/([^\s)]+)(?:\s+["'][^"']*["'])?\)""",RegexOption.IGNORE_CASE)
+        /** A second link to an image can still denote an independently missing file. */
+        internal fun onlyImageReferences(markdown: String): Boolean = reference.findAll(markdown).all {
+            it.value.startsWith("![") || it.value.startsWith("<img", ignoreCase = true)
+        }
         fun assetKeys(markdown:String):Set<String> = reference.findAll(markdown).mapNotNull{m->
             val id=m.groupValues.drop(1).firstOrNull{it.isNotEmpty()}
             id?.takeIf{Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,254}").matches(it)}

@@ -547,7 +547,8 @@ class PhoneCloudClient(
                         guid = entry.nullableString("guid"),
                         contentHash = entry.nullableString("contentHash"),
                         dedupKey = entry.nullableString("dedupKey"),
-                        identityLink = entry.nullableString("link")
+                        identityLink = entry.nullableString("link"),
+                        publishedAtMs = rssInventoryTime(entry)
                     )
                 }
             )
@@ -988,3 +989,9 @@ internal fun isLegacyCloudBusinessPath(path: String): Boolean {
     return route in setOf("records", "sync/exchange", "chunks/missing", "library/reset") ||
         route.startsWith("records/") || route.startsWith("snapshots/") || route.startsWith("uploads/")
 }
+
+internal fun rssInventoryTime(entry: JSONObject): Long? =
+    sequenceOf("publishedAt", "discoveredAt").mapNotNull { field ->
+        val raw = entry.optString(field).takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        runCatching { java.time.Instant.parse(raw).toEpochMilli() }.getOrNull()?.takeIf { it > 0 }
+    }.firstOrNull()

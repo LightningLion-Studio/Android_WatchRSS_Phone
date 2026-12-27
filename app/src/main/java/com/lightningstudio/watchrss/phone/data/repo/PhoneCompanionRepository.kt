@@ -32,6 +32,7 @@ import com.lightningstudio.watchrss.phone.data.db.AppMetaEntity
 import com.lightningstudio.watchrss.phone.data.db.SyncPeerStateDao
 import com.lightningstudio.watchrss.phone.data.db.SyncPeerStateEntity
 import com.lightningstudio.watchrss.phone.data.importer.ImportedLocalContent
+import com.lightningstudio.watchrss.phone.data.importer.ImportedRssItem
 import com.lightningstudio.watchrss.phone.data.importer.ImportedRssSource
 import com.lightningstudio.watchrss.phone.data.importer.LocalContentImportKind
 import com.lightningstudio.watchrss.phone.data.importer.LocalContentImporter
@@ -2276,6 +2277,82 @@ class PhoneCompanionRepository(
         return stored
     }
 
+    private fun rssArticleId(imported: ImportedRssSource, item: ImportedRssItem): String =
+        if (ImportedContentIds.isImportedContentUrl(imported.url)) WebArticleImporter.stableArticleId(item.url)
+        else com.lightningstudio.watchrss.phone.cloud.CloudRssEntryIdentity.id(item.guid,item.identityLink,
+            item.contentHash ?: (item.contentHtml?.takeIf { it.isNotEmpty() } ?: item.contentText.takeIf { it.isNotEmpty() })?.let(WebArticleImporter::sha256),
+            item.title,item.dedupKey)
+
+    private fun rssCandidate(source: PhoneRssSourceEntity, item: ImportedRssItem, canonicalId: String, timestamp: Long) =
+        PhoneArticleEntity(
+            articleId = canonicalId,
+            sourceDeviceId = deviceId,
+            url = item.url,
+            title = item.title.ifBlank { item.url },
+            siteName = source.title,
+            excerpt = item.excerpt,
+            contentHtml = item.contentHtml,
+            contentText = item.contentText,
+            imageUrl = item.imageUrl,
+            contentHash = item.contentHash ?: WebArticleImporter.sha256(
+                item.contentHtml ?: item.contentText.ifBlank { item.url }
+            ),
+            importedAt = item.publishedAtMs ?: timestamp,
+            updatedAt = timestamp,
+            independentSaved = false,
+            independentChangedAt = 0L,
+            independentSortOrder = 0L,
+            rssSourceUrl = source.url,
+            rssSourceTitle = source.title,
+            favoriteSaved = false,
+            favoriteChangedAt = 0L,
+            favoriteSortOrder = 0L,
+            watchLaterSaved = false,
+            watchLaterChangedAt = 0L,
+            watchLaterSortOrder = 0L,
+            deleted = false,
+            deletedAt = 0L
+        )
+            // Normalize the feed preview before comparing against the stored row.
+            // Otherwise every refresh restores the long summary and stamps a new change.
+            .compactCloudExcerpt(timestamp, deviceId)
+
+    // Caller holds the Room write transaction. A delayed inventory may add cache rows
+    // only. It cannot subscribe, resurrect tombstones, rekey legacy rows or edit state.
+    internal suspend fun cacheNewRssEntries(
+        expected: PhoneRssSourceEntity,
+        feed: ImportedRssSource,
+        initializeReading: (PhoneArticleEntity) -> PhoneArticleEntity = { it }
+    ): Int {
+        if (expected.deleted || expected.url != feed.url || rssSourceDao.getByUrl(feed.url) != expected) return 0
+        val oldRows = articleDao.getBodyMetadataBySource(feed.url)
+        val seen = oldRows.mapTo(hashSetOf()) { it.articleId }
+        val byUrl = oldRows.associateBy { it.url }
+        val now = System.currentTimeMillis()
+        val fresh = feed.items.mapIndexedNotNull { index, item ->
+            if (ImportedContentIds.isImportedContentUrl(item.url)) return@mapIndexedNotNull null
+            val id = try { rssArticleId(feed, item) } catch (_: IllegalArgumentException) { return@mapIndexedNotNull null }
+            if (!seen.add(id)) return@mapIndexedNotNull null
+            val previous = byUrl[item.url]
+            if (previous != null && runCatching { WebArticleImporter.stableArticleId(item.url) == previous.articleId }
+                    .getOrDefault(false)) return@mapIndexedNotNull null
+            Triple(id, item, now - index)
+        }
+        var inserted = 0
+        for (batch in fresh.chunked(128)) {
+            // Other sources, private originals and tombstones own their IDs too.
+            val occupied = articleDao.getMetadataForSync(batch.map { it.first }).mapTo(hashSetOf()) { it.articleId }
+            val added = batch.mapNotNull { (id, item, timestamp) ->
+                if (id in occupied) return@mapNotNull null
+                initializeReading(rssCandidate(expected, item, id, timestamp))
+                    .withCurrentSyncMetadata().externalizeLargeLocalContent()
+            }
+            if (added.isNotEmpty()) articleDao.upsertAll(added)
+            inserted += added.size
+        }
+        return inserted
+    }
+
     private suspend fun saveImportedSource(
         imported: ImportedRssSource,
         replaceExistingArticles: Boolean = false,
@@ -2338,10 +2415,7 @@ class PhoneCompanionRepository(
         val articles = imported.items.mapIndexedNotNull { index, item ->
             val timestamp = now - index
             val canonicalId = try {
-                if (ImportedContentIds.isImportedContentUrl(imported.url)) WebArticleImporter.stableArticleId(item.url)
-                else com.lightningstudio.watchrss.phone.cloud.CloudRssEntryIdentity.id(item.guid,item.identityLink,
-                    item.contentHash ?: (item.contentHtml?.takeIf { it.isNotEmpty() } ?: item.contentText.takeIf { it.isNotEmpty() })?.let(WebArticleImporter::sha256),
-                    item.title,item.dedupKey)
+                rssArticleId(imported, item)
             } catch (_: IllegalArgumentException) { skippedArticleCount++;return@mapIndexedNotNull null }
             val legacy=existingByUrl[item.url]?.takeIf { old ->
                 old.rssSourceUrl==imported.url && old.articleId !in rekeyed &&
@@ -2360,38 +2434,7 @@ class PhoneCompanionRepository(
                 return@mapIndexedNotNull existingArticle
             }
             if (existingArticle!=null && existingArticle.articleId!=canonicalId) rekeyed[existingArticle.articleId]=canonicalId
-            val candidate = PhoneArticleEntity(
-                articleId = canonicalId,
-                sourceDeviceId = deviceId,
-                url = item.url,
-                title = item.title.ifBlank { item.url },
-                siteName = source.title,
-                excerpt = item.excerpt,
-                contentHtml = item.contentHtml,
-                contentText = item.contentText,
-                imageUrl = item.imageUrl,
-                contentHash = item.contentHash ?: WebArticleImporter.sha256(
-                    item.contentHtml ?: item.contentText.ifBlank { item.url }
-                ),
-                importedAt = timestamp,
-                updatedAt = timestamp,
-                independentSaved = false,
-                independentChangedAt = 0L,
-                independentSortOrder = 0L,
-                rssSourceUrl = source.url,
-                rssSourceTitle = source.title,
-                favoriteSaved = false,
-                favoriteChangedAt = 0L,
-                favoriteSortOrder = 0L,
-                watchLaterSaved = false,
-                watchLaterChangedAt = 0L,
-                watchLaterSortOrder = 0L,
-                deleted = false,
-                deletedAt = 0L
-            )
-                // Normalize the feed preview before comparing against the stored row.
-                // Otherwise every refresh restores the long summary and stamps a new change.
-                .compactCloudExcerpt(timestamp, deviceId)
+            val candidate = rssCandidate(source, item, canonicalId, timestamp)
                 .withRssLocalStateFrom(existingArticle?.hydrateExternalTextForWrite()?.copy(articleId=canonicalId))
                 .withCurrentSyncMetadata()
                 .externalizeLargeLocalContent()

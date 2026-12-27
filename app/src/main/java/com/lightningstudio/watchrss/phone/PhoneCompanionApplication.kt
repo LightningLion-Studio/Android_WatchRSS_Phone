@@ -23,6 +23,7 @@ import coil.ImageLoaderFactory
 import coil.decode.ImageDecoderDecoder
 import coil.decode.VideoFrameDecoder
 import com.lightningstudio.watchrss.phone.cloud.PhoneCloudSyncWorker
+import com.lightningstudio.watchrss.phone.cloud.PhoneRssRefreshWorker
 import com.lightningstudio.watchrss.phone.cloud.RecoveryWordClipboard
 import com.lightningstudio.watchrss.phone.connection.ble.WatchBleBandwidthServer
 import com.lightningstudio.watchrss.phone.connection.ip.WatchIpSyncService
@@ -58,6 +59,7 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
     }
     internal val recoveryWordClipboard by recoveryClipboard
     private val accountInitialization = CompletableDeferred<Unit>()
+    internal suspend fun awaitAccountInitialization() = accountInitialization.await()
     private val consentServicesStarted = AtomicBoolean(false)
     private val ipSyncService: WatchIpSyncService by lazy {
         WatchIpSyncService(this, PhoneDeviceIdentity(this).deviceId)
@@ -142,6 +144,7 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
                         startWatchBaseStationIfPermitted()
                         if (container.accountRepository.hasUsableSession) {
                             PhoneCloudSyncWorker.schedule(this@PhoneCompanionApplication)
+                            PhoneRssRefreshWorker.schedule(this@PhoneCompanionApplication, container.cloudSyncService.settings.networkPolicy)
                             container.startCloudChangeScheduler()
                         } else {
                             PhoneCloudSyncWorker.cancel(this@PhoneCompanionApplication)
@@ -243,6 +246,7 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
                     return@collectLatest
                 }
                 try {
+                    PhoneRssRefreshWorker.fillEmpty(this@PhoneCompanionApplication, container.cloudSyncService.settings.networkPolicy)
                     container.cloudSyncService.refreshCloudEntryEligibility(owner)
                 } catch (_: Exception) {
                     currentCoroutineContext().ensureActive()

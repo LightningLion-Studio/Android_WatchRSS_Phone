@@ -2407,6 +2407,13 @@ class PhoneCloudSyncService(
         return client.scopeId(session)
     }
 
+    internal fun allowBackgroundRss(scope: String): Boolean {
+        val session = accountRepository.session.value ?: return false
+        return usesSyncV2 && !accountRepository.cloudSessionChanging && !paused.value &&
+            !bluetoothFence.active && activeSyncV3Scope() == scope && pendingCloudReset(session.userId) == null &&
+            networkGate.allowsPrivateBodies(settings.networkPolicy, manual = false)
+    }
+
     internal fun allowBackgroundOfflinePrefetch(): Boolean {
         val session = accountRepository.session.value ?: return false
         if (!session.isUsableForAuthentication || accountRepository.cloudSessionChanging ||

@@ -29,7 +29,8 @@ data class ImportedRssItem(
     val guid: String?,
     val contentHash: String? = null,
     val dedupKey: String? = null,
-    val identityLink: String? = url
+    val identityLink: String? = url,
+    val publishedAtMs: Long? = null
 )
 
 class RssSourceImporter(

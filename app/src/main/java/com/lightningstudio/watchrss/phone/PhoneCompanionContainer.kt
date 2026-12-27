@@ -347,6 +347,22 @@ class PhoneCompanionContainer(context: Context) {
 
     private val bleDomains by lazy {com.lightningstudio.watchrss.phone.data.ble.BleDomainStore(database,appContext.filesDir)}
 
+    internal suspend fun refreshBackgroundRss(emptyOnly: Boolean, consent: () -> Boolean): Boolean {
+        val auth = accountRepository.cloudAuthentication()
+        val session = auth.session ?: return false
+        val service = cloudSyncService
+        val scope = service.activeSyncV3Scope() ?: return false
+        return com.lightningstudio.watchrss.phone.cloud.BackgroundRssRefresh(
+            database, repository, scope, service::rssInventoryMode,
+            allowed = {
+                consent() && appAccessCoordinator.isAuthorized && accountRepository.hasUsableSession &&
+                    accountRepository.cloudAuthentication().generation == auth.generation &&
+                    service.allowBackgroundRss(scope)
+            },
+            fetch = { url, mode -> publicRssClient.rssInventory(session, url, mode) }
+        ).run(emptyOnly)
+    }
+
     val repository: PhoneCompanionRepository by lazy {
         PhoneCompanionRepository(
             savedItemDao = database.phoneSavedItemDao(),
@@ -442,6 +458,7 @@ class PhoneCompanionContainer(context: Context) {
                 )
         ).also { service ->
             service.onSyncV3CatalogSynced = {
+                runCatching { com.lightningstudio.watchrss.phone.cloud.PhoneRssRefreshWorker.fillEmpty(appContext, service.settings.networkPolicy) }
                 offlineDownloadManager.refreshOfflineStates()
                 offlineDownloadManager.scheduleBackgroundFullLibraryPrefetch()
             }

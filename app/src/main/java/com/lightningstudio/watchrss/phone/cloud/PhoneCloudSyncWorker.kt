@@ -85,6 +85,7 @@ class PhoneCloudSyncWorker(
         }
 
         fun cancel(context: Context) {
+            PhoneRssRefreshWorker.cancel(context)
             WorkManager.getInstance(context).cancelUniqueWork("watchrss-cloud-reset-upload")
             WorkManager.getInstance(context).cancelUniqueWork("watchrss-cloud-follow-up")
             WorkManager.getInstance(context).cancelUniqueWork("watchrss-cloud-snapshot-window")

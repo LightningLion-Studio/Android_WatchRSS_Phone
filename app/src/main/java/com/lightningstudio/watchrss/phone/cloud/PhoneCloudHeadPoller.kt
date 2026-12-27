@@ -22,7 +22,7 @@ internal sealed interface CloudHeadReply {
     data class RateLimited(val retryAfterMs: Long?) : CloudHeadReply
 }
 
-internal enum class CloudHeadSyncOutcome { COMPLETE, AWAITING_CHOICE, RETRY }
+internal enum class CloudHeadSyncOutcome { COMPLETE, AWAITING_CHOICE, MISSING_BODY, RETRY }
 
 internal class PhoneCloudHeadPoller(
     private val elapsed: () -> Long,
@@ -34,6 +34,10 @@ internal class PhoneCloudHeadPoller(
 
     private data class ObservedHead(val owner: List<String>, val etag: String, val awaitingChoice: Boolean)
 
+    private data class BodyRetry(
+        val owner: List<String>, val etag: String, val networkHandle: Long?, val delayMs: Long, val due: Long
+    )
+    private var bodyRetry: BodyRetry? = null
     private var observedHead: ObservedHead? = null
     private var intervalMs = DEFAULT_INTERVAL_MS
     private var retryMs = 0L
@@ -67,6 +71,7 @@ internal class PhoneCloudHeadPoller(
         if (elapsed() < nextAttemptAt) return false
         _available.value = false
         observedHead = null
+        bodyRetry = null
         val ready = try {
             initialize()
         } catch (_: Exception) {
@@ -105,10 +110,12 @@ internal class PhoneCloudHeadPoller(
         probe: suspend (String?) -> CloudHeadReply?,
         sync: suspend () -> CloudHeadSyncOutcome,
         pendingLocal: suspend () -> Boolean,
+        networkHandle: Long? = null,
         awaitingChoice: () -> Boolean = { false }
     ): Boolean {
         if (unsupportedOwner == owner && elapsed() < nextAttemptAt) return false
         unsupportedOwner = null
+        if (bodyRetry?.owner != owner) bodyRetry = null
         var previous = observedHead?.takeIf { it.owner == owner }
         if (previous?.awaitingChoice == true && !awaitingChoice()) {
             // A choice can be applied without changing the remote ETag.
@@ -120,13 +127,23 @@ internal class PhoneCloudHeadPoller(
             probe(etag)
         } catch (_: IOException) {
             currentCoroutineContext().ensureActive()
+            bodyRetry = null
             backOff(null)
             return true
         } ?: return false
 
         suspend fun syncHead(tag: String?) {
+            // Keep probing for new data without mistaking a missing file for a new head.
+            // Manual and local-edit triggers do not go through this polling path.
+            val retry = bodyRetry?.takeIf { it.etag == tag && it.networkHandle == networkHandle }
+            if (retry != null && elapsed() < retry.due) return
             val outcome = sync()
-            if (tag != null && outcome != CloudHeadSyncOutcome.RETRY) {
+            bodyRetry = null
+            if (tag != null && outcome == CloudHeadSyncOutcome.MISSING_BODY) {
+                val wait = ((retry?.delayMs ?: 0L) * 2).coerceIn(DEFAULT_INTERVAL_MS, MAX_RETRY_MS)
+                observedHead = null // Even a previously observed head still needs recovery.
+                bodyRetry = BodyRetry(owner, tag, networkHandle, wait, elapsed() + wait)
+            } else if (tag != null && outcome != CloudHeadSyncOutcome.RETRY) {
                 observedHead = ObservedHead(owner, tag, outcome == CloudHeadSyncOutcome.AWAITING_CHOICE)
             }
         }
@@ -136,6 +153,7 @@ internal class PhoneCloudHeadPoller(
                 if (reply == CloudHeadReply.Unsupported) unsupportedOwner = owner
                 _available.value = false
                 observedHead = null
+                bodyRetry = null
                 retryMs = 0
                 nextAttemptAt = elapsed() + DISABLED_RECHECK_MS
             }

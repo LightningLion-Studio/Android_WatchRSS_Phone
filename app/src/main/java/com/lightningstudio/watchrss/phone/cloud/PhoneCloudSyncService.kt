@@ -1907,6 +1907,7 @@ class PhoneCloudSyncService(
             trustedBootstrap?.libraryEpoch == bootstrap.libraryEpoch
         return poller.check(
             owner = owner,
+            networkHandle = appContext.getSystemService(android.net.ConnectivityManager::class.java)?.activeNetwork?.networkHandle,
             probe = headProbe@{ _ ->
                 try {
                     withContext(kotlinx.coroutines.CoroutineName("Cloud v3 head request")) probe@{
@@ -1961,6 +1962,7 @@ class PhoneCloudSyncService(
                     val result = syncUnderLock(manual = false, restoreCurrent = false, expectedUserId = session.userId)
                     when {
                         result.completed || result.outcome?.errorCode == "migrating" -> CloudHeadSyncOutcome.COMPLETE
+                        result.outcome?.errorCode == SyncV3PendingReason.MISSING_BODY.code -> CloudHeadSyncOutcome.MISSING_BODY
                         else -> CloudHeadSyncOutcome.RETRY
                     }
                 } catch (_: Exception) {

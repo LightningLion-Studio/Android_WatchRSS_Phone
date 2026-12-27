@@ -56,7 +56,13 @@ internal enum class SyncV3PendingReason(val code: String, val message: String) {
     REVIEW("sync_v3_review", "旧版同步操作已保留，请核对本机资料。")
 }
 
-internal class SyncV3MissingLocalBody : IllegalStateException("client_blob_unavailable")
+internal enum class MissingBodySource {
+    BOOK_NO_STORE, BOOK_NO_ROW, BOOK_NO_PACKAGE, BOOK_NO_CHAPTERS, BOOK_INCOMPLETE, BOOK_REBUILD_FAILED,
+    NOTE_UNREGISTERED, NOTE_UNAVAILABLE, NOTE_REFERENCE, NOTE_METADATA, NOTE_CARRIER, UNKNOWN
+}
+
+internal class SyncV3MissingLocalBody(val source: MissingBodySource = MissingBodySource.UNKNOWN) :
+    IllegalStateException("client_blob_unavailable")
 private class SyncV3SequenceRollbackException : IllegalStateException("client_sequence_rollback")
 
 /** The business store owns the transaction between projection, dirty intents, and the cursor. */
@@ -274,9 +280,19 @@ internal class SyncV3Engine(
     }
 
     private fun remainingWork(writable: Boolean, attempted: Boolean): SyncV3PendingReason? {
-        val blocked = store.pullQuarantined().map { it.reason } + store.shelvedPublishKeys().values
+        val inbound = store.pullQuarantined()
+        val outbound = store.shelvedPublishKeys()
+        val blocked = inbound.map { it.reason } + outbound.values
         if ("client_key_unavailable" in blocked) return SyncV3PendingReason.KEY
-        if ("client_blob_unavailable" in blocked) return SyncV3PendingReason.MISSING_BODY
+        if ("client_blob_unavailable" in blocked) {
+            fun report(direction: String, keys: List<SyncV3EntityKey>) {
+                keys.groupingBy { it.type.takeIf(SyncV3Payload::supports) ?: "unknown" }.eachCount()
+                    .forEach { (type, count) -> diagnostic("sync_v3_body_blocked:$direction:$type:$count") }
+            }
+            report("pull", inbound.filter { it.reason == "client_blob_unavailable" }.map { it.key })
+            report("publish", outbound.filterValues { it == "client_blob_unavailable" }.keys.toList())
+            return SyncV3PendingReason.MISSING_BODY
+        }
         if (blocked.isNotEmpty()) return SyncV3PendingReason.QUARANTINE
         if (store.pendingHydrationNotes().isNotEmpty()) return SyncV3PendingReason.HYDRATION
         // Re-read only after an actual upload attempt. An edit or a conflict copy may
@@ -416,7 +432,8 @@ internal class SyncV3Engine(
                 }
                 val prepared = try {
                     prepareOutgoing(library, keyVersion, intent)
-                } catch (_: SyncV3MissingLocalBody) {
+                } catch (missing: SyncV3MissingLocalBody) {
+                    diagnostic("sync_v3_body_missing:${missing.source.name}")
                     preparingId?.let { uploadProgress?.clearItem(it) }
                     if (intent.entity.key.type == "book") skippedBooks.add(intent.entity.key.id)
                     pendingReason = SyncV3PendingReason.MISSING_BODY

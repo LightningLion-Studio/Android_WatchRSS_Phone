@@ -226,7 +226,20 @@ internal class SyncV3PhoneRuntime(
 
         val staged = mutableSetOf<String>()
         if (row.key.type == "book" && payload.isNull("legacyBody") && payload.isNull("bodyManifestCid")) {
-            val (file, localHash) = books?.packageForSync(id) ?: throw SyncV3MissingLocalBody()
+            val (file, localHash) = books?.packageForSync(id) ?: run {
+                val db = database.openHelper.readableDatabase
+                val header = db.v3Rows("""SELECT packageBytes,
+                    (SELECT count(*) FROM imported_book_chapters WHERE bookId=?) AS mapped
+                    FROM imported_books WHERE bookId=?""", id, id).singleOrNull()
+                throw SyncV3MissingLocalBody(when {
+                    books == null -> MissingBodySource.BOOK_NO_STORE
+                    header == null -> MissingBodySource.BOOK_NO_ROW
+                    header.optInt("mapped") == 0 -> MissingBodySource.BOOK_NO_CHAPTERS
+                    header.optInt("mapped") != payload.optInt("chapterCount") -> MissingBodySource.BOOK_INCOMPLETE
+                    header.optLong("packageBytes") <= 0 -> MissingBodySource.BOOK_NO_PACKAGE
+                    else -> MissingBodySource.BOOK_REBUILD_FAILED
+                })
+            }
             val hash = payload.stringOrNull("sourceHash") ?: localHash
             if (hash != localHash) throw SyncV3Error("client_local_edit_changed")
             val packed = SyncV3Books.repack(file, spool, hash, payload.getInt("chapterCount"), blobs, version) { cid, wire ->
@@ -294,13 +307,18 @@ internal class SyncV3PhoneRuntime(
                                     .put("legacyCarrierId", carrier.id)
                             } else {
                                 // Keep the entire edit pending, including the Markdown asset locator.
-                                throw SyncV3MissingLocalBody()
+                                throw SyncV3MissingLocalBody(when {
+                                    carrier != null -> MissingBodySource.NOTE_CARRIER
+                                    selected != null -> MissingBodySource.NOTE_REFERENCE
+                                    metadata == null -> MissingBodySource.NOTE_UNREGISTERED
+                                    else -> MissingBodySource.NOTE_UNAVAILABLE
+                                })
                             }
                         } else {
                             if (file.length() !in 1..MAX_NOTE_BLOB) throw SyncV3Error("client_state_limit")
                             val raw = file.readBytes()
                             if (!matches(v3Cid(raw), raw.size.toLong()))
-                                throw SyncV3MissingLocalBody()
+                                throw SyncV3MissingLocalBody(MissingBodySource.NOTE_METADATA)
                             attachment.put("bytes", raw.size)
                                 .put("manifestCid", pack(SyncV3BlobKind.ATTACHMENT, version, raw, staged))
                                 .put("legacyCarrierId", JSONObject.NULL)

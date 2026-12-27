@@ -174,6 +174,71 @@ class SyncV3PhoneRecoveryTest {
         assertTrue(store.pending().isEmpty())
     }
 
+    @Test fun verifiedSiblingCanRepairMissingAttachmentWithoutChangingMarkdown() = runBlocking {
+        val names = com.lightningstudio.watchrss.phone.syncv2.SyncV2NoteAssetNames
+        val text = "$markdown\n![Duplicate](assets/duplicate.png)"
+        writeNote(text)
+        com.lightningstudio.watchrss.phone.data.db.installCloudLocalChanges(db)
+        names.install(db)
+        val raw = byteArrayOf(1, 2, 3)
+        val meta = JSONObject().put("assetId", "primary").put("noteId", "note")
+            .put("storageKey", "photo.png").put("mimeType", "image/png")
+            .put("displayName", "photo.png").put("createdAt", 100).put("deleted", false)
+            .put("sha256", v3Cid(raw)).put("byteCount", raw.size)
+        writer.upsert("note_assets", listOf("assetId"), meta)
+        names.saveAlias(db, meta.copyJson().apply { remove("assetId"); put("storageKey", "duplicate.png") })
+        val body = NoteAssetFiles.legacy(scratch.root, "photo.png")
+        body.parentFile!!.mkdirs()
+        val server = Server()
+        // A same-size file with a mismatched digest may not be substituted.
+        body.writeBytes(byteArrayOf(3, 2, 1))
+        runtime(server).use { assertTrue(it.round(status())); assertEquals(SyncV3PendingReason.MISSING_BODY, it.pendingReason) }
+        assertTrue(server.ops.isEmpty())
+        assertFalse(NoteAssetFiles.current(db, scratch.root, "duplicate.png").exists())
+        body.writeBytes(raw)
+        repeat(2) { runtime(server).use { assertTrue(it.round(status())); assertNull(it.pendingReason) } }
+        val uploaded = codec.open(server.ops.single())
+        assertEquals(v3Cid(text.toByteArray()), uploaded.getString("contentSha256"))
+        assertEquals(setOf("photo.png", "duplicate.png"),
+            uploaded.getJSONArray("attachments").objects().map { it.getString("assetId") }.toSet())
+        assertArrayEquals(raw, NoteAssetFiles.readable(db, scratch.root, "duplicate.png")!!.readBytes())
+        assertEquals(text, db.v3Rows("SELECT markdown FROM notes WHERE noteId='note'").single().getString("markdown"))
+        assertTrue(store.pending().isEmpty())
+    }
+
+    @Test fun watchRepairsMissingListThenPhoneRestoresBytesWithoutReupload() = runBlocking {
+        val server = Server()
+        fun blob(kind: SyncV3BlobKind, raw: ByteArray) =
+            SyncV3BlobPacker.pack(SyncV3BlobCodec(keys), kind, 1,
+                java.security.MessageDigest.getInstance("SHA-256").digest(raw), raw.size.toLong(), 4,
+                { _, _ -> raw }, { cid, bytes -> server.blobBytes[cid] = bytes })
+        val raw = markdown.toByteArray()
+        val hash = v3Cid(raw)
+        store.rememberNote(hash, markdown)
+        val note = SyncV3Entity(SyncV3EntityKey("note", "note"), "1", hlc, JSONObject()
+            .put("noteId", "note").put("contentSha256", hash).put("contentBytes", raw.size)
+            .put("contentCid", blob(SyncV3BlobKind.NOTE_BODY, raw).cid).put("attachments", JSONArray()))
+        store.adopt(library, "1", listOf(note), union = false)
+        val diagnostics = mutableListOf<String>()
+        runtime(server, diagnostics::add).use {
+            assertTrue(it.round(status()))
+            assertEquals(SyncV3PendingReason.MISSING_BODY, it.pendingReason)
+        }
+        assertEquals(listOf("sync_v3_asset_gap:same:image:other:absent"), diagnostics.filter { it.startsWith("sync_v3_asset_gap:") })
+        assertTrue(server.ops.isEmpty())
+        val image = byteArrayOf(1, 2, 3)
+        val descriptor = JSONObject().put("assetId", "photo.png").put("bytes", image.size)
+            .put("manifestCid", blob(SyncV3BlobKind.ATTACHMENT, image).cid).put("legacyCarrierId", JSONObject.NULL)
+            .put("originalFilename", "photo.png").put("mime", "application/octet-stream")
+        store.apply(library, "2", listOf(note.copy(version = "2", hlc = "1735689600001-0000-watch",
+            payload = note.payload.copyJson().put("attachments", JSONArray().put(descriptor)))))
+        repeat(2) { runtime(server).use { assertTrue(it.round(status())); assertNull(it.pendingReason) } }
+        assertTrue(server.ops.isEmpty())
+        assertArrayEquals(image, NoteAssetFiles.readable(db, scratch.root, "photo.png")!!.readBytes())
+        assertEquals(markdown, db.v3Rows("SELECT markdown FROM notes").single().getString("markdown"))
+        assertTrue(store.pending().isEmpty())
+    }
+
     @Test fun previouslyAcknowledgedMarkdownRepairsMissingLocatorEvenWhenBodyIsUnchanged() = runBlocking {
         val hash = v3Cid(markdown.toByteArray())
         store.rememberNote(hash, markdown)
@@ -291,14 +356,17 @@ class SyncV3PhoneRecoveryTest {
         assertTrue(server.ops.all { it.getJSONArray("legacyCarrierIds").length() == 0 })
         assertTrue(codec.open(server.ops.single { it.getString("entityId") == book }).has("bodyManifestCid"))
         assertEquals(setOf("sync_v3_missing_body_pending:book:client_blob_unavailable",
-            "sync_v3_missing_body_pending:note:client_blob_unavailable"), diagnostics.toSet())
+            "sync_v3_missing_body_pending:note:client_blob_unavailable",
+            "sync_v3_body_missing:BOOK_NO_CHAPTERS", "sync_v3_body_missing:NOTE_UNAVAILABLE"), diagnostics.toSet())
         assertEquals("$markdown\nLocal edit", db.v3Rows("SELECT markdown FROM notes WHERE noteId='note'").single().getString("markdown"))
         assertEquals(2, db.v3Rows("SELECT bookId FROM imported_books").size)
         assertEquals(setOf(missingBook, "note"), store.pending().map { it.entity.key.id }.toSet())
 
-        // A retry without the file keeps both edits and avoids duplicate diagnostics.
+        // A retry keeps both edits and reports only the fixed missing-source classes.
         runtime(server, diagnostics::add).use { assertTrue(it.round(status())) }
-        assertEquals(2, diagnostics.size)
+        assertEquals(2, diagnostics.count { it.startsWith("sync_v3_missing_body_pending:") })
+        assertEquals(2, diagnostics.count { it == "sync_v3_body_missing:BOOK_NO_CHAPTERS" })
+        assertEquals(2, diagnostics.count { it == "sync_v3_body_missing:NOTE_UNAVAILABLE" })
         writeNote("New edit without the missing attachment")
         runtime(server, diagnostics::add).use { assertTrue(it.round(status())) }
         assertEquals("note", server.ops.last().getString("entityId"))

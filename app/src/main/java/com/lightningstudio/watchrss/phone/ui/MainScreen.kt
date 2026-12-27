@@ -3392,7 +3392,7 @@ private fun HomeEmptyLibraryGuideCard(
 }
 
 @Composable
-private fun SyncStatusCard(
+internal fun SyncStatusCard(
     transportLabel: String,
     message: String?,
     error: String?,
@@ -3436,6 +3436,17 @@ private fun SyncStatusCard(
                         text = "已配对手表 · $transportLabel",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f)
+                    )
+                }
+                IconButton(
+                    onClick = onOpenTaskDetails,
+                    modifier = Modifier.size(48.dp).testTag("dashboard_sync_details")
+                ) {
+                    Icon(
+                        Icons.Outlined.Info,
+                        contentDescription = "同步任务详情",
+                        modifier = Modifier.size(20.dp),
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                     )
                 }
             }
@@ -3536,14 +3547,6 @@ private fun SyncStatusCard(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("日志")
                 }
-            }
-            TextButton(
-                onClick = onOpenTaskDetails,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("dashboard_sync_details")
-            ) {
-                Text("同步任务详情")
             }
         }
     }

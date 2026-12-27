@@ -113,13 +113,21 @@ internal class SyncV3PhoneRuntime(
 
     private fun stage(cid: String, bytes: ByteArray) { File(spool, cid).writeBytes(bytes) }
 
+    private val historicalGaps = mutableMapOf<SyncV3EntityKey, Pair<String, String>>()
+    var pendingReason: SyncV3PendingReason? = null
+        private set
+
     suspend fun round(status: JSONObject): Boolean {
+        pendingReason = null
+        historicalGaps.clear()
         keys.selectNaturalIdVersion(status, verifiedFirstKeyVersion)
         books?.ensureRegistered()
-        return engine.round(status)
+        val adopted = engine.round(status)
+        pendingReason = if (adopted && engine.pendingReason == SyncV3PendingReason.MISSING_BODY &&
+            engine.skippedUnknownTypes().isEmpty() && store.onlyHistoricalAssetGaps(status.getString("libraryId"), historicalGaps))
+            SyncV3PendingReason.ATTACHMENT_RECOVERY else engine.pendingReason
+        return adopted
     }
-
-    val pendingReason get() = engine.pendingReason
 
     fun hasRepack() = store.entities().any { it.key.type == "book" && !it.deleted &&
         it.payload.optJSONObject("legacyBody") != null && it.payload.isNull("bodyManifestCid") }
@@ -361,6 +369,14 @@ internal class SyncV3PhoneRuntime(
             else -> "absent"
         }
         diagnostic("sync_v3_asset_gap:$origin:$kind:$shape:$record")
+        // This is a display distinction only. Keep the missing attachment in the retry queue.
+        if (origin == "same" && kind == "image" && shape == "uuid" && record == "absent" &&
+            prior != null && prior.version == intent.expectedVersion && prior.payload.optJSONArray("attachments")?.length() == 0 &&
+            prior.payload.optLong("contentBytes", -1) == text.toByteArray().size.toLong() &&
+            prior.payload.stringOrNull("contentCid")?.matches(Regex("[0-9a-f]{64}")) == true &&
+            intent.localToken != null) {
+            historicalGaps[intent.entity.key] = prior.version to intent.localToken
+        }
     }
 
     // A V2 import may have registered two filenames for one image. Only a current

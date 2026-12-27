@@ -1031,6 +1031,26 @@ internal class SyncV3RoomStore(
             WHERE e.scope=? AND e.type='note' AND e.deleted=0 AND e.revision!='0'
             AND s.noteId IS NULL AND p.noteId IS NULL AND instr(n.markdown,'assets/')>0""", scope)
 
+    /** Read-only receipt check. Never acknowledge an edit or exempt it from future scans. */
+    fun onlyHistoricalAssetGaps(library: String, gaps: Map<SyncV3EntityKey, Pair<String, String>>): Boolean {
+        if (gaps.isEmpty() || pullQuarantined().isNotEmpty() || shelvedPublishKeys().isNotEmpty() ||
+            pendingHydrationNotes().isNotEmpty()) return false
+        val known = transaction { saved() }
+        val entities = known.mapValues { it.value.entity }
+        val local = includeLegacyNotes(model.capture(entities), known.keys)
+        if (pendingReason() != null || local.any { dirty(it, known[it.entity.key]) } ||
+            rebases().keys.any { it !in gaps }) return false
+        return transaction {
+            cursor()?.library == library && gaps.all { (key, witness) ->
+                val (version, token) = witness
+                val row = savedOne(key) ?: return@all false
+                key.type == "note" && !row.conflict && !row.entity.deleted && row.entity.version == version &&
+                    row.baseline == token && !isNotePendingHydrationInternal(key.id) &&
+                    model.capture(mapOf(key to row.entity), key).singleOrNull()?.localToken == token
+            }
+        }
+    }
+
     override fun hasUnpublishedEdits(): Boolean {
         val known = transaction { saved() }
         val entities = known.mapValues { it.value.entity }

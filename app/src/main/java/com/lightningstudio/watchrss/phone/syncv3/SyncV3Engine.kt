@@ -43,6 +43,7 @@ internal data class SyncV3Intent(
 /** An adopted catalog can still have uncommitted edits or unreadable records. */
 internal enum class SyncV3PendingReason(val code: String, val message: String) {
     QUOTA("quota_exceeded", "云空间不足，部分内容尚未上传。腾出空间后请重新同步。"),
+    ATTACHMENT_RECOVERY("sync_v3_attachment_recovery", "正文已同步，附件待找回。请在保留原图的设备上同步，找回后会自动补传。"),
     MISSING_BODY("sync_v3_missing_body", "部分书籍或附件缺少文件。请在保留原文件的设备上同步。"),
     KEY("client_key_unavailable", "部分资料缺少对应版本的密钥。请在持有完整密钥的设备上核对云端授权。"),
     BOOKMARK_METADATA("bookmark_metadata_pending", "部分收藏等待匹配文章，刷新对应频道后将继续同步。"),

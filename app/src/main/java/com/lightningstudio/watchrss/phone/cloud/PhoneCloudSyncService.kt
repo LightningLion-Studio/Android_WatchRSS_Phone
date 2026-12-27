@@ -1962,7 +1962,8 @@ class PhoneCloudSyncService(
                     val result = syncUnderLock(manual = false, restoreCurrent = false, expectedUserId = session.userId)
                     when {
                         result.completed || result.outcome?.errorCode == "migrating" -> CloudHeadSyncOutcome.COMPLETE
-                        result.outcome?.errorCode == SyncV3PendingReason.MISSING_BODY.code -> CloudHeadSyncOutcome.MISSING_BODY
+                        result.outcome?.errorCode == SyncV3PendingReason.MISSING_BODY.code ||
+                            result.outcome?.errorCode == SyncV3PendingReason.ATTACHMENT_RECOVERY.code -> CloudHeadSyncOutcome.MISSING_BODY
                         else -> CloudHeadSyncOutcome.RETRY
                     }
                 } catch (_: Exception) {

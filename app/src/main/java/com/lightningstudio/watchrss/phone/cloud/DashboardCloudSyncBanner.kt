@@ -177,6 +177,8 @@ internal fun cloudDashboardPresentation(loggedIn: Boolean, hasKey: Boolean, paus
     phase in cloudActivePhases -> CloudDashboardPresentation("正在同步", null)
     phase == CloudSyncPhase.WAITING_FOR_WIFI -> CloudDashboardPresentation("等待同步", "连接 Wi-Fi 后继续，正文遵循同步网络设置")
     phase == CloudSyncPhase.COMPLETE -> CloudDashboardPresentation("同步完成", null)
+    phase == CloudSyncPhase.IDLE && syncReason == com.lightningstudio.watchrss.phone.syncv3.SyncV3PendingReason.ATTACHMENT_RECOVERY.code ->
+        CloudDashboardPresentation("正文已同步，附件待找回", "请在保留原图的设备上同步，找回后会自动补传。", "重试同步")
     phase == CloudSyncPhase.IDLE && com.lightningstudio.watchrss.phone.syncv3.SyncV3PendingReason.values().any { it.code == syncReason } ->
         CloudDashboardPresentation("同步未完成", syncMessage)
     phase == CloudSyncPhase.IDLE && syncReason in setOf("pending_choice", "pending_action", "pending_bodies", "budget_paused") ->

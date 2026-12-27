@@ -206,6 +206,43 @@ class SyncV3PhoneRecoveryTest {
         assertTrue(store.pending().isEmpty())
     }
 
+    @Test fun historicalImageGapKeepsReferencePendingAndResumesOnlyAfterRealBytes() = runBlocking {
+        val key = "12345678-abcd-4567-8aaa-abcdefabcdef.jpg"
+        val text = "![Photo](assets/$key)"
+        val raw = text.toByteArray()
+        val hash = v3Cid(raw)
+        val server = Server()
+        val content = SyncV3BlobPacker.pack(SyncV3BlobCodec(keys), SyncV3BlobKind.NOTE_BODY, 1,
+            java.security.MessageDigest.getInstance("SHA-256").digest(raw), raw.size.toLong(), 4,
+            { _, _ -> raw }, { cid, bytes -> server.blobBytes[cid] = bytes })
+        store.rememberNote(hash, text)
+        val note = SyncV3Entity(SyncV3EntityKey("note", "note"), "1", hlc, JSONObject()
+            .put("noteId", "note").put("contentSha256", hash).put("contentBytes", raw.size)
+            .put("contentCid", content.cid).put("attachments", JSONArray()))
+        store.adopt(library, "1", listOf(note), union = false)
+        repeat(2) {
+            runtime(server).use {
+                assertTrue(it.round(status()))
+                assertEquals(SyncV3PendingReason.ATTACHMENT_RECOVERY, it.pendingReason)
+            }
+            assertTrue(server.ops.isEmpty())
+            assertEquals(text, db.v3Rows("SELECT markdown FROM notes").single().getString("markdown"))
+            assertEquals("note", store.pending().single().entity.key.id)
+        }
+        writeNote("$text\nNew local edit")
+        runtime(server).use {
+            assertTrue(it.round(status()))
+            assertEquals(SyncV3PendingReason.MISSING_BODY, it.pendingReason)
+        }
+        assertTrue(server.ops.isEmpty())
+        NoteAssetFiles.legacy(scratch.root, key).apply { parentFile!!.mkdirs(); writeBytes(byteArrayOf(1, 2, 3)) }
+        repeat(2) { runtime(server).use { assertTrue(it.round(status())); assertNull(it.pendingReason) } }
+        val uploaded = codec.open(server.ops.single())
+        assertEquals(v3Cid("$text\nNew local edit".toByteArray()), uploaded.getString("contentSha256"))
+        assertEquals(key, uploaded.getJSONArray("attachments").getJSONObject(0).getString("assetId"))
+        assertTrue(store.pending().isEmpty())
+    }
+
     @Test fun watchRepairsMissingListThenPhoneRestoresBytesWithoutReupload() = runBlocking {
         val server = Server()
         fun blob(kind: SyncV3BlobKind, raw: ByteArray) =

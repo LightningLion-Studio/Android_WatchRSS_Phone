@@ -5,6 +5,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -131,11 +132,10 @@ internal fun SupportScreen(state: SupportState, vm: SupportViewModel, back: () -
                             placeholder = { Text("描述您的问题") },
                             maxLines = 5,
                             enabled = !state.busy,
-                            shape = RoundedCornerShape(32.dp),
                             colors = TextFieldDefaults.colors(
-                                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                focusedContainerColor = Color.Transparent,
+                                unfocusedContainerColor = Color.Transparent,
+                                disabledContainerColor = Color.Transparent,
                                 focusedIndicatorColor = Color.Transparent,
                                 unfocusedIndicatorColor = Color.Transparent,
                                 disabledIndicatorColor = Color.Transparent
@@ -148,7 +148,11 @@ internal fun SupportScreen(state: SupportState, vm: SupportViewModel, back: () -
                                 ) { Icon(Icons.Default.ArrowUpward, contentDescription = "发送") }
                             },
                             modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 16.dp)
-                                .heightIn(min = 64.dp).testTag("support_input")
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(32.dp))
+                                .heightIn(min = 64.dp)
+                                // Center the whole multiline field, including its placeholder and caret.
+                                .wrapContentHeight(Alignment.CenterVertically)
+                                .testTag("support_input")
                         )
                     }
                 }

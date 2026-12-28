@@ -93,7 +93,7 @@ interface NoteDao {
             markdown = readNoteText { syncNoteBytes(id, 0, it) },
             baseMarkdown = readNoteText { syncNoteBytes(id, 1, it) },
             plainText = readNoteText { syncNoteBytes(id, 2, it) }
-        )
+        ).recoverNoteText()
     }
 
     @Query("SELECT * FROM note_assets WHERE noteId = :noteId AND deleted = 0")
@@ -112,14 +112,51 @@ interface NoteDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertFolders(items: List<NoteFolderEntity>)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertNotes(items: List<NoteEntity>)
+    // Android's UTF-16 string binding consumes an initial byte-order mark. Bind the
+    // UTF-8 bytes and cast in SQLite so these remain TEXT, including on old databases.
+    @Query("""
+        INSERT OR REPLACE INTO notes (noteId,folderId,title,markdown,plainText,contentHash,
+            baseContentHash,baseMarkdown,pinned,createdAt,updatedAt,modifiedBy,deleted,deletedAt)
+        VALUES (:noteId,:folderId,CAST(:title AS TEXT),CAST(:markdown AS TEXT),CAST(:plainText AS TEXT),
+            :contentHash,:baseContentHash,CAST(:baseMarkdown AS TEXT),:pinned,:createdAt,:updatedAt,
+            :modifiedBy,:deleted,:deletedAt)
+    """)
+    suspend fun replaceNote(
+        noteId: String, folderId: String?, title: ByteArray, markdown: ByteArray, plainText: ByteArray,
+        contentHash: String, baseContentHash: String, baseMarkdown: ByteArray, pinned: Boolean,
+        createdAt: Long, updatedAt: Long, modifiedBy: String, deleted: Boolean, deletedAt: Long
+    )
+
+    @Transaction
+    suspend fun upsertNotes(items: List<NoteEntity>) {
+        for (note in items) with(note) {
+            replaceNote(noteId, folderId, title.toByteArray(), markdown.toByteArray(), plainText.toByteArray(),
+                contentHash, baseContentHash, baseMarkdown.toByteArray(), pinned, createdAt, updatedAt,
+                modifiedBy, deleted, deletedAt)
+        }
+    }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAssets(items: List<NoteAssetEntity>)
 
-    @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun upsertConflicts(items: List<NoteConflictEntity>)
+    @Query("""
+        INSERT OR IGNORE INTO note_conflicts (conflictId,noteId,baseMarkdown,localMarkdown,remoteMarkdown,
+            remoteDeviceId,createdAt,resolvedAt)
+        VALUES (:conflictId,:noteId,CAST(:base AS TEXT),CAST(:local AS TEXT),CAST(:remote AS TEXT),
+            :remoteDeviceId,:createdAt,:resolvedAt)
+    """)
+    suspend fun insertConflict(
+        conflictId: String, noteId: String, base: ByteArray, local: ByteArray, remote: ByteArray,
+        remoteDeviceId: String, createdAt: Long, resolvedAt: Long
+    )
+
+    @Transaction
+    suspend fun upsertConflicts(items: List<NoteConflictEntity>) {
+        for (conflict in items) with(conflict) {
+            insertConflict(conflictId, noteId, baseMarkdown.toByteArray(), localMarkdown.toByteArray(),
+                remoteMarkdown.toByteArray(), remoteDeviceId, createdAt, resolvedAt)
+        }
+    }
 
     @Transaction
     suspend fun conflictsFor(noteId: String): List<NoteConflictEntity> = readConflicts(noteId)
@@ -203,10 +240,13 @@ interface NoteDao {
     }
 
     @Query("""
-        SELECT EXISTS(SELECT 1 FROM note_conflicts WHERE noteId = :note AND baseMarkdown = :base
-            AND localMarkdown = :local AND remoteMarkdown = :remote AND remoteDeviceId = :device)
+        SELECT EXISTS(SELECT 1 FROM note_conflicts WHERE noteId = :note AND baseMarkdown = CAST(:base AS TEXT)
+            AND localMarkdown = CAST(:local AS TEXT) AND remoteMarkdown = CAST(:remote AS TEXT) AND remoteDeviceId = :device)
     """)
-    suspend fun hasConflictContent(note: String, base: String, local: String, remote: String, device: String): Boolean
+    suspend fun hasConflictBytes(note: String, base: ByteArray, local: ByteArray, remote: ByteArray, device: String): Boolean
+
+    suspend fun hasConflictContent(note: String, base: String, local: String, remote: String, device: String): Boolean =
+        hasConflictBytes(note, base.toByteArray(), local.toByteArray(), remote.toByteArray(), device)
 
     @Query("SELECT EXISTS(SELECT 1 FROM note_conflicts WHERE conflictId = :id)")
     suspend fun hasConflictId(id: String): Boolean
@@ -292,7 +332,7 @@ private suspend fun readNoteText(readPart: suspend (Int) -> ByteArray?): String 
     val bytes = java.io.ByteArrayOutputStream()
     do {
         val part = readPart(bytes.size() + 1) ?: ByteArray(0)
-        check(bytes.size() + part.size <= 16 * 1024 * 1024) { "备忘录超过同步大小限制" }
+        check(bytes.size() + part.size <= MAX_NOTE_TEXT_BYTES) { "备忘录超过同步大小限制" }
         bytes.write(part)
     } while (part.size == 65536)
     return bytes.toString(Charsets.UTF_8.name())

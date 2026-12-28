@@ -17,8 +17,10 @@ internal object SyncV3LegacyNotes {
 
         fun stillOpen(db: SupportSQLiteDatabase): Boolean {
             if (source == null) return true // immutable, authenticated fence
-            return db.query("SELECT 1 FROM note_conflicts WHERE conflictId=? AND noteId=? AND resolvedAt=0 AND (localMarkdown=? OR remoteMarkdown=?)",
-                arrayOf(source, note, markdown, markdown)).use { it.moveToFirst() }
+            val bytes = markdown.toByteArray()
+            return db.query("""SELECT 1 FROM note_conflicts WHERE conflictId=? AND noteId=? AND resolvedAt=0
+                AND (localMarkdown=CAST(? AS TEXT) OR remoteMarkdown=CAST(? AS TEXT))""",
+                arrayOf(source, note, bytes, bytes)).use { it.moveToFirst() }
         }
 
         fun intent(device: String): SyncV3Intent {

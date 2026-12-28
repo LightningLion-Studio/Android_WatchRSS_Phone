@@ -1669,7 +1669,14 @@ internal class SyncV2Projection(
                 val current=noteResolutionState(capture.noteId);SyncV2NoteResolution.guard(current,capture)
                 if(SyncV2Codec.hash(current)!=SyncV2Codec.hash(before))SyncV2Codec.fail("choice_stale")
                 val note=next.getJSONObject("note")
-                db.execSQL("UPDATE notes SET markdown=?,plainText=?,contentHash=?,baseContentHash=?,baseMarkdown=?,updatedAt=?,modifiedBy=? WHERE noteId=?",arrayOf(note.getString("markdown"),note.getString("plainText"),note.getString("contentHash"),note.getString("baseContentHash"),note.getString("baseMarkdown"),note.getLong("updatedAt"),note.getString("modifiedBy"),capture.noteId))
+                db.execSQL("""UPDATE notes SET markdown=CAST(? AS TEXT),plainText=CAST(? AS TEXT),
+                    contentHash=?,baseContentHash=?,baseMarkdown=CAST(? AS TEXT),updatedAt=?,modifiedBy=?
+                    WHERE noteId=?""", arrayOf(
+                    note.getString("markdown").toByteArray(), note.getString("plainText").toByteArray(),
+                    note.getString("contentHash"), note.getString("baseContentHash"),
+                    note.getString("baseMarkdown").toByteArray(), note.getLong("updatedAt"),
+                    note.getString("modifiedBy"), capture.noteId
+                ))
                 for (ids in capture.openConflictIds.chunked(900)) {
                     val placeholders = ids.joinToString(",") { "?" }
                     db.execSQL("UPDATE note_conflicts SET resolvedAt=? WHERE noteId=? AND conflictId IN ($placeholders)",

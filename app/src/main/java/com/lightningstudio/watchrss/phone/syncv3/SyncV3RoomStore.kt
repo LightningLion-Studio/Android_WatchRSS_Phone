@@ -623,7 +623,8 @@ internal class SyncV3RoomStore(
 
     private fun hasNoteBody(id: String, hash: String): Boolean =
         db.query("""SELECT 1 FROM notes WHERE noteId=? AND
-            ((contentHash=? AND length(markdown)>0) OR (baseContentHash=? AND length(baseMarkdown)>0))""",
+            ((contentHash=? AND length(CAST(markdown AS BLOB))>0)
+                OR (baseContentHash=? AND length(CAST(baseMarkdown AS BLOB))>0))""",
             arrayOf(id, hash, hash)).use { it.moveToFirst() }
 
     private fun isNoteHydratedOnDisk(entity: SyncV3Entity): Boolean {
@@ -833,6 +834,12 @@ internal class SyncV3RoomStore(
                 val copyKey = key.copy(id = copyId)
                 val body = model.noteMarkdown(key.id)
                 val hash = v3Cid(body.toByteArray(Charsets.UTF_8))
+                if (localHash?.length == 64 && localHash != hash) {
+                    // An unverified conflict copy cannot preserve this edit. Keep the
+                    // original row and retry the snapshot after recovery.
+                    deferred = true
+                    continue
+                }
                 rememberNote(hash, body)
                 val copy = SyncV3Payload.overlay("note", candidate.entity.payload, remote, candidate.entity.payload, candidate.entity.hlc)
                     .put("noteId", copyId)

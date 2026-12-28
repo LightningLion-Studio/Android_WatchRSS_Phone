@@ -6,6 +6,7 @@ import com.lightningstudio.watchrss.phone.data.book.ImportedBookStore
 import com.lightningstudio.watchrss.phone.data.book.BookEntity
 import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
 import com.lightningstudio.watchrss.phone.data.note.NoteAssetFiles
+import com.lightningstudio.watchrss.phone.data.note.NoteRepository
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2Signing
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2BodyCodec
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneApply
@@ -171,6 +172,58 @@ class SyncV3PhoneRecoveryTest {
         file.writeBytes(original)
         repeat(2) { runtime(server).use { assertTrue(it.round(status())) } }
         assertEquals(listOf("book", "book_progress"), server.ops.map { it.getString("entityType") })
+        assertTrue(store.pending().isEmpty())
+    }
+
+    @Test fun unverifiedBodyStaysPendingWithoutBlockingAnotherEdit() = runBlocking {
+        val repo = NoteRepository(room.noteDao(), "phone")
+        val digest = v3Cid("\uFFFE旧稿".toByteArray())
+        writeNote("other")
+        db.execSQL("UPDATE notes SET contentHash=? WHERE noteId='note'", arrayOf(digest))
+        repo.save("note", "rename", "other")
+        repo.save("ready", "ready", "正常改稿\uFFFD")
+        val server = Server()
+        runtime(server).use {
+            assertTrue(it.round(status()))
+            assertEquals(SyncV3PendingReason.MISSING_BODY, it.pendingReason)
+        }
+        assertEquals("ready", server.ops.single().getString("entityId"))
+        assertEquals("note", store.pending().single().entity.key.id)
+        val held = requireNotNull(repo.note("note"))
+        assertEquals("other", held.markdown)
+        assertEquals(digest, held.contentHash)
+        repo.save("note", "rename", "新改稿")
+        runtime(server).use { assertTrue(it.round(status())) }
+        assertEquals(v3Cid("新改稿".toByteArray()), codec.open(server.ops.last()).getString("contentSha256"))
+        assertTrue(store.pending().isEmpty())
+    }
+
+    @Test fun renamedHistoricalNotePublishesOriginalBytesAndOwnAttachment() = runBlocking {
+        val body = "\uFEFF旧稿😀\r\n$markdown"
+        val raw = body.toByteArray()
+        val digest = v3Cid(raw)
+        // Exact on-disk shape from the old Android string binding.
+        writeNote(body.drop(1))
+        db.execSQL("UPDATE notes SET contentHash=?,baseContentHash=?,baseMarkdown=markdown", arrayOf(digest, digest))
+        val repo = NoteRepository(room.noteDao(), "phone")
+        repo.save("note", "rename", repo.note("note")!!.markdown)
+        val photo = byteArrayOf(1, 2, 3)
+        writer.upsert("note_assets", listOf("assetId"), JSONObject().put("assetId", "photo").put("noteId", "note")
+            .put("storageKey", "photo.png").put("mimeType", "image/png").put("displayName", "photo.png")
+            .put("sha256", v3Cid(photo)).put("byteCount", photo.size).put("createdAt", 100))
+        NoteAssetFiles.legacy(scratch.root, "photo.png").apply { parentFile!!.mkdirs(); writeBytes(photo) }
+        val server = Server()
+        repeat(2) { runtime(server).use { assertTrue(it.round(status())) } }
+        val sent = codec.open(server.ops.single())
+        assertEquals("rename", sent.getString("title"))
+        assertEquals(digest, sent.getString("contentSha256"))
+        assertEquals(raw.size, sent.getInt("contentBytes"))
+        val reader = SyncV3BlobReader(server.http, SyncV3BlobCodec(keys)) { server.blobBytes[it] }
+        val manifest = reader.manifest(library, sent.getString("contentCid"))
+        assertArrayEquals(raw, reader.plainChunk(library, manifest, 0))
+        val attachment = sent.getJSONArray("attachments").objects().single()
+        assertEquals("photo.png", attachment.getString("assetId"))
+        assertArrayEquals(photo, reader.plainChunk(library, reader.manifest(library, attachment.getString("manifestCid")), 0))
         assertTrue(store.pending().isEmpty())
     }
 

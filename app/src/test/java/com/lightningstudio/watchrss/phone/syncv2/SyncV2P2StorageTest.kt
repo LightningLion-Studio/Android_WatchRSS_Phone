@@ -96,6 +96,25 @@ class SyncV2P2StorageTest {
         val candidate=p.candidate("note","note")!!.second.getJSONObject("payload").getJSONObject("noteConflicts").getJSONArray("records")
         assertEquals(3,candidate.length());assertEquals(7,candidate.getJSONObject(2).getLong("resolvedAt"))
     }
+    @Test fun manualNoteResolutionKeepsTheSelectedUtf8Bytes() {
+        val db = room(root().resolve("phone.db"))
+        seed(db)
+        val projection = adapter(db)
+        projection.install()
+        projection.scanPage("notes")
+        choiceBase(db, projection)
+        val text = "\uFEFF选择😀"
+        projection.resolveNoteChoice(projection.captureNoteChoice("note"), "manual", text, 100, "new-source", root())
+        db.openHelper.readableDatabase.query("""SELECT CAST(markdown AS BLOB),CAST(plainText AS BLOB),
+            CAST(baseMarkdown AS BLOB),contentHash,baseContentHash FROM notes WHERE noteId='note'""").use { row ->
+            assertTrue(row.moveToFirst())
+            for (i in 0..2) assertArrayEquals(text.toByteArray(), row.getBlob(i))
+            val hash = com.lightningstudio.watchrss.phone.data.note.MarkdownNoteCodec.sha256(text)
+            assertEquals(hash, row.getString(3))
+            assertEquals(hash, row.getString(4))
+        }
+    }
+
     @Test fun noteWriterFailureAndPreparationRaceKeepLatestDataAndAllUnresolvedRows() {
         for(boundary in listOf("note-resolution-written","note-resolution-prepared")) {
             val db=room(root().resolve("phone.db"));seed(db);var armed=false

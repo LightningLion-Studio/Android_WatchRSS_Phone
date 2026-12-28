@@ -209,7 +209,7 @@ class NoteRepositoryTest {
             val value = when (field) { 0 -> row.markdown; 1 -> row.baseMarkdown; else -> row.plainText }
             return value.toByteArray().drop(offset-1).take(65536).toByteArray()
         }
-        override suspend fun hasConflictContent(note: String, base: String, local: String, remote: String, device: String) = false
+        override suspend fun hasConflictBytes(note: String, base: ByteArray, local: ByteArray, remote: ByteArray, device: String) = false
         override suspend fun hasConflictId(id: String) = false
         override suspend fun assets(noteId: String): List<NoteAssetEntity> =
             assets.values.filter { it.noteId == noteId && !it.deleted }
@@ -217,14 +217,23 @@ class NoteRepositoryTest {
             assets.values.firstOrNull { it.sha256 == sha256 && !it.deleted }
         override fun observeUnresolvedConflicts(): Flow<List<NoteConflictEntity>> = MutableStateFlow(emptyList())
         override suspend fun upsertFolders(items: List<NoteFolderEntity>) = Unit
-        override suspend fun upsertNotes(items: List<NoteEntity>) {
-            items.forEach { notes[it.noteId] = it }
+        override suspend fun replaceNote(
+            noteId: String, folderId: String?, title: ByteArray, markdown: ByteArray, plainText: ByteArray,
+            contentHash: String, baseContentHash: String, baseMarkdown: ByteArray, pinned: Boolean,
+            createdAt: Long, updatedAt: Long, modifiedBy: String, deleted: Boolean, deletedAt: Long
+        ) {
+            notes[noteId] = NoteEntity(noteId, folderId, title.decodeToString(), markdown.decodeToString(),
+                plainText.decodeToString(), contentHash, baseContentHash, baseMarkdown.decodeToString(),
+                pinned, createdAt, updatedAt, modifiedBy, deleted, deletedAt)
             noteFlow.value = notes.values.toList()
         }
         override suspend fun upsertAssets(items: List<NoteAssetEntity>) {
             items.forEach { assets[it.assetId] = it }
         }
-        override suspend fun upsertConflicts(items: List<NoteConflictEntity>) = Unit
+        override suspend fun insertConflict(
+            conflictId: String, noteId: String, base: ByteArray, local: ByteArray, remote: ByteArray,
+            remoteDeviceId: String, createdAt: Long, resolvedAt: Long
+        ) = Unit
         override suspend fun resolveConflict(conflictId: String, resolvedAt: Long) = Unit
     }
 }

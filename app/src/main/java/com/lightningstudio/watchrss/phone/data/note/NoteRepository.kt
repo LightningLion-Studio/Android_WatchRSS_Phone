@@ -29,7 +29,8 @@ class NoteRepository(
         emitAll(dao.observeUnresolvedConflicts())
     }
     internal suspend fun syncNoteMetadata(): List<NoteEntity> = dao.syncNoteMetadata()
-    internal suspend fun noteForExport(id: String): NoteEntity? = dao.smallNoteSnapshot(id) ?: dao.readSyncNote(id)
+    internal suspend fun noteForExport(id: String): NoteEntity? =
+        dao.smallNoteSnapshot(id)?.recoverNoteText() ?: dao.readSyncNote(id)
     internal suspend fun syncNote(id: String): NoteEntity? = dao.readSyncNote(id)
     suspend fun allNotes(): List<NoteEntity> = dao.allNotes()
     suspend fun note(noteId:String):NoteEntity? = dao.readSyncNote(noteId)
@@ -63,13 +64,16 @@ class NoteRepository(
         val instant = nextTime(previous)
         // Preserve authoritative body bytes; retain this branch's monotonic clock and CAS.
         val canonical = markdown
-        val hash = MarkdownNoteCodec.sha256(canonical)
+        // Renaming a placeholder or a damaged legacy row must not certify its current
+        // bytes as an intentional body edit. Keep its original digest and excerpt.
+        val unchangedBody = previous?.takeIf { !it.deleted && it.markdown == canonical }
+        val hash = unchangedBody?.contentHash ?: MarkdownNoteCodec.sha256(canonical)
         val saved = NoteEntity(
             noteId = previous?.noteId ?: noteId ?: UUID.randomUUID().toString(),
             folderId = folderId,
             title = normalizedTitle,
             markdown = canonical,
-            plainText = MarkdownNoteCodec.toPlainText(canonical),
+            plainText = unchangedBody?.plainText ?: MarkdownNoteCodec.toPlainText(canonical),
             contentHash = hash,
             baseContentHash = if (previous?.deleted == true) previous.contentHash else previous?.baseContentHash ?: hash,
             baseMarkdown = if (previous?.deleted == true) previous.markdown else previous?.baseMarkdown ?: canonical,

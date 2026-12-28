@@ -10,6 +10,7 @@ import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
 import com.lightningstudio.watchrss.phone.data.note.MarkdownNoteCodec
 import com.lightningstudio.watchrss.phone.data.note.NoteAssetFiles
 import com.lightningstudio.watchrss.phone.data.note.noteAncestorPrefix
+import com.lightningstudio.watchrss.phone.data.note.recoverNoteMark
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2NoteAssetNames
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneApply
 import com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct
@@ -396,9 +397,10 @@ internal class SyncV3RoomModel(
     ).singleOrNull()
 
     fun noteMarkdown(id: String): String {
-        val exists = db.v3Rows("SELECT noteId FROM notes WHERE noteId=?", id)
-        if (exists.size != 1) throw NoSuchElementException("Note not found: $id")
-        return NoteAssetFiles.readChunkedText(db, "notes", "noteId", id, "markdown")
+        val row = db.v3Rows("SELECT contentHash FROM notes WHERE noteId=?", id).singleOrNull()
+            ?: throw NoSuchElementException("Note not found: $id")
+        val text = NoteAssetFiles.readChunkedText(db, "notes", "noteId", id, "markdown")
+        return recoverNoteMark(text, row.getString("contentHash"))
     }
 
     private fun cursorProjection(
@@ -680,17 +682,19 @@ internal class SyncV3RoomModel(
         val text = hash?.let { markdown[it] }
         if (hash != null && text != null) {
             rememberPreviousBase(id, hash)
-            val existing = db.v3Rows("SELECT length(markdown) AS markdownLength, contentHash FROM notes WHERE noteId=?", id).singleOrNull()
+            val bytes = text.toByteArray()
+            val existing = db.v3Rows("SELECT length(CAST(markdown AS BLOB)) AS markdownLength, contentHash FROM notes WHERE noteId=?", id).singleOrNull()
             if (existing != null) {
                 if (existing.optLong("markdownLength", 0L) == 0L && existing.stringOrNull("contentHash") == hash) {
                     db.execSQL(
-                        "UPDATE notes SET markdown=?,plainText=?,baseMarkdown=?,baseContentHash=?,contentHash=? WHERE noteId=?",
-                        arrayOf<Any>(text, MarkdownNoteCodec.toPlainText(text), text, hash, hash, id)
+                        """UPDATE notes SET markdown=CAST(? AS TEXT),plainText=CAST(? AS TEXT),
+                            baseMarkdown=CAST(? AS TEXT),baseContentHash=?,contentHash=? WHERE noteId=?""",
+                        arrayOf(bytes, MarkdownNoteCodec.toPlainText(text).toByteArray(), bytes, hash, hash, id)
                     )
                 } else {
                     db.execSQL(
-                        "UPDATE notes SET baseMarkdown=?,baseContentHash=? WHERE noteId=?",
-                        arrayOf<Any>(text, hash, id)
+                        "UPDATE notes SET baseMarkdown=CAST(? AS TEXT),baseContentHash=? WHERE noteId=?",
+                        arrayOf(bytes, hash, id)
                     )
                 }
             }

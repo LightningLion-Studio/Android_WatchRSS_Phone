@@ -286,6 +286,10 @@ internal class SyncV3PhoneRuntime(
                 val text = intent.conflictMarkdown ?: requireNotNull(note).markdown
                 val body = text.toByteArray(Charsets.UTF_8)
                 val hash = v3Cid(body)
+                // Never certify an unverified legacy body by sending a new digest for a
+                // title-only edit. Keep this note pending while other changes continue.
+                if (note != null && note.contentHash.length == 64 && note.contentHash != hash)
+                    throw SyncV3MissingLocalBody(MissingBodySource.NOTE_UNAVAILABLE)
                 store.rememberNote(hash, text)
                 if (hash != payload.stringOrNull("contentSha256") || payload.isNull("contentCid")) {
                     payload.put("contentCid", pack(SyncV3BlobKind.NOTE_BODY, version, body, staged))

@@ -21,11 +21,32 @@ internal class SyncV2PhoneApply(private val db:SupportSQLiteDatabase) {
         val supplied=values.keys().asSequence().toSet()
         // A complete new Room row uses the existing storage types. Unknown wire fields never
         // become columns; projection sidecars retain their authenticated representation.
-        fun argument(v:Any?):Any?=when(v){JSONObject.NULL->null;is Boolean->if(v)1L else 0L;else->v}
-        val existing=db.controlQuery("SELECT 1 FROM `$table` WHERE ${keys.joinToString(" AND "){"`$it`=?"}}",keys.map{argument(values.get(it))}.toTypedArray()).use{it.moveToFirst()}
-        if(existing) {
-            val updates=columns.map{it.first}.filter{it in supplied && it !in keys}
-            if(updates.isNotEmpty())db.execSQL("UPDATE `$table` SET ${updates.joinToString(","){"`$it`=?"}} WHERE ${keys.joinToString(" AND "){"`$it`=?"}} AND (${updates.joinToString(" OR "){"`$it` IS NOT ?"}})",(updates+keys+updates).map{argument(values.get(it))}.toTypedArray())
+        // The V3 receiver shares this writer. Bind note text as UTF-8 in both the
+        // assignment and the no-change check, retaining the original TEXT affinity.
+        fun noteText(name: String) = when (table) {
+            "notes" -> name == "title" || name == "markdown" || name == "plainText" || name == "baseMarkdown"
+            "note_conflicts" -> name == "baseMarkdown" || name == "localMarkdown" || name == "remoteMarkdown"
+            else -> false
+        }
+        fun slot(name: String) = if (noteText(name)) "CAST(? AS TEXT)" else "?"
+        fun argument(name: String, value: Any?): Any? = when (value) {
+            JSONObject.NULL -> null
+            is Boolean -> if (value) 1L else 0L
+            is String -> if (noteText(name)) value.toByteArray() else value
+            else -> value
+        }
+        val where = keys.joinToString(" AND ") { "`$it`=?" }
+        val identity = keys.map { argument(it, values.get(it)) }
+        val existing = db.controlQuery("SELECT 1 FROM `$table` WHERE $where", identity.toTypedArray()).use { it.moveToFirst() }
+        if (existing) {
+            val updates = columns.map { it.first }.filter { it in supplied && it !in keys }
+            if (updates.isNotEmpty()) {
+                val fields = updates.joinToString(",") { "`$it`=${slot(it)}" }
+                val changed = updates.joinToString(" OR ") { "`$it` IS NOT ${slot(it)}" }
+                val arguments = updates.map { argument(it, values.get(it)) }
+                db.execSQL("UPDATE `$table` SET $fields WHERE $where AND ($changed)",
+                    (arguments + identity + arguments).toTypedArray())
+            }
             return
         }
         val row=columns.associate{(name,type,required)->name to when {
@@ -35,7 +56,12 @@ internal class SyncV2PhoneApply(private val db:SupportSQLiteDatabase) {
             else->0L
         }}
         val names=row.keys.toList();val updates=names.filter{it !in keys}
-        db.execSQL("INSERT INTO `$table` (${names.joinToString(","){"`$it`"}}) VALUES(${names.joinToString(","){"?"}}) ON CONFLICT(${keys.joinToString(","){"`$it`"}}) DO UPDATE SET ${updates.joinToString(","){"`$it`=excluded.`$it`"}}",names.map { name ->when(val v=row[name]) {JSONObject.NULL->null;is Boolean->if(v)1L else 0L;else->v}}.toTypedArray())
+        val fields = names.joinToString(",") { "`$it`" }
+        val primary = keys.joinToString(",") { "`$it`" }
+        val assignments = updates.joinToString(",") { "`$it`=excluded.`$it`" }
+        db.execSQL("INSERT INTO `$table` ($fields) VALUES(${names.joinToString(",") { slot(it) }}) " +
+            "ON CONFLICT($primary) DO UPDATE SET $assignments",
+            names.map { argument(it, row[it]) }.toTypedArray())
     }
     /** Normal same-generation input is a monotone conflict channel. Explicit account
      * replacement uses the exact selected snapshot instead. Wire provenance stays separate. */

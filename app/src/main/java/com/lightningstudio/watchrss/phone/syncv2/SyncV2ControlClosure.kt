@@ -31,10 +31,15 @@ internal class SyncV2ControlClosure(private val identity: SyncV2Identity, privat
         .put("requiredFeatures",JSONArray()).put("payload",JSONObject()).put("noteSegments",JSONArray())
     fun verify(envelope:JSONObject,get:(String)->ByteArray,reference:(String)->JSONObject):Verified=verifyStaged(envelope,get,reference,null)
     /** F2/R4 pull entry: each segmented entity is handed to [stage] and dropped from the round. */
-    fun verifyStaged(envelope:JSONObject,get:(String)->ByteArray,reference:(String)->JSONObject,stage:((StagedRow)->Unit)?,objectsStore:(()->MutableMap<String,ByteArray>)?=null):Verified {
+    fun verifyStaged(envelope:JSONObject,get:(String)->ByteArray,reference:(String)->JSONObject,stage:((StagedRow)->Unit)?,objectsStore:(()->MutableMap<String,ByteArray>)?=null, delta: SyncV2Index.Delta? = null):Verified {
         val commit=authors.header(envelope);val objects=linkedMapOf<String,ByteArray>()
         fun fetch(oid:String):ByteArray = objects[oid] ?: get(oid).copyOf().also { objects[oid]=it }
-        val rows=SyncV2Index.read(identity.scope,commit.getString("treeRoot"),::fetch)
+        val root = commit.getString("treeRoot")
+        val rows = if (delta == null) SyncV2Index.read(identity.scope, root, ::fetch) else {
+            if (delta.edit.tree.root != root) SyncV2Codec.fail("hash_mismatch")
+            objects.putAll(delta.edit.tree.objects)
+            delta.changes.values.filterNotNull()
+        }
         val decoded=mutableListOf<JSONObject>()
         for(row in rows) {
             val entity=row.getString("entityKey")
@@ -99,7 +104,7 @@ internal class SyncV2ControlClosure(private val identity: SyncV2Identity, privat
             var ordinary:JSONObject?=null
             var segmented=false
             val isolated=runCatching{
-                if(rowFeatures.isNotEmpty()&&!noteSegmentsRead)throw IllegalStateException("unsupported_feature")
+                if(rowFeatures.isNotEmpty()&&!noteSegmentsRead)SyncV2Codec.fail("unsupported_feature")
                 // The parent wire is opened from bytes that stay inside this iteration only.
                 val read=openWith(if(stage!=null)::fetchRow else ::fetch,row.getString("stateOid"),"invalid_schema")
                 wire=read
@@ -111,7 +116,7 @@ internal class SyncV2ControlClosure(private val identity: SyncV2Identity, privat
                     // F1/W3: an unsupported or over-budget remote note is isolated per entity. The
                     // authenticated raw bytes and the local business body both survive; other
                     // entities continue to apply and the cursor advances (25.8, ruling F1).
-                    if(!noteSegmentsRead) throw IllegalStateException("unsupported_feature")
+                    if(!noteSegmentsRead) SyncV2Codec.fail("unsupported_feature")
                     val ctx=SyncV2NoteWiring.context(identity,authors,contentKey)
                     val stateOid=row.getString("stateOid")
                     val rowRead=if(stage!=null)::fetchRow else ::fetch

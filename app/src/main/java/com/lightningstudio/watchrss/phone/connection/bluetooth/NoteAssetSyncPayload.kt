@@ -1,6 +1,8 @@
 package com.lightningstudio.watchrss.phone.connection.bluetooth
 
 import com.lightningstudio.watchrss.phone.NotePreviewBlock
+import com.lightningstudio.watchrss.phone.data.note.NoteAssetEntity
+import com.lightningstudio.watchrss.phone.data.note.NoteEntity
 import com.lightningstudio.watchrss.phone.parseNotePreviewBlocks
 import org.json.JSONObject
 import java.util.Base64
@@ -23,6 +25,21 @@ object NoteAssetSyncPayload {
 
     internal fun isSafeStorageKey(storageKey: String): Boolean =
         SafeStorageKey.matches(storageKey)
+
+    internal suspend fun inventory(
+        notes: List<NoteEntity>,
+        assets: suspend (String) -> List<NoteAssetEntity>,
+        read: (suspend (String) -> NoteEntity?)? = null,
+        entry: (String) -> NoteAssetInventoryEntry?
+    ): List<NoteAssetInventoryEntry> {
+        val keys = linkedSetOf<String>()
+        for (note in notes.filterNot { it.deleted }) {
+            keys += assets(note.noteId).filterNot { it.deleted }.map { it.storageKey }.filter(::isSafeStorageKey)
+            val markdown = if (read == null) note.markdown else read(note.noteId)?.markdown.orEmpty()
+            keys += referencedStorageKeys(markdown)
+        }
+        return keys.mapNotNull(entry)
+    }
 
     fun chunk(
         storageKey: String,

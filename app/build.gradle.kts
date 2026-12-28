@@ -1,4 +1,5 @@
 import java.util.Properties
+import watchrss.build.ReleaseConfiguration
 
 plugins {
     alias(libs.plugins.android.application)
@@ -21,21 +22,48 @@ if (localPropertiesFile.exists()) {
     localPropertiesFile.inputStream().use { localProperties.load(it) }
 }
 
-fun productionSetting(name: String): String =
-    localProperties.getProperty(name)
-        ?: providers.gradleProperty(name).orNull
-        ?: providers.environmentVariable(name).orNull
-        ?: when (name) {
-            "WATCHRSS_APP_ACCESS_PUBLIC_KEY" -> "config/app_access_public_key.pem"
+fun productionSetting(name: String): String = ReleaseConfiguration.firstNonBlank(
+    { localProperties.getProperty(name) },
+    { providers.gradleProperty(name).orNull },
+    { providers.environmentVariable(name).orNull },
+    {
+        when (name) {
+            ReleaseConfiguration.APP_ACCESS_KEY -> "config/app_access_public_key.pem"
             "WATCHRSS_TEST_APP_ACCESS_PUBLIC_KEY" -> "config/app_access_test_public_key.pem"
             else -> null
-        }?.let { relativePath ->
-            rootProject.file(relativePath)
-                .takeIf { it.isFile }
-                ?.readText()
-                ?.trim()
+        }?.let { path -> rootProject.file(path).takeIf { it.isFile }?.readText() }
+    }
+)
+
+val productionBackendUrl = productionSetting(ReleaseConfiguration.BACKEND_URL)
+val productionAnonKey = productionSetting(ReleaseConfiguration.ANON_KEY)
+val productionAppAccessKey = productionSetting(ReleaseConfiguration.APP_ACCESS_KEY)
+val invalidReleaseFields = ReleaseConfiguration.invalidFields(
+    productionBackendUrl, productionAnonKey, productionAppAccessKey
+)
+val bundledAiDisclosure = layout.projectDirectory.file(
+    "src/main/assets/${ReleaseConfiguration.AI_DISCLOSURE_ASSET}"
+)
+val validateReleaseProductionSettings by tasks.registering {
+    doLast {
+        val invalidFields = invalidReleaseFields + ReleaseConfiguration.invalidAiDisclosureFields(
+            runCatching { bundledAiDisclosure.asFile.readText() }.getOrNull()
+        )
+        if (invalidFields.isNotEmpty()) {
+            throw GradleException(invalidFields.joinToString(", "))
         }
-        ?: ""
+    }
+}
+
+val verifyReleaseConfiguration by tasks.registering {
+    dependsOn(validateReleaseProductionSettings)
+}
+
+androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
+    variant.lifecycleTasks.registerPreBuild(verifyReleaseConfiguration)
+    tasks.matching { it.name == variant.computeTaskName("generate", "BuildConfig") }
+        .configureEach { dependsOn(verifyReleaseConfiguration) }
+}
 
 fun String.asBuildConfigString(): String =
     "\"${replace("\\", "\\\\")
@@ -44,6 +72,7 @@ fun String.asBuildConfigString(): String =
         .replace("\n", "\\n")}\""
 
 android {
+    testOptions { unitTests.isIncludeAndroidResources = true }
     namespace = "com.lightningstudio.watchrss.phone"
     compileSdk = 36
     buildToolsVersion = "36.1.0"
@@ -52,9 +81,11 @@ android {
         applicationId = "com.lightningstudio.watchrss.phone"
         minSdk = 30
         targetSdk = 36
-        versionCode = 108
-        versionName = "1.3.0-48"
+        versionCode = 164
+        versionName = "1.4.2-22"
         // P1 is local-only and opt-in. This flag never enables cloud/apply/GC.
+        // Debug defaults keep the legacy protocol available for comparison.
+        buildConfigField("boolean", "B2_ENABLED", providers.gradleProperty("b2Enabled").orNull?.toBooleanStrictOrNull()?.toString() ?: "false")
         buildConfigField("boolean", "SYNC_V2", providers.gradleProperty("syncV2").orNull?.toBooleanStrictOrNull()?.toString() ?: "false")
         buildConfigField("boolean", "SYNC_OBJECTS_V2_CONTENT", providers.gradleProperty("syncObjectsV2Content").orNull?.toBooleanStrictOrNull()?.toString() ?: "false")
         buildConfigField("boolean", "SYNC_OBJECTS_V2_CLOUD_INDEX", providers.gradleProperty("syncObjectsV2CloudIndex").orNull?.toBooleanStrictOrNull()?.toString() ?: "false")
@@ -73,18 +104,18 @@ android {
         buildConfigField(
             "String",
             "WATCHRSS_PRODUCTION_BACKEND_BASE_URL",
-            productionSetting("WATCHRSS_BACKEND_BASE_URL").asBuildConfigString()
+            productionBackendUrl.asBuildConfigString()
         )
         buildConfigField(
             "String",
             "WATCHRSS_PRODUCTION_SUPABASE_ANON_KEY",
-            productionSetting("WATCHRSS_SUPABASE_ANON_KEY").asBuildConfigString()
+            productionAnonKey.asBuildConfigString()
         )
         buildConfigField("String", "WATCHRSS_TEST_SUPABASE_ANON_KEY", "\"\"")
         buildConfigField(
             "String",
             "WATCHRSS_APP_ACCESS_PUBLIC_KEY",
-            productionSetting("WATCHRSS_APP_ACCESS_PUBLIC_KEY").asBuildConfigString()
+            productionAppAccessKey.asBuildConfigString()
         )
         buildConfigField("String", "WATCHRSS_TEST_APP_ACCESS_PUBLIC_KEY", "\"\"")
         buildConfigField(
@@ -134,6 +165,8 @@ android {
         }
 
         release {
+            buildConfigField("boolean", "B2_ENABLED", providers.gradleProperty("b2Enabled").orNull?.toBooleanStrictOrNull()?.toString() ?: "true")
+            buildConfigField("boolean", "SYNC_V2", providers.gradleProperty("syncV2").orNull?.toBooleanStrictOrNull()?.toString() ?: "true")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -155,6 +188,8 @@ android {
         jvmTarget = "11"
     }
 
+    testOptions { unitTests.isIncludeAndroidResources = true }
+
     buildFeatures {
         compose = true
         buildConfig = true
@@ -171,6 +206,7 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation("androidx.lifecycle:lifecycle-process:${libs.versions.lifecycleRuntimeKtx.get()}")
     implementation(libs.androidx.lifecycle.viewmodel.ktx)
     implementation("androidx.lifecycle:lifecycle-runtime-compose:${libs.versions.lifecycleRuntimeKtx.get()}")
     implementation(libs.androidx.activity.compose)
@@ -216,9 +252,13 @@ dependencies {
     // Backdrop source copied locally — see app/src/main/java/com/kyant/backdrop
 
     testImplementation(libs.junit)
+    testImplementation(libs.androidx.compose.ui.test.junit4)
     testImplementation(libs.json)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.compose.ui.test.junit4)
+    testImplementation("io.github.takahirom.roborazzi:roborazzi:1.50.0")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi-core:1.50.0")
     testImplementation(libs.okhttp.tls)
     testImplementation(libs.okhttp.mockwebserver)
     androidTestImplementation(libs.androidx.junit)
@@ -243,6 +283,8 @@ val prepareQrNativeTests by tasks.registering(Exec::class) {
 }
 tasks.withType<Test>().configureEach {
     inputs.property("syncV2LocalProfile",providers.environmentVariable("WRSS_P4_PROFILE").orNull ?: "0")
+    inputs.property("syncV2PodjsBodySource", providers.environmentVariable("WATCHRSS_PODJS_BODY_SOURCE").orElse(""))
+    inputs.property("syncV2MiniBodySource", providers.environmentVariable("WATCHRSS_MINI_BODY_SOURCE").orElse(""))
     inputs.property("syncV2LocalProfileOutput",providers.environmentVariable("WRSS_P4_PROFILE_OUTPUT").orNull ?: "throughput.json")
     inputs.property("syncV2CrashBoundary", providers.environmentVariable("WRSS_P1_CRASH_AT").orNull ?: "")
     inputs.property("syncV2CrashJournal", providers.environmentVariable("WRSS_P1_CRASH_JOURNAL").orNull ?: "")

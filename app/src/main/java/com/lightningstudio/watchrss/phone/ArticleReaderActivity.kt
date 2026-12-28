@@ -135,13 +135,16 @@ import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import coil.compose.rememberAsyncImagePainter
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
+import com.lightningstudio.watchrss.phone.data.ai.AiDisclosureFeature
 import com.lightningstudio.watchrss.phone.data.ai.PhoneAiSummaryResult
 import com.lightningstudio.watchrss.phone.data.importer.WebArticleImporter
 import com.lightningstudio.watchrss.phone.data.local.ARTICLE_TEXT_CHUNK_BYTES
 import com.lightningstudio.watchrss.phone.data.local.isArticleContentMarker
+import com.lightningstudio.watchrss.phone.cloud.MissingCloudBodyException
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
 import com.lightningstudio.watchrss.phone.data.repo.PhoneImportedTextReader
 import com.lightningstudio.watchrss.phone.data.reader.ReaderTypographyRole
+import com.lightningstudio.watchrss.phone.ui.AiDisclosureText
 import com.lightningstudio.watchrss.phone.ui.reader.ProvideReaderPreset
 import com.lightningstudio.watchrss.phone.ui.reader.LocalReaderPresetRuntime
 import com.lightningstudio.watchrss.phone.ui.reader.ReaderBackgroundSurface
@@ -192,6 +195,36 @@ import org.jsoup.nodes.TextNode
 import org.jsoup.select.NodeTraversor
 import org.jsoup.select.NodeVisitor
 
+internal data class ArticleReaderBody(
+    val article: PhoneArticleEntity?,
+    val importedTextReader: PhoneImportedTextReader?
+)
+
+private fun PhoneArticleEntity.needsImportedTextReader(): Boolean =
+    !deleted && ImportedContentIds.isImportedTextArticleUrl(url) && isArticleContentMarker(contentText)
+
+internal suspend fun loadArticleReaderBody(
+    articleId: String,
+    loadArticle: suspend (String) -> PhoneArticleEntity?,
+    loadTextReader: suspend (String) -> PhoneImportedTextReader?
+): ArticleReaderBody {
+    val article = loadArticle(articleId)
+    val reader = if (article?.needsImportedTextReader() == true) {
+        loadTextReader(articleId)?.takeIf { it.marker == article.contentText }
+            ?: throw MissingCloudBodyException()
+    } else null
+    return ArticleReaderBody(article, reader)
+}
+
+@Composable
+internal fun ArticleReaderBodyUnavailable(modifier: Modifier, onRetry: () -> Unit, onBack: () -> Unit) {
+    Column(modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("正文暂未加载完成，请重试。")
+        androidx.compose.material3.TextButton(onClick = onRetry) { Text("重试") }
+        androidx.compose.material3.TextButton(onClick = onBack) { Text("返回") }
+    }
+}
+
 class ArticleReaderActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -208,33 +241,26 @@ class ArticleReaderActivity : ComponentActivity() {
                         repository.observeArticle(articleId)
                     }.collectAsState(initial = null)
                     var bodyRetry by remember(articleId) { mutableStateOf(0) }
-                    val bodyReady by produceState<Result<Unit>?>(null, articleId, bodyRetry) {
+                    val bodyReady by produceState<Result<ArticleReaderBody>?>(null, articleId, bodyRetry) {
                         value = null
                         value = try {
-                            (application as PhoneCompanionApplication).container.cloudSyncService.loadArticleForReading(articleId)
-                            Result.success(Unit)
+                            val service = (application as PhoneCompanionApplication).container.cloudSyncService
+                            Result.success(loadArticleReaderBody(
+                                articleId, service::loadArticleForReading, repository::getImportedTextReader
+                            ))
                         } catch (error: CancellationException) { throw error }
                         catch (error: Exception) { Result.failure(error) }
-                    }
-                    val importedTextReader by produceState<PhoneImportedTextReader?>(
-                        initialValue = null,
-                        articleId, bodyReady
-                    ) {
-                        value = repository.getImportedTextReader(articleId)
                     }
                     TipOverlayHost(
                         tipManager = (application as PhoneCompanionApplication).container.tipManager
                     ) {
                     if (bodyReady?.isFailure == true) {
-                        Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text("正文暂未加载完成，请重试。")
-                            androidx.compose.material3.TextButton(onClick = { bodyRetry++ }) { Text("重试") }
-                            androidx.compose.material3.TextButton(onClick = { finish() }) { Text("返回") }
-                        }
+                        ArticleReaderBodyUnavailable(Modifier, onRetry = { bodyRetry++ }, onBack = { finish() })
                     } else ArticleReaderScreen(
                         contentReady = bodyReady?.isSuccess == true,
                         article = article,
-                        importedTextReader = importedTextReader,
+                        importedTextReader = bodyReady?.getOrNull()?.importedTextReader,
+                        onRetryBody = { bodyRetry++ },
                         invalidArticleId = articleId.isBlank(),
                         onLoadImportedTextChunk = repository::loadImportedTextChunk,
                         onSaveReadingProgress = { progress ->
@@ -281,6 +307,7 @@ internal fun ArticleReaderScreen(
     onBack: () -> Unit,
     onOpenImportedArticle: (String) -> Unit,
     onOpenOriginal: (String) -> Unit,
+    onRetryBody: () -> Unit,
     embedded: Boolean = false,
     embeddedFullscreen: Boolean = false,
     onOpenFullscreen: (() -> Unit)? = null,
@@ -333,11 +360,12 @@ internal fun ArticleReaderScreen(
         return
     }
 
-    val hasFileBackedImportedText = ImportedContentIds.isImportedTextArticleUrl(safeArticle.url) &&
-        isArticleContentMarker(safeArticle.contentText)
-    val waitingForImportedTextReader = hasFileBackedImportedText && importedTextReader == null
+    if (contentReady && safeArticle.needsImportedTextReader() && importedTextReader?.marker != safeArticle.contentText) {
+        ArticleReaderBodyUnavailable(Modifier, onRetry = onRetryBody, onBack = onBack)
+        return
+    }
     val useImportedTextChunks = importedTextReader != null
-    val shouldBuildContentNodes = contentReady && !useImportedTextChunks && !waitingForImportedTextReader
+    val shouldBuildContentNodes = contentReady && !useImportedTextChunks
     val contentNodesKey = ArticleContentNodesKey(
         articleId = safeArticle.articleId,
         contentHash = safeArticle.contentHash,
@@ -365,7 +393,8 @@ internal fun ArticleReaderScreen(
         if (!shouldBuildContentNodes) {
             value = ArticleContentNodesSnapshot(
                 key = contentNodesKey,
-                nodes = emptyList()
+                nodes = emptyList(),
+                readingUnits = ArticleReadingUnitTable.EMPTY
             )
             return@produceState
         }
@@ -374,8 +403,8 @@ internal fun ArticleReaderScreen(
             return@produceState
         }
         value = null
-        val nodes = withContext(Dispatchers.Default) {
-            if (!safeArticle.contentHtml.isNullOrBlank()) {
+        val snapshot = withContext(Dispatchers.Default) {
+            val nodes = if (!safeArticle.contentHtml.isNullOrBlank()) {
                 parseArticleContent(safeArticle.contentHtml ?: "")
             } else {
                 buildPlainArticleNodes(
@@ -384,20 +413,29 @@ internal fun ArticleReaderScreen(
                         .ifBlank { safeArticle.url }
                 )
             }
+            ArticleContentNodesSnapshot(
+                key = contentNodesKey,
+                nodes = nodes,
+                readingUnits = ArticleReadingUnitTable.from(nodes)
+            )
         }
-        val snapshot = ArticleContentNodesSnapshot(
-            key = contentNodesKey,
-            nodes = nodes
-        )
         contentNodesCache?.set(contentNodesKey, snapshot)
         value = snapshot
     }
+    val currentContentSnapshot = if (shouldBuildContentNodes) {
+        contentNodesSnapshot?.takeIf { it.key == contentNodesKey }
+    } else {
+        null
+    }
     val currentContentNodes = if (shouldBuildContentNodes) {
-        contentNodesSnapshot
-            ?.takeIf { it.key == contentNodesKey }
-            ?.nodes
+        currentContentSnapshot?.nodes
     } else {
         emptyList()
+    }
+    val contentReadingUnits = if (shouldBuildContentNodes) {
+        currentContentSnapshot?.readingUnits ?: ArticleReadingUnitTable.EMPTY
+    } else {
+        ArticleReadingUnitTable.EMPTY
     }
     val contentNodesReady = !shouldBuildContentNodes || currentContentNodes != null
     val contentNodes = currentContentNodes.orEmpty()
@@ -658,6 +696,7 @@ internal fun ArticleReaderScreen(
             } ?: calculateArticleReadingProgressFromLayout(
                 listState = listState,
                 nodes = contentNodes,
+                readingUnits = contentReadingUnits,
                 textLayouts = textLayouts,
                 anchorOffsetPx = readerProgressAnchorOffsetPx
             )
@@ -701,7 +740,6 @@ internal fun ArticleReaderScreen(
             val progress = pendingRestoreProgress ?: return@LaunchedEffect
             if (topBarHeight == 0.dp) return@LaunchedEffect
             if (!contentReady) return@LaunchedEffect
-            if (waitingForImportedTextReader) return@LaunchedEffect
             if (!useImportedTextChunks && !contentNodesReady) return@LaunchedEffect
             importedTextReader?.let { reader ->
                 if (reader.chunkCount <= 0 || reader.byteLength <= 0L) {
@@ -728,7 +766,8 @@ internal fun ArticleReaderScreen(
             }
             val restoreTarget = articleRestoreTarget(
                 progress = progress,
-                nodes = contentNodes
+                nodes = contentNodes,
+                readingUnits = contentReadingUnits
             )
             if (restoreTarget == null) {
                 listState.scrollToItem(
@@ -983,19 +1022,6 @@ internal fun ArticleReaderScreen(
                             }
                         }
                     }
-                    waitingForImportedTextReader -> {
-                        AdaptiveContentFrame(
-                            windowInfo = windowInfo,
-                            mediumMaxWidth = 720.dp,
-                            expandedMaxWidth = 760.dp
-                        ) {
-                            ReaderContentLoadingPlaceholder(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(readerContentPadding)
-                            )
-                        }
-                    }
                     !contentNodesReady -> {
                         AdaptiveContentFrame(
                             windowInfo = windowInfo,
@@ -1211,38 +1237,45 @@ internal fun ArticleReaderScreen(
                     shape = RoundedCornerShape(20.dp),
                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f)
                 ) {
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.fillMaxWidth().padding(vertical = 16.dp)) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Text("AI 总结", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                             GlassButton(onClick = { showAiSummary = false }) { Text("关闭") }
                         }
-                        when {
-                            aiLoading -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                CircularProgressIndicator(Modifier.size(20.dp))
-                                Text("正在处理长正文…")
-                            }
-                            aiError != null -> {
-                                Text(aiError.orEmpty(), color = MaterialTheme.colorScheme.error)
-                                GlassButton(onClick = ::startAiSummary) { Text("重试") }
-                            }
-                            aiResult != null -> {
-                                SelectionContainer {
-                                    Text(aiResult!!.text, style = readerTextStyle(ReaderTextRole.BODY))
+                        AiDisclosureText(AiDisclosureFeature.ARTICLE_SUMMARY)
+                        Column(
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            when {
+                                aiLoading -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    CircularProgressIndicator(Modifier.size(20.dp))
+                                    Text("正在处理长正文…")
                                 }
-                                if (aiConfig.showTokenUsage) {
-                                    Text(
-                                        "词元：输入 ${aiResult!!.promptTokens ?: 0} · 输出 ${aiResult!!.completionTokens ?: 0} · 合计 ${aiResult!!.totalTokens ?: 0}",
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
+                                aiError != null -> {
+                                    Text(aiError.orEmpty(), color = MaterialTheme.colorScheme.error)
+                                    GlassButton(onClick = ::startAiSummary) { Text("重试") }
                                 }
+                                aiResult != null -> {
+                                    SelectionContainer {
+                                        Text(aiResult!!.text, style = readerTextStyle(ReaderTextRole.BODY))
+                                    }
+                                    if (aiConfig.showTokenUsage) {
+                                        Text(
+                                            "词元：输入 ${aiResult!!.promptTokens ?: 0} · 输出 ${aiResult!!.completionTokens ?: 0} · 合计 ${aiResult!!.totalTokens ?: 0}",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                }
+                                else -> GlassButton(onClick = ::startAiSummary) { Text("开始总结") }
                             }
-                            else -> GlassButton(onClick = ::startAiSummary) { Text("开始总结") }
                         }
                     }
                 }
@@ -2692,9 +2725,58 @@ internal data class ArticleContentNodesKey(
     val url: String
 )
 
+internal class ArticleReadingUnitTable(
+    val unitCounts: IntArray,
+    val prefixSums: IntArray
+) {
+    val totalUnits: Int get() = prefixSums.lastOrNull() ?: 0
+
+    fun unitsBefore(nodeIndex: Int): Int {
+        if (prefixSums.isEmpty()) return 0
+        return prefixSums[nodeIndex.coerceIn(0, prefixSums.lastIndex)]
+    }
+
+    fun unitsAt(nodeIndex: Int): Int = unitCounts.getOrElse(nodeIndex) { 0 }
+
+    fun findNodeForUnit(targetUnit: Int): Pair<Int, Int>? {
+        if (unitCounts.isEmpty() || totalUnits <= 0) return null
+        val clamped = targetUnit.coerceIn(0, totalUnits - 1)
+        var low = 0
+        var high = unitCounts.lastIndex
+        while (low < high) {
+            val mid = (low + high) ushr 1
+            if (prefixSums[mid + 1] > clamped) {
+                high = mid
+            } else {
+                low = mid + 1
+            }
+        }
+        return if (unitCounts[low] > 0) low to (clamped - prefixSums[low]) else null
+    }
+
+    companion object {
+        val EMPTY = ArticleReadingUnitTable(IntArray(0), IntArray(1))
+
+        fun from(nodes: List<ArticleNode>): ArticleReadingUnitTable {
+            if (nodes.isEmpty()) return EMPTY
+            val counts = IntArray(nodes.size)
+            val prefixes = IntArray(nodes.size + 1)
+            var acc = 0
+            for (i in nodes.indices) {
+                val units = articleNodeReadingUnits(nodes[i])
+                counts[i] = units
+                acc += units
+                prefixes[i + 1] = acc
+            }
+            return ArticleReadingUnitTable(counts, prefixes)
+        }
+    }
+}
+
 internal data class ArticleContentNodesSnapshot(
     val key: ArticleContentNodesKey,
-    val nodes: List<ArticleNode>
+    val nodes: List<ArticleNode>,
+    val readingUnits: ArticleReadingUnitTable = ArticleReadingUnitTable.from(nodes)
 )
 
 internal sealed class ArticleNode {
@@ -2873,10 +2955,11 @@ private fun calculateImportedTextByteReadingProgressFromLayout(
 private fun calculateArticleReadingProgressFromLayout(
     listState: LazyListState,
     nodes: List<ArticleNode>,
+    readingUnits: ArticleReadingUnitTable,
     textLayouts: Map<Int, TextLayoutResult>,
     anchorOffsetPx: Int
 ): Float? {
-    val totalReadingUnits = nodes.sumOf(::articleNodeReadingUnits)
+    val totalReadingUnits = readingUnits.totalUnits
     if (totalReadingUnits <= 0) return null
     val layoutInfo = listState.layoutInfo
     if (layoutInfo.visibleItemsInfo.isNotEmpty() && !listState.canScrollForward) return 1f
@@ -2905,9 +2988,7 @@ private fun calculateArticleReadingProgressFromLayout(
         }
     } ?: return null
 
-    val unitsBeforeNode = nodes.asSequence()
-        .take(visibleNode.nodeIndex)
-        .sumOf(::articleNodeReadingUnits)
+    val unitsBeforeNode = readingUnits.unitsBefore(visibleNode.nodeIndex)
     val scrolledInItemPx = (normalizedAnchorOffsetPx - visibleNode.itemInfo.offset)
         .coerceIn(0, visibleNode.itemInfo.size.coerceAtLeast(0))
 
@@ -2929,7 +3010,7 @@ private fun calculateArticleReadingProgressFromLayout(
             unitsBeforeNode + utf8ByteCountBeforeCharOffset(visibleNode.text, charOffset)
         }
         is VisibleArticleNodeWithLayout.Image -> {
-            val imageUnits = articleNodeReadingUnits(nodes.getOrNull(visibleNode.nodeIndex))
+            val imageUnits = readingUnits.unitsAt(visibleNode.nodeIndex)
             val itemSizePx = visibleNode.itemInfo.size.coerceAtLeast(1)
             val imageUnitOffset = (imageUnits.toDouble() * scrolledInItemPx.toDouble() / itemSizePx.toDouble())
                 .roundToInt()
@@ -2945,37 +3026,34 @@ private fun calculateArticleReadingProgressFromLayout(
 
 private fun articleRestoreTarget(
     progress: Float,
-    nodes: List<ArticleNode>
+    nodes: List<ArticleNode>,
+    readingUnits: ArticleReadingUnitTable = ArticleReadingUnitTable.from(nodes)
 ): ArticleRestoreTarget? {
-    val readingUnitCounts = nodes.map(::articleNodeReadingUnits)
-    val totalReadingUnits = readingUnitCounts.sum()
+    val totalReadingUnits = readingUnits.totalUnits
     if (totalReadingUnits <= 0) return null
     val targetUnit = (totalReadingUnits.toDouble() * progress.coerceIn(0f, 1f).toDouble())
         .roundToInt()
         .coerceIn(0, (totalReadingUnits - 1).coerceAtLeast(0))
-    var consumed = 0
-    readingUnitCounts.forEachIndexed { index, unitCount ->
-        if (unitCount <= 0) return@forEachIndexed
-        val next = consumed + unitCount
-        if (targetUnit < next) {
-            val node = nodes.getOrNull(index)
-            if (node is ArticleNode.Image) {
-                return ArticleRestoreTarget.Image(
-                    itemIndex = index,
-                    nodeIndex = index,
-                    offsetFraction = ((targetUnit - consumed).toFloat() / unitCount.toFloat())
-                        .coerceIn(0f, 1f)
-                )
-            }
-            return ArticleRestoreTarget.Text(
+    val found = readingUnits.findNodeForUnit(targetUnit)
+    if (found != null) {
+        val (index, offsetInNode) = found
+        val unitCount = readingUnits.unitsAt(index)
+        val node = nodes.getOrNull(index)
+        if (node is ArticleNode.Image) {
+            return ArticleRestoreTarget.Image(
                 itemIndex = index,
                 nodeIndex = index,
-                byteOffsetInNode = (targetUnit - consumed).coerceAtLeast(0)
+                offsetFraction = (offsetInNode.toFloat() / unitCount.coerceAtLeast(1).toFloat())
+                    .coerceIn(0f, 1f)
             )
         }
-        consumed = next
+        return ArticleRestoreTarget.Text(
+            itemIndex = index,
+            nodeIndex = index,
+            byteOffsetInNode = offsetInNode.coerceAtLeast(0)
+        )
     }
-    val lastReadableIndex = readingUnitCounts.indexOfLast { it > 0 }
+    val lastReadableIndex = readingUnits.unitCounts.indexOfLast { it > 0 }
     if (lastReadableIndex < 0) return null
     val lastNode = nodes.getOrNull(lastReadableIndex)
     return if (lastNode is ArticleNode.Image) {
@@ -2988,7 +3066,7 @@ private fun articleRestoreTarget(
         ArticleRestoreTarget.Text(
             itemIndex = lastReadableIndex,
             nodeIndex = lastReadableIndex,
-            byteOffsetInNode = (readingUnitCounts[lastReadableIndex] - 1).coerceAtLeast(0)
+            byteOffsetInNode = (readingUnits.unitsAt(lastReadableIndex) - 1).coerceAtLeast(0)
         )
     }
 }

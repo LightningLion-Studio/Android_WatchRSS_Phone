@@ -54,11 +54,17 @@ import android.graphics.BitmapFactory
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
 import com.lightningstudio.watchrss.phone.data.db.PhoneRssSourceEntity
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
+import com.lightningstudio.watchrss.phone.offline.OfflineDownloadState
+import com.lightningstudio.watchrss.phone.offline.OfflineItemKey
 import com.lightningstudio.watchrss.phone.ui.theme.AppCard
 import com.lightningstudio.watchrss.phone.ui.theme.AppPrimaryCard
 import com.lightningstudio.watchrss.phone.ui.theme.AppListCard
@@ -92,7 +98,8 @@ fun HomePage(
             Text(
                 text = "开始使用腕上RSS",
                 style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.semantics { heading() }
             )
             Text(
                 text = "腕上RSS 提供了 RSS 资讯、视频、小说功能，与 OPPO 手表兼容性最佳。",
@@ -120,7 +127,8 @@ fun HomePage(
             Text(
                 text = "同步RSS和小说到手表",
                 style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.semantics { heading() }
             )
             Text(
                 text = "学习如何添加 RSS 源、导入 TXT/EPUB 小说，并同步到已配对的手表。",
@@ -143,7 +151,8 @@ fun HomePage(
             Text(
                 text = "加群学习更多玩法",
                 style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.semantics { heading() }
             )
             Text(
                 text = "群里有开发者和高玩小伙伴，欢迎加入交流！",
@@ -256,45 +265,31 @@ fun StatusCard(
                 Text(
                     text = syncProgress.phase,
                     style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.semantics {
+                        liveRegion = LiveRegionMode.Polite
+                    }
                 )
-                if (syncProgress.indeterminate) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                } else {
-                    LinearProgressIndicator(
-                        progress = { syncProgress.percent / 100f },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (syncProgress.bytesTransferred > 0L) {
                         Text(
-                            text = "进度:${syncProgress.percent}%",
+                            text = "已传输 ${android.text.format.Formatter.formatShortFileSize(LocalContext.current, syncProgress.bytesTransferred)}",
                             style = MaterialTheme.typography.bodyMedium
                         )
-                        if (syncProgress.bytesPerSecond > 0) {
-                            Text(
-                                text = "${syncProgress.bytesPerSecond / 1024} KB/s",
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                        }
+                    } else {
+                        Text("正在处理当前阶段", style = MaterialTheme.typography.bodyMedium)
                     }
-                }
-                if (!syncProgress.indeterminate && syncProgress.bytesPerSecond > 0 && syncProgress.percent in 1..99) {
-                    val remainingBytes = (syncProgress.bytesTransferred * (100 - syncProgress.percent)) / syncProgress.percent
-                    val remainingSeconds = if (syncProgress.bytesPerSecond > 0) remainingBytes / syncProgress.bytesPerSecond else 0
-                    val remainingText = when {
-                        remainingSeconds >= 120 -> "约 ${remainingSeconds / 60} 分钟"
-                        remainingSeconds >= 60 -> "约 1 分钟"
-                        remainingSeconds > 0 -> "约 ${remainingSeconds} 秒"
-                        else -> "即将完成"
+                    if (syncProgress.bytesPerSecond > 0) {
+                        Text(
+                            text = "${android.text.format.Formatter.formatShortFileSize(LocalContext.current, syncProgress.bytesPerSecond)}/秒",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
                     }
-                    Text(
-                        text = "预计剩余: $remainingText",
-                        style = MaterialTheme.typography.bodySmall
-                    )
                 }
             } else {
                 message?.takeIf { it.isNotBlank() }?.let {
@@ -303,6 +298,8 @@ fun StatusCard(
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.roundedClickable(
                             shape = RoundedCornerShape(8.dp),
+                            onClickLabel = "关闭提示",
+                            role = androidx.compose.ui.semantics.Role.Button,
                             onClick = onDismissMessage
                         )
                     )
@@ -315,6 +312,8 @@ fun StatusCard(
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.roundedClickable(
                         shape = RoundedCornerShape(8.dp),
+                        onClickLabel = "关闭提示",
+                        role = androidx.compose.ui.semantics.Role.Button,
                         onClick = onDismissMessage
                     )
                 )
@@ -332,7 +331,9 @@ fun ChannelsPage(
     onOpenSource: (PhoneRssSourceEntity) -> Unit,
     onMoveToTop: (PhoneRssSourceEntity) -> Unit,
     onTogglePinned: (PhoneRssSourceEntity) -> Unit,
-    onDelete: (PhoneRssSourceEntity) -> Unit
+    onDelete: (PhoneRssSourceEntity) -> Unit,
+    offlineDownloadStates: Map<String, OfflineDownloadState> = emptyMap(),
+    onDownloadSourceOffline: (String) -> Unit = {}
 ) {
     if (sources.isEmpty()) {
         Text(
@@ -350,7 +351,9 @@ fun ChannelsPage(
             onClick = { onOpenSource(source) },
             onMoveToTop = { onMoveToTop(source) },
             onTogglePinned = { onTogglePinned(source) },
-            onDelete = { onDelete(source) }
+            onDelete = { onDelete(source) },
+            offlineState = offlineDownloadStates[OfflineItemKey.source(source.url)],
+            onDownloadOffline = { onDownloadSourceOffline(source.url) }
         )
     }
 }
@@ -363,7 +366,9 @@ fun SourceRow(
     onClick: () -> Unit,
     onMoveToTop: () -> Unit,
     onTogglePinned: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    offlineState: OfflineDownloadState? = null,
+    onDownloadOffline: () -> Unit = {}
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val backgroundBrush = if (source.isPinned) appPinnedListCardGradient() else null
@@ -372,6 +377,9 @@ fun SourceRow(
             modifier = Modifier.fillMaxWidth(),
             interactionModifier = Modifier.roundedCombinedClickable(
                 shape = RoundedCornerShape(12.dp),
+                onClickLabel = "打开频道",
+                role = androidx.compose.ui.semantics.Role.Button,
+                onLongClickLabel = "频道操作",
                 onClick = onClick,
                 onLongClick = { menuExpanded = true }
             ),
@@ -381,12 +389,23 @@ fun SourceRow(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = source.title.ifBlank { source.url },
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = source.title.ifBlank { source.url },
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OfflineDownloadButton(
+                        state = offlineState,
+                        onDownloadClick = onDownloadOffline
+                    )
+                }
                 source.description.takeIf { it.isNotBlank() }?.let {
                     Text(
                         text = it,
@@ -449,7 +468,9 @@ fun ArticleRow(
     onToggleFavorite: (PhoneArticleEntity) -> Unit,
     onToggleWatchLater: (PhoneArticleEntity) -> Unit,
     onDeleteArticle: (PhoneArticleEntity) -> Unit,
-    canDeleteArticle: Boolean
+    canDeleteArticle: Boolean,
+    offlineState: OfflineDownloadState? = null,
+    onDownloadOffline: () -> Unit = {}
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     Box(modifier = Modifier.fillMaxWidth()) {
@@ -457,6 +478,9 @@ fun ArticleRow(
             modifier = Modifier.fillMaxWidth(),
             interactionModifier = Modifier.roundedCombinedClickable(
                 shape = RoundedCornerShape(12.dp),
+                onClickLabel = "打开文章",
+                role = androidx.compose.ui.semantics.Role.Button,
+                onLongClickLabel = if (canDeleteArticle) "文章操作" else null,
                 onClick = { onOpenArticle(article) },
                 onLongClick = {
                     if (canDeleteArticle) {
@@ -469,12 +493,23 @@ fun ArticleRow(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = article.title.ifBlank { article.url },
-                    style = MaterialTheme.typography.bodyLarge,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = article.title.ifBlank { article.url },
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OfflineDownloadButton(
+                        state = offlineState,
+                        onDownloadClick = onDownloadOffline
+                    )
+                }
                 val sourceLabel = article.rssSourceTitle?.takeIf { it.isNotBlank() } ?: article.siteName
                 if (sourceLabel.isNotBlank()) {
                     Text(

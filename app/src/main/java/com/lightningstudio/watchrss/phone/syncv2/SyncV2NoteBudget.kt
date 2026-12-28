@@ -1,10 +1,12 @@
 package com.lightningstudio.watchrss.phone.syncv2
 
+import android.os.StatFs
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.lightningstudio.watchrss.phone.connection.bluetooth.NoteAssetSyncPayload
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /** 25.6: charge old/new business graphs, journals, sealed closure and attachments together.
  * No reuse discount is claimed here: unconfirmed OIDs pay the worst-case staging charge. */
@@ -16,15 +18,26 @@ internal object SyncV2NoteBudget {
         repeat(2){total=add(total,closureUpperBound);total=add(total,attachmentBytes)}
         return total
     }
-    class Reservation internal constructor(private val file:File):AutoCloseable {override fun close(){file.delete()}}
-    fun reserve(directory:File,bytes:Long,available:Long=directory.usableSpace):Reservation {
-        if(bytes<0||available<bytes)SyncV2Codec.fail("storage_pressure")
-        val file=try{File.createTempFile("syncv2-note-reserve-",".tmp",directory)}catch(e:java.io.IOException){SyncV2Codec.fail("storage_pressure")}
-        try {
-            FileOutputStream(file).use{out->val block=ByteArray(8192);var remaining=bytes
-                while(remaining>0){val n=minOf(remaining,block.size.toLong()).toInt();out.write(block,0,n);remaining-=n};out.fd.sync()}
-            return Reservation(file)
-        }catch(e:java.io.IOException){file.delete();SyncV2Codec.fail("storage_pressure")}
+    private fun availableSpace(directory:File):Long {
+        if(!directory.exists())return 0L
+        val statFsAvailable=runCatching{StatFs(directory.path).availableBytes}.getOrDefault(0L)
+        return if(statFsAvailable>0L)statFsAvailable else directory.usableSpace
+    }
+    private val outstanding=AtomicLong(0L)
+    class Reservation internal constructor(val reservedBytes:Long):AutoCloseable {
+        private val released=AtomicBoolean(false)
+        override fun close() {
+            if(released.compareAndSet(false,true))outstanding.addAndGet(-reservedBytes)
+        }
+    }
+    fun reserve(directory:File,bytes:Long,available:Long=availableSpace(directory)):Reservation {
+        if(bytes<0||!directory.isDirectory)SyncV2Codec.fail("storage_pressure")
+        while(true) {
+            val current=outstanding.get()
+            val remaining=available-current
+            if(remaining<bytes||current>Long.MAX_VALUE-bytes)SyncV2Codec.fail("storage_pressure")
+            if(outstanding.compareAndSet(current,current+bytes))return Reservation(bytes)
+        }
     }
     fun reserve(db:SupportSQLiteDatabase,scope:String,entity:String,ordinaryBytes:Long,closureUpperBound:Long,payload:JSONObject):Reservation {
         val id=db.query("SELECT logical_id FROM syncv2_identity_map WHERE entity_key=? LIMIT 1",arrayOf(entity)).use{if(it.moveToFirst())it.getString(0)else null}
@@ -38,10 +51,10 @@ internal object SyncV2NoteBudget {
             for(i in 0 until records.length())for(field in listOf("baseMarkdown","localMarkdown","remoteMarkdown"))collect(records.getJSONObject(i).getString(field))
         }
         // Keep the existing conservative charge for owned attachment rows as well.
-        if(id!=null)db.query("SELECT storageKey FROM note_assets WHERE noteId=?",arrayOf(id)).use{c->while(c.moveToNext())keys.add(c.getString(0))}
+        if(id!=null)db.query("SELECT storageKey FROM ${SyncV2NoteAssetNames.source} WHERE noteId=?",arrayOf(id)).use{c->while(c.moveToNext())keys.add(c.getString(0))}
         var attachments=0L
         for(storageKey in keys) {
-            val size=db.query("SELECT MAX(byteCount) FROM note_assets WHERE storageKey=?",arrayOf(storageKey)).use{c->
+            val size=db.query("SELECT MAX(byteCount) FROM ${SyncV2NoteAssetNames.source} WHERE storageKey=?",arrayOf(storageKey)).use{c->
                 if(!c.moveToFirst()||c.isNull(0))SyncV2Codec.fail("closure_incomplete")
                 c.getLong(0)
             }

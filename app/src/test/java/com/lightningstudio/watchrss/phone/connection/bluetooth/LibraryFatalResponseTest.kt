@@ -39,11 +39,11 @@ class LibraryFatalResponseTest {
     private val device=PhoneBluetoothWatchDevice("watch","11:22:33:44:55:66",1,"watch",supportsPersistentSession=true)
     private var cloudCalls=0
     private val manager=PhoneBluetoothSyncManager(context,repo,NoteRepository(db.noteDao(),"phone"),ReaderPresetRepository(context,db,db.readerPresetDao(),"phone",scope),
-        PhoneLlmTokenUsageRepository(db.llmTokenUsageDao()),"phone",log,onLibrarySyncCompleted={cloudCalls++},currentPhoneUserId={"owner"})
+        PhoneLlmTokenUsageRepository(db.llmTokenUsageDao()),"phone",log,canSyncAccount={true},buildAccountSyncRequest={_,_,_->JSONObject().put("action","syncAccount")},onLibrarySyncCompleted={cloudCalls++},currentPhoneUserId={"owner"})
     private fun ok(phase:String)=JSONObject().put("success",true).put("action","syncLibrary").put("phase",phase).put("version",14).put("deviceId","watch")
     private fun manifest()=LibrarySyncPayload.buildManifestResponse("watch",emptyList()).put("supportsReaderPresets",false)
         .put("supportsNoteManifestV2",false).put("supportsNoteAssetInventory",false)
-    private fun binding()=ok("probe").put("account",JSONObject().put("bound",true).put("userIdHash",CloudSnapshotCodec.sha256("owner".toByteArray())))
+    private fun binding()=ok("probe").asLegacyPodJsProbe().put("account",JSONObject().put("bound",true).put("userIdHash",CloudSnapshotCodec.sha256("owner".toByteArray())))
     private fun fatal()=JSONObject("""{"success":false,"action":"syncLibrary","version":14,"message":"Library changed repeatedly while preparing sync","errorCode":"library_exchange_failed","fatalSession":true}""")
     private fun wire(responses:List<JSONObject>)=ByteArrayOutputStream().also{out->responses.forEach{BluetoothSyncProtocol.writeFrame(out,it)}}.toByteArray()
     private fun frames(out:ByteArrayOutputStream):List<JSONObject> = buildList {
@@ -63,7 +63,7 @@ class LibraryFatalResponseTest {
         val peerBefore=db.syncPeerStateDao().get("watch")
         val beforeMeta=db.appMetaDao().getAll().filter{it.key.startsWith("ble_echo_v2:")}
         val sent=ByteArrayOutputStream();var closed=false
-        val failure=runCatching{manager.syncAll(device,reusableSession=session(listOf(binding(),ok("cursor"),fatal()),sent,{closed=true}))}.exceptionOrNull()
+        val failure=runCatching{manager.syncAll(device,reusableSession=session(listOf(binding(),JSONObject().put("success",true).put("action","syncAccount"),ok("cursor"),fatal()),sent,{closed=true}))}.exceptionOrNull()
         assertTrue("fatal must reach manager caller: $failure",failure is IllegalArgumentException)
         assertTrue(closed);assertEquals(peerBefore,db.syncPeerStateDao().get("watch"));assertEquals(beforeMeta,db.appMetaDao().getAll().filter{it.key.startsWith("ble_echo_v2:")})
         assertEquals(0,cloudCalls);assertTrue(watchDb.phoneArticleDao().getAllForSync().isEmpty())
@@ -75,19 +75,26 @@ class LibraryFatalResponseTest {
 
         // A corrected peer applies the real article request frames before replying success.
         val pending=ArrayDeque<Byte>();val requestFrames=mutableListOf<JSONObject>();val articleFrames=mutableListOf<JSONObject>()
+        val manifestFrames=mutableListOf<JSONObject>()
         val output=object:ByteArrayOutputStream(){override fun flush(){
             if(size()==0)return
             val q=BluetoothSyncProtocol.readFrame(toByteArray().inputStream());reset();requestFrames+=q
             val response=when(q.optString("action")) {
                 "ack"->return
+                "syncAccount"->JSONObject().put("success",true).put("action","syncAccount")
                 "syncLibrary"->when(q.optString("phase")) {
                     "probe"->binding()
                     "cursor"->LibrarySyncPayload.buildCursorResponse("watch",LibrarySyncCursor(0,0,0)).put("supportsRssCanonicalIds",false)
-                    "manifest"->manifest().put("bodyRequests",JSONArray().apply{
-                        LibrarySyncPayload.buildBodyRequestsForRemoteArticles(emptyList(),LibrarySyncPayload.parseArticleManifest(q)).forEach{r->
-                            put(JSONObject().put("articleId",r.articleId).put("chunkIndexes",JSONArray(r.chunkIndexes)).put("metadataOnly",r.metadataOnly))
-                        }
-                    })
+                    "manifest"->{
+                        manifestFrames+=q
+                        if(manifestFrames.size<LibrarySyncPayload.manifestBatchCount(manifestFrames.first()))return
+                        val remote=LibrarySyncPayload.parseArticleManifest(LibrarySyncPayload.combineManifestFrames(manifestFrames))
+                        manifest().put("bodyRequests",JSONArray().apply{
+                            LibrarySyncPayload.buildBodyRequestsForRemoteArticles(emptyList(),remote).forEach{r->
+                                put(JSONObject().put("articleId",r.articleId).put("chunkIndexes",JSONArray(r.chunkIndexes)).put("metadataOnly",r.metadataOnly))
+                            }
+                        })
+                    }
                     "articles"->{
                         articleFrames+=q
                         if(q.optInt("batchIndex",0)+1<q.optInt("batchCount",1))return
@@ -106,6 +113,7 @@ class LibraryFatalResponseTest {
         val input=object:InputStream(){override fun read()=if(pending.isEmpty())-1 else pending.removeFirst().toInt() and 255}
         val retry=PhoneSyncSession(client,device,"phone",PhoneSyncSession.Transport(input,output,"test",false,{}),true,false,false)
         val result=manager.syncAll(device,reusableSession=retry)
+        assertTrue("the corrected peer must collect a batched request",manifestFrames.size>1)
         assertEquals(500,result.libraryStats!!.sent)
         val durable=watchDb.phoneArticleDao().getAllForSync()
         assertEquals(500,durable.size);assertEquals(local.associate{it.articleId to it.contentText},durable.associate{it.articleId to it.contentText})
@@ -127,7 +135,7 @@ class LibraryFatalResponseTest {
             val error=JSONObject(body.toString()).put("success",success).put("fatalSession",true)
             val response=if(tail)listOf(JSONObject(body.toString()).put("batchIndex",0).put("batchCount",2),error.put("batchIndex",1).put("batchCount",2))else listOf(error)
             val out=ByteArrayOutputStream()
-            val failure=runCatching{manager.syncAll(device,reusableSession=session(listOf(binding(),ok("cursor"),incomingManifest)+response,out))}.exceptionOrNull()
+            val failure=runCatching{manager.syncAll(device,reusableSession=session(listOf(binding(),JSONObject().put("success",true).put("action","syncAccount"),ok("cursor"),incomingManifest)+response,out))}.exceptionOrNull()
             assertTrue("$tail/$success: $failure",failure is IllegalArgumentException)
             assertTrue(failure.toString(),failure!!.message.orEmpty().contains("可直接点“同步”重试"))
             assertTrue(db.phoneArticleDao().getAllForSync().isEmpty());assertEquals(peer,db.syncPeerStateDao().get("watch"));assertEquals(0,cloudCalls)

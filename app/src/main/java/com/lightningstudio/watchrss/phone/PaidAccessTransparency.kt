@@ -63,7 +63,7 @@ internal fun PaidAccessBoundaryText(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Text(
-            text = "WatchRSS云会员、云空间和相关云服务是独立权益；平台账号、平台会员和平台内容规则由对应平台管理。",
+            text = "腕上RSS云会员、云空间和相关云服务是独立权益；平台账号、平台会员和平台内容规则由对应平台管理。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -96,7 +96,7 @@ internal fun PaidAccessActivatedCard(
                 style = MaterialTheme.typography.bodyMedium
             )
             Text(
-                "本次付款不包含WatchRSS云会员，也不包含哔哩哔哩或抖音平台会员；不会改变视频清晰度、码率、CDN、播放地址或网络速度。",
+                "本次付款不包含腕上RSS云会员，也不包含哔哩哔哩或抖音平台会员；不会改变视频清晰度、码率、CDN、播放地址或网络速度。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

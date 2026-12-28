@@ -254,7 +254,8 @@ private fun QrLoginPage(
         TextButton(onClick = onRefresh) { Text("刷新二维码") }
         TextButton(onClick = onCancel) { Text("取消") }
         SupportContactInlineFooter(
-            hint = "手表登录连接不上？联系客服并提供当前状态"
+            hint = "手表登录连接不上？联系客服并提供当前状态",
+            topic = com.lightningstudio.watchrss.phone.help.HelpTopic.MEDIA
         )
     }
 }

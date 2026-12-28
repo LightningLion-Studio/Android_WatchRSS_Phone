@@ -2,6 +2,11 @@ package com.lightningstudio.watchrss.phone.ui
 
 import android.content.Intent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.ui.input.pointer.pointerInput
+import com.lightningstudio.watchrss.phone.rollout.FeatureDebugActivity
 import androidx.compose.material.icons.filled.SupportAgent
 import com.lightningstudio.watchrss.phone.SupportActivity
 import androidx.activity.compose.PredictiveBackHandler
@@ -103,7 +108,9 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -135,13 +142,17 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.lightningstudio.watchrss.phone.ArticleContentNodesKey
 import com.lightningstudio.watchrss.phone.ArticleContentNodesSnapshot
+import com.lightningstudio.watchrss.phone.ArticleReaderBody
+import com.lightningstudio.watchrss.phone.ArticleReaderBodyUnavailable
 import com.lightningstudio.watchrss.phone.ArticleReaderScreen
+import com.lightningstudio.watchrss.phone.loadArticleReaderBody
 import com.lightningstudio.watchrss.phone.PlatformWebViewScreen
 import com.lightningstudio.watchrss.phone.cloud.DashboardCloudSyncBanner
 import com.lightningstudio.watchrss.phone.cloud.CloudRssInventoryMode
@@ -150,6 +161,8 @@ import com.lightningstudio.watchrss.phone.data.backup.BackupImportMode
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
 import com.lightningstudio.watchrss.phone.data.db.PhoneRssSourceEntity
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
+import com.lightningstudio.watchrss.phone.offline.OfflineDownloadState
+import com.lightningstudio.watchrss.phone.offline.OfflineItemKey
 import com.lightningstudio.watchrss.phone.data.repo.PhoneImportedTextReader
 import com.lightningstudio.watchrss.phone.data.storage.AppStorageManager
 import com.lightningstudio.watchrss.phone.platform.OnlineNovelLinkDetector
@@ -226,6 +239,14 @@ private fun pinnedMainContentChannelContainerColor(): Color {
         progress = if (isDark) 0.06f else 0.04f
     )
 }
+
+private data class OfflineDownloadUiBridge(
+    val states: Map<String, OfflineDownloadState> = emptyMap(),
+    val onDownloadSourceOffline: (String) -> Unit = {},
+    val onDownloadArticleOffline: (String) -> Unit = {}
+)
+
+private val LocalOfflineDownloadUi = compositionLocalOf { OfflineDownloadUiBridge() }
 
 private data class ReaderLeftPaneReturnState(
     val channelKey: String,
@@ -314,6 +335,7 @@ private sealed interface RecentImportEntry {
 @Composable
 fun MainScreen(
     uiState: MainUiState,
+    onReauthenticate: (() -> Unit)? = null,
     onUrlChange: (String) -> Unit,
     onImportArticle: () -> Unit,
     onImportFile: () -> Unit,
@@ -328,9 +350,13 @@ fun MainScreen(
     onReplacePhoneWithWatch: () -> Unit,
     onClearPhoneLibrary: () -> Unit,
     onClearWatchLibrary: () -> Unit,
+    onOpenQrScanner: () -> Unit = {},
     onOpenProfile: () -> Unit,
     onOpenNotes: () -> Unit,
     storageUsedBytes: Long,
+    storageCleanableBytes: Long = 0L,
+    showStorageCleanupReminder: Boolean = storageUsedBytes >= AppStorageManager.CLEANUP_REMINDER_BYTES &&
+        storageCleanableBytes >= AppStorageManager.CLEANUP_REMINDER_MIN_CLEANABLE_BYTES,
     onOpenStorage: () -> Unit,
     onChooseBluetoothDevice: (MainBluetoothDeviceUi) -> Unit,
     onDismissBluetoothDevicePrompt: () -> Unit,
@@ -363,6 +389,9 @@ fun MainScreen(
     onShowManualConflictOptions: () -> Unit,
     onDismissMessage: () -> Unit,
     onDismissSupportAlert: () -> Unit,
+    onUploadDiagnosticLogs: () -> Unit = {},
+    onDownloadSourceOffline: (String) -> Unit = {},
+    onDownloadArticleOffline: (String) -> Unit = {},
     tipSuppression: TipSuppressionState? = null,
     supportDestination: String? = null,
     onSupportDestinationConsumed: () -> Unit = {}
@@ -416,8 +445,22 @@ fun MainScreen(
     val articlesBySource = remember(uiState.rssArticles) {
         uiState.rssArticles.groupBy { it.rssSourceUrl.orEmpty() }
     }
-    val contentChannels = remember(uiState, articlesBySource) {
-        buildContentChannels(uiState, articlesBySource)
+    val contentChannels = remember(
+        uiState.favorites,
+        uiState.watchLater,
+        uiState.independentArticles,
+        uiState.rssSources,
+        uiState.importedContentArticles,
+        articlesBySource
+    ) {
+        buildContentChannels(
+            favorites = uiState.favorites,
+            watchLater = uiState.watchLater,
+            independentArticles = uiState.independentArticles,
+            rssSources = uiState.rssSources,
+            importedContentArticles = uiState.importedContentArticles,
+            articlesBySource = articlesBySource
+        )
     }
     val importedContentChannelKey = contentChannels.firstOrNull { channel ->
         channel.source?.url?.let(ImportedContentIds::isImportedTextSourceUrl) == true
@@ -441,34 +484,27 @@ fun MainScreen(
         readerOpenProgress >= 1f
     val inlineReaderContentReady = inlineReaderOpenSettled
     val inlineReaderLoadArticleId = selectedReaderArticleId
-    var readerBodyError by remember(selectedReaderArticleId) { mutableStateOf<String?>(null) }
+    var readerBodyFailed by remember(selectedReaderArticleId) { mutableStateOf(false) }
     var readerBodyRetry by remember(selectedReaderArticleId) { mutableStateOf(0) }
-    val hydratedSelectedReaderArticle by produceState<PhoneArticleEntity?>(
+    val hydratedReaderBody by produceState<ArticleReaderBody?>(
         initialValue = null,
         inlineReaderLoadArticleId, readerBodyRetry
     ) {
         val articleId = inlineReaderLoadArticleId
         value = null
-        readerBodyError = null
+        readerBodyFailed = false
         if (articleId != null) {
-            try { value = onLoadArticleForInlineReader(articleId) }
-            catch (error: CancellationException) { throw error }
-            catch (error: Exception) { readerBodyError = "正文暂未加载完成，请重试。" }
+            try {
+                value = loadArticleReaderBody(
+                    articleId, onLoadArticleForInlineReader, onLoadImportedTextReaderForInlineReader
+                )
+            } catch (error: CancellationException) { throw error }
+            catch (_: Exception) { readerBodyFailed = true }
         }
     }
-    val selectedReaderArticle = hydratedSelectedReaderArticle
+    val hydratedSelectedReaderArticle = hydratedReaderBody?.article
         ?.takeIf { it.articleId == selectedReaderArticleId }
-        ?: selectedReaderArticleListItem
-    val selectedImportedTextReader by produceState<PhoneImportedTextReader?>(
-        initialValue = null,
-        inlineReaderLoadArticleId, hydratedSelectedReaderArticle?.contentText
-    ) {
-        val articleId = inlineReaderLoadArticleId
-        value = null
-        if (articleId != null) {
-            value = runCatching { onLoadImportedTextReaderForInlineReader(articleId) }.getOrNull()
-        }
-    }
+    val selectedReaderArticle = hydratedSelectedReaderArticle ?: selectedReaderArticleListItem
     LaunchedEffect(selectedContentChannelKey) {
         selectedContentChannelKey?.let { key ->
             lastContentChannelKey = key
@@ -756,6 +792,19 @@ fun MainScreen(
         }
     }
 
+    val offlineUiBridge = remember(
+        uiState.offlineDownloadStates,
+        onDownloadSourceOffline,
+        onDownloadArticleOffline
+    ) {
+        OfflineDownloadUiBridge(
+            states = uiState.offlineDownloadStates,
+            onDownloadSourceOffline = onDownloadSourceOffline,
+            onDownloadArticleOffline = onDownloadArticleOffline
+        )
+    }
+
+    CompositionLocalProvider(LocalOfflineDownloadUi provides offlineUiBridge) {
     AdaptiveWindowScope(modifier = Modifier.fillMaxSize()) { windowInfo ->
         SideEffect {
             isMediumOrExpandedLayout = windowInfo.isMediumOrExpanded
@@ -1074,7 +1123,7 @@ fun MainScreen(
                     onOpenImportedArticle = input.onOpenImportedArticle,
                     onOpenOriginal = input.onOpenOriginal,
                     listState = input.listState,
-                    bodyError = readerBodyError,
+                    bodyFailed = readerBodyFailed,
                     onRetryBody = { readerBodyRetry++ },
                     contentReady = input.contentReady,
                     contentNodesCache = input.contentNodesCache,
@@ -1095,7 +1144,7 @@ fun MainScreen(
                         article = article,
                         readerArticle = hydratedSelectedReaderArticle
                             ?.takeIf { inlineReaderContentReady && it.articleId == article.articleId },
-                        importedTextReader = selectedImportedTextReader,
+                        importedTextReader = hydratedReaderBody?.importedTextReader,
                         onLoadImportedTextChunk = onLoadImportedTextChunkForInlineReader,
                         onSaveReadingProgress = { progress ->
                             onSaveArticleReadingProgress(article.articleId, progress)
@@ -1153,14 +1202,18 @@ fun MainScreen(
                 onOpenChannelSettings = {
                     selectedSource?.let { channelSettingsSourceUrl = it.url }
                 },
+                onOpenQrScanner = onOpenQrScanner,
                 onOpenProfile = onOpenProfile,
                 modifier = modifier
             )
         }
         Scaffold(
             topBar = {
-                if (showScaffoldTopBar) {
-                    RenderGlobalTopBar()
+                Column {
+                    if (showScaffoldTopBar) RenderGlobalTopBar()
+                    if (onReauthenticate != null && selectedReaderArticle == null) {
+                        com.lightningstudio.watchrss.phone.AccountReauthenticationCard(onLogin = onReauthenticate)
+                    }
                 }
             },
             bottomBar = {
@@ -1257,9 +1310,12 @@ fun MainScreen(
                                     onReplacePhoneWithWatch = onReplacePhoneWithWatch,
                                     onClearPhoneLibrary = onClearPhoneLibrary,
                                     onClearWatchLibrary = onClearWatchLibrary,
+                                    onOpenQrScanner = onOpenQrScanner,
                                     onOpenProfile = onOpenProfile,
                                     onOpenNotes = onOpenNotes,
                                     storageUsedBytes = storageUsedBytes,
+                                    storageCleanableBytes = storageCleanableBytes,
+                                    showStorageCleanupReminder = showStorageCleanupReminder,
                                     onOpenStorage = onOpenStorage,
                                     onExportBluetoothLog = onExportBluetoothLog,
                                     onOpenImports = {
@@ -1365,9 +1421,12 @@ fun MainScreen(
                                 onReplacePhoneWithWatch = onReplacePhoneWithWatch,
                                 onClearPhoneLibrary = onClearPhoneLibrary,
                                 onClearWatchLibrary = onClearWatchLibrary,
+                                onOpenQrScanner = onOpenQrScanner,
                                 onOpenProfile = onOpenProfile,
                                 onOpenNotes = onOpenNotes,
                                 storageUsedBytes = storageUsedBytes,
+                                storageCleanableBytes = storageCleanableBytes,
+                                showStorageCleanupReminder = showStorageCleanupReminder,
                                 onOpenStorage = onOpenStorage,
                                 onExportBluetoothLog = onExportBluetoothLog,
                                 onOpenImports = {
@@ -1428,9 +1487,12 @@ fun MainScreen(
                                 onReplacePhoneWithWatch = onReplacePhoneWithWatch,
                                 onClearPhoneLibrary = onClearPhoneLibrary,
                                 onClearWatchLibrary = onClearWatchLibrary,
+                                onOpenQrScanner = onOpenQrScanner,
                                 onOpenProfile = onOpenProfile,
                                 onOpenNotes = onOpenNotes,
                                 storageUsedBytes = storageUsedBytes,
+                                storageCleanableBytes = storageCleanableBytes,
+                                showStorageCleanupReminder = showStorageCleanupReminder,
                                 onOpenStorage = onOpenStorage,
                                 onExportBluetoothLog = onExportBluetoothLog,
                                 onOpenImports = {
@@ -2136,6 +2198,7 @@ fun MainScreen(
         }
     }
     }
+    }
 
     channelSettingsSource?.let { source ->
         val canRefresh = !ImportedContentIds.isImportedContentUrl(source.url)
@@ -2242,6 +2305,10 @@ fun MainScreen(
             title = alert.title,
             message = alert.message,
             errorDetails = alert.errorDetails,
+            reportState = alert.reportState,
+            reportCode = alert.reportCode,
+            reportDetail = alert.reportDetail,
+            onUploadDiagnosticLogs = onUploadDiagnosticLogs,
             onDismiss = onDismissSupportAlert
         )
     }
@@ -2555,7 +2622,7 @@ private fun InlineArticleReaderPane(
     onOpenOriginal: (String) -> Unit,
     listState: LazyListState,
     contentReady: Boolean,
-    bodyError: String?,
+    bodyFailed: Boolean,
     onRetryBody: () -> Unit,
     contentNodesCache: MutableMap<ArticleContentNodesKey, ArticleContentNodesSnapshot>,
     positionAlreadyRestored: Boolean,
@@ -2565,12 +2632,10 @@ private fun InlineArticleReaderPane(
     showFullscreenControl: Boolean,
     onToggleFullscreen: () -> Unit
 ) {
-    if (bodyError != null) {
-        Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).statusBarsPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(bodyError)
-            TextButton(onClick = onRetryBody) { Text("重试") }
-            TextButton(onClick = onBack) { Text("返回") }
-        }
+    if (bodyFailed) {
+        ArticleReaderBodyUnavailable(
+            Modifier.background(MaterialTheme.colorScheme.background).statusBarsPadding(), onRetryBody, onBack
+        )
         return
     }
     val fullscreenControl = if (showFullscreenControl) onToggleFullscreen else null
@@ -2602,6 +2667,7 @@ private fun InlineArticleReaderPane(
         onBack = onBack,
         onOpenImportedArticle = onOpenImportedArticle,
         onOpenOriginal = onOpenOriginal,
+        onRetryBody = onRetryBody,
         embedded = true,
         embeddedFullscreen = fullscreen,
         onOpenFullscreen = fullscreenControl,
@@ -2624,6 +2690,7 @@ private fun MainTopBar(
     onRefreshAllRssSources: () -> Unit,
     onRefreshSelectedSource: () -> Unit,
     onOpenChannelSettings: () -> Unit,
+    onOpenQrScanner: () -> Unit,
     onOpenProfile: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -2637,31 +2704,55 @@ private fun MainTopBar(
     CenterAlignedTopAppBar(
         modifier = modifier,
         title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = title,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (page == MainPage.DASHBOARD) {
+            if (page == MainPage.DASHBOARD) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.pointerInput(context) {
+                        awaitEachGesture {
+                            awaitFirstDown()
+                            val released = withTimeoutOrNull(1000L) {
+                                waitForUpOrCancellation()
+                                true
+                            }
+                            if (released == null) {
+                                context.startActivity(Intent(context, FeatureDebugActivity::class.java))
+                            }
+                        }
+                    }
+                ) {
                     Text(
-                        text = " v${BuildConfig.VERSION_NAME}",
+                        text = title,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "v${BuildConfig.VERSION_NAME}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.testTag("topbar_version")
                     )
                 }
-                if (page == MainPage.CHANNEL && selectedChannel?.source != null) {
-                    IconButton(
-                        onClick = onOpenChannelSettings,
-                        modifier = Modifier.size(40.dp)
-                    ) {
-                        Icon(
-                            Icons.Outlined.Info,
-                            contentDescription = "频道设置",
-                            modifier = Modifier.size(20.dp)
-                        )
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = title,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (page == MainPage.CHANNEL && selectedChannel?.source != null) {
+                        IconButton(
+                            onClick = onOpenChannelSettings,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                Icons.Outlined.Info,
+                                contentDescription = "频道设置",
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -2684,6 +2775,15 @@ private fun MainTopBar(
         actions = {
             when (page) {
                 MainPage.DASHBOARD -> {
+                    IconButton(
+                        onClick = onOpenQrScanner,
+                        modifier = Modifier.testTag("topbar_qr_scanner")
+                    ) {
+                        Icon(
+                            TopBarScanIcon,
+                            contentDescription = "扫一扫"
+                        )
+                    }
                     IconButton(
                         onClick = onOpenProfile,
                         modifier = Modifier.testTag("topbar_profile")
@@ -2899,7 +2999,7 @@ private fun DashboardImportCard(onClick: () -> Unit) {
 }
 
 @Composable
-private fun DashboardPage(
+internal fun DashboardPage(
     uiState: MainUiState,
     articlesBySource: Map<String, List<PhoneArticleEntity>>,
     contentPadding: PaddingValues,
@@ -2910,9 +3010,13 @@ private fun DashboardPage(
     onReplacePhoneWithWatch: () -> Unit,
     onClearPhoneLibrary: () -> Unit,
     onClearWatchLibrary: () -> Unit,
+    onOpenQrScanner: () -> Unit = {},
     onOpenProfile: () -> Unit,
     onOpenNotes: () -> Unit,
     storageUsedBytes: Long,
+    storageCleanableBytes: Long = 0L,
+    showStorageCleanupReminder: Boolean = storageUsedBytes >= AppStorageManager.CLEANUP_REMINDER_BYTES &&
+        storageCleanableBytes >= AppStorageManager.CLEANUP_REMINDER_MIN_CLEANABLE_BYTES,
     onOpenStorage: () -> Unit,
     onExportBluetoothLog: () -> Unit,
     onOpenImports: () -> Unit,
@@ -2925,6 +3029,31 @@ private fun DashboardPage(
     modifier: Modifier = Modifier
 ) {
     val useDashboardTopBar = windowInfo.navigationType == AdaptiveNavigationType.Rail
+    var showSyncTaskDetails by remember { mutableStateOf(false) }
+    var showQuickStartGuide by remember { mutableStateOf(false) }
+    // 首个数据库结果到达前列表恒为空，此时不显示空库引导，避免闪现。
+    val hasNoContent = uiState.libraryLoaded &&
+        uiState.rssSources.isEmpty() &&
+        articlesBySource.values.all { it.isEmpty() } &&
+        uiState.importedContentArticles.isEmpty() &&
+        uiState.independentArticles.isEmpty()
+    if (showQuickStartGuide) {
+        QuickStartGuideDialog(onDismiss = { showQuickStartGuide = false })
+    }
+    if (showSyncTaskDetails) {
+        SyncTaskDetailsDialog(
+            transportLabel = uiState.syncTransportLabel,
+            progress = uiState.syncProgress,
+            phases = emptyList(),
+            message = uiState.syncStatusMessage,
+            error = uiState.syncStatusError,
+            isBusy = uiState.isBusy,
+            onRetry = onSyncLibrary,
+            onExportLog = onExportBluetoothLog,
+            onDismissMessage = onDismissMessage,
+            onDismiss = { showSyncTaskDetails = false }
+        )
+    }
     Column(modifier = modifier.fillMaxSize()) {
         if (useDashboardTopBar) {
             MainTopBar(
@@ -2936,6 +3065,7 @@ private fun DashboardPage(
                 onRefreshAllRssSources = {},
                 onRefreshSelectedSource = {},
                 onOpenChannelSettings = {},
+                onOpenQrScanner = onOpenQrScanner,
                 onOpenProfile = onOpenProfile,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -2955,10 +3085,19 @@ private fun DashboardPage(
                 ),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                if (storageUsedBytes >= AppStorageManager.CLEANUP_REMINDER_BYTES) {
+                if (hasNoContent) {
+                    item {
+                        HomeEmptyLibraryGuideCard(
+                            onImportFirstContent = onOpenImports,
+                            onViewQuickStart = { showQuickStartGuide = true }
+                        )
+                    }
+                }
+                if (showStorageCleanupReminder) {
                     item {
                         StorageCleanupReminderCard(
                             usedBytes = storageUsedBytes,
+                            cleanableBytes = storageCleanableBytes,
                             onOpenStorage = onOpenStorage
                         )
                     }
@@ -2986,7 +3125,8 @@ private fun DashboardPage(
                                     onClearPhoneLibrary = onClearPhoneLibrary,
                                     onClearWatchLibrary = onClearWatchLibrary,
                                     onExportBluetoothLog = onExportBluetoothLog,
-                                    onDismissMessage = onDismissMessage
+                                    onDismissMessage = onDismissMessage,
+                                    onOpenTaskDetails = { showSyncTaskDetails = true }
                                 )
                                 DashboardCloudSyncBanner()
                                 DashboardImportCard(onClick = onOpenImports)
@@ -3024,7 +3164,8 @@ private fun DashboardPage(
                             onClearPhoneLibrary = onClearPhoneLibrary,
                             onClearWatchLibrary = onClearWatchLibrary,
                             onExportBluetoothLog = onExportBluetoothLog,
-                            onDismissMessage = onDismissMessage
+                            onDismissMessage = onDismissMessage,
+                            onOpenTaskDetails = { showSyncTaskDetails = true }
                         )
                     }
                     item { DashboardCloudSyncBanner() }
@@ -3063,6 +3204,7 @@ private fun DashboardPage(
 @Composable
 private fun StorageCleanupReminderCard(
     usedBytes: Long,
+    cleanableBytes: Long = 0L,
     onOpenStorage: () -> Unit
 ) {
     ElevatedCard(
@@ -3087,7 +3229,11 @@ private fun StorageCleanupReminderCard(
                 }
             }
             Text(
-                "可以清理缓存和手表视频副本，原始照片与视频不会被删除。",
+                if (cleanableBytes > 0L) {
+                    "可清理缓存与手表视频副本 ${formatStorageBytes(cleanableBytes)}，原始照片与视频不会被删除。"
+                } else {
+                    "可以清理缓存和手表视频副本，原始照片与视频不会被删除。"
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onErrorContainer
             )
@@ -3198,7 +3344,55 @@ private fun TokenUsageCard(
 }
 
 @Composable
-private fun SyncStatusCard(
+private fun HomeEmptyLibraryGuideCard(
+    onImportFirstContent: () -> Unit,
+    onViewQuickStart: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    ElevatedCard(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("home_empty_guide")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null)
+            Text(
+                text = "还没有阅读内容",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "先导入网页、RSS 或 TXT／EPUB，再连接手表同步。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+            Button(
+                onClick = onImportFirstContent,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("home_empty_import")
+            ) {
+                Text("导入第一份内容")
+            }
+            TextButton(
+                onClick = onViewQuickStart,
+                modifier = Modifier.testTag("home_empty_quick_start")
+            ) {
+                Text("查看四步入门")
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SyncStatusCard(
     transportLabel: String,
     message: String?,
     error: String?,
@@ -3211,7 +3405,8 @@ private fun SyncStatusCard(
     onClearPhoneLibrary: () -> Unit,
     onClearWatchLibrary: () -> Unit,
     onExportBluetoothLog: () -> Unit,
-    onDismissMessage: () -> Unit
+    onDismissMessage: () -> Unit,
+    onOpenTaskDetails: () -> Unit = {}
 ) {
     var showForceSyncDialog by remember { mutableStateOf(false) }
     var destructiveAction by remember { mutableStateOf<DestructiveLibraryAction?>(null) }
@@ -3243,6 +3438,17 @@ private fun SyncStatusCard(
                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f)
                     )
                 }
+                IconButton(
+                    onClick = onOpenTaskDetails,
+                    modifier = Modifier.size(48.dp).testTag("dashboard_sync_details")
+                ) {
+                    Icon(
+                        Icons.Outlined.Info,
+                        contentDescription = "同步任务详情",
+                        modifier = Modifier.size(20.dp),
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                    )
+                }
             }
             if (syncProgress != null) {
                 Text(
@@ -3264,10 +3470,9 @@ private fun SyncStatusCard(
                 }
             }
             message?.takeIf { syncProgress == null && it.isNotBlank() }?.let {
+                // Book isolation notices include recovery steps that must remain readable.
                 Text(
                     text = it,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3608,7 +3813,11 @@ private fun SummaryTile(
 }
 
 private fun buildContentChannels(
-    uiState: MainUiState,
+    favorites: List<PhoneArticleEntity>,
+    watchLater: List<PhoneArticleEntity>,
+    independentArticles: List<PhoneArticleEntity>,
+    rssSources: List<PhoneRssSourceEntity>,
+    importedContentArticles: List<PhoneArticleEntity>,
     articlesBySource: Map<String, List<PhoneArticleEntity>>
 ): List<MainContentChannel> {
     val fixedChannels = listOf(
@@ -3616,8 +3825,8 @@ private fun buildContentChannels(
             key = CONTENT_CHANNEL_FAVORITES,
             title = "收藏",
             supportingText = "已保存的文章",
-            articleCount = uiState.favorites.size,
-            articles = uiState.favorites,
+            articleCount = favorites.size,
+            articles = favorites,
             icon = MainContentChannelIcon.FAVORITE,
             emptyTitle = "暂无收藏",
             emptyText = "在文章列表中标记后会显示在这里"
@@ -3626,35 +3835,36 @@ private fun buildContentChannels(
             key = CONTENT_CHANNEL_WATCH_LATER,
             title = "稍后再看",
             supportingText = "待阅读的文章",
-            articleCount = uiState.watchLater.size,
-            articles = uiState.watchLater,
+            articleCount = watchLater.size,
+            articles = watchLater,
             icon = MainContentChannelIcon.WATCH_LATER,
             emptyTitle = "暂无稍后再看",
             emptyText = "在文章列表中标记后会显示在这里"
         )
     )
-    val independentSortOrder = uiState.independentArticles.maxOfOrNull { article ->
+    val independentSortOrder = independentArticles.maxOfOrNull { article ->
         maxOf(article.independentSortOrder, article.independentChangedAt, article.importedAt)
     } ?: 0L
     val independentChannel = MainContentChannel(
         key = CONTENT_CHANNEL_INDEPENDENT,
         title = "独立文章",
         supportingText = "网页导入",
-        articleCount = uiState.independentArticles.size,
-        articles = uiState.independentArticles,
+        articleCount = independentArticles.size,
+        articles = independentArticles,
         icon = MainContentChannelIcon.ARTICLE,
         emptyTitle = "暂无独立文章",
         emptyText = "可在导入页添加网页文章",
-        canDrag = uiState.independentArticles.isNotEmpty(),
+        canDrag = independentArticles.isNotEmpty(),
         dragGroup = MainContentDragGroup.NORMAL,
         sortOrder = independentSortOrder
     )
-    val sourceChannels = uiState.rssSources.map { source ->
+    val sourceChannels = rssSources.map { source ->
         val isImportedTextSource = ImportedContentIds.isImportedTextSourceUrl(source.url)
-        val isImportedEpubSource = ImportedContentIds.isImportedEpubSourceUrl(source.url)
+        val isImportedEpubSource = ImportedContentIds.isImportedEpubSourceUrl(source.url) ||
+            source.url.startsWith("watchrss://book/")
         val isImportedSource = isImportedTextSource || isImportedEpubSource
         val articles = if (isImportedTextSource) {
-            uiState.importedContentArticles
+            importedContentArticles
         } else {
             articlesBySource[source.url].orEmpty()
         }
@@ -3688,7 +3898,7 @@ private fun buildContentChannels(
         channel.source?.url?.let(ImportedContentIds::isImportedTextSourceUrl) == true
     }
     val importedTextFallback = if (!hasImportedTextSource) {
-        val importedTextSortOrder = uiState.importedContentArticles.maxOfOrNull { article ->
+        val importedTextSortOrder = importedContentArticles.maxOfOrNull { article ->
             maxOf(article.updatedAt, article.importedAt)
         } ?: 0L
         listOf(
@@ -3696,13 +3906,13 @@ private fun buildContentChannels(
                 key = CONTENT_CHANNEL_IMPORTED_TEXT,
                 title = ImportedContentIds.ROOT_SOURCE_TITLE,
                 supportingText = "TXT 导入",
-                articleCount = uiState.importedContentArticles.size,
+                articleCount = importedContentArticles.size,
                 reorderSourceUrl = ImportedContentIds.ROOT_SOURCE_URL,
-                articles = uiState.importedContentArticles,
+                articles = importedContentArticles,
                 icon = MainContentChannelIcon.IMPORTED,
                 emptyTitle = "暂无导入内容",
                 emptyText = "TXT 文件导入后会显示在这里",
-                canDrag = uiState.importedContentArticles.isNotEmpty(),
+                canDrag = importedContentArticles.isNotEmpty(),
                 dragGroup = MainContentDragGroup.NORMAL,
                 sortOrder = importedTextSortOrder
             )
@@ -4465,6 +4675,8 @@ private fun MorphingMainScreenArticleRow(
                 modifier = Modifier.padding(lerpMainDp(14.dp, 16.dp, paneProgress)),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val offlineUi = LocalOfflineDownloadUi.current
+                val offlineState = offlineUi.states[OfflineItemKey.article(article.articleId)]
                 Row(verticalAlignment = Alignment.Top) {
                     Text(
                         text = article.title.ifBlank { article.url },
@@ -4474,6 +4686,10 @@ private fun MorphingMainScreenArticleRow(
                         maxLines = ARTICLE_CARD_TITLE_LINES,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
+                    )
+                    OfflineDownloadButton(
+                        state = offlineState,
+                        onDownloadClick = { offlineUi.onDownloadArticleOffline(article.articleId) }
                     )
                     Box(
                         modifier = Modifier
@@ -4733,18 +4949,27 @@ private fun MainScreenArticleListRow(
         colors = cardColors,
         shape = MaterialTheme.shapes.medium
     ) {
+        val offlineUi = LocalOfflineDownloadUi.current
+        val offlineState = offlineUi.states[OfflineItemKey.article(article.articleId)]
         Column(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = article.title.ifBlank { article.url },
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                minLines = ARTICLE_CARD_TITLE_LINES,
-                maxLines = ARTICLE_CARD_TITLE_LINES,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(verticalAlignment = Alignment.Top) {
+                Text(
+                    text = article.title.ifBlank { article.url },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    minLines = ARTICLE_CARD_TITLE_LINES,
+                    maxLines = ARTICLE_CARD_TITLE_LINES,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                OfflineDownloadButton(
+                    state = offlineState,
+                    onDownloadClick = { offlineUi.onDownloadArticleOffline(article.articleId) }
+                )
+            }
             val sourceLabel = article.rssSourceTitle?.takeIf { it.isNotBlank() } ?: article.siteName
             if (sourceLabel.isNotBlank()) {
                 Text(
@@ -4997,19 +5222,71 @@ private fun ChannelPage(
                 onRefresh = onRefreshSource,
                 modifier = Modifier.fillMaxSize(),
             ) {
+                val offlineUi = LocalOfflineDownloadUi.current
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = mainContentPadding(contentPadding, windowInfo),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     if (channel == null || channel.articles.isEmpty()) {
-                        item {
-                            EmptyStateCard(
-                                icon = { MainContentChannelLeadingIcon(channel?.icon ?: MainContentChannelIcon.ARTICLE) },
-                                title = channel?.emptyTitle ?: "暂无文章",
-                                text = channel?.emptyText ?: "频道不存在",
-                                modifier = Modifier.testTag("channel_empty")
-                            )
+                        val channelSourceUrl = channel?.source?.url
+                        val channelOfflineState = channelSourceUrl?.let { offlineUi.states[OfflineItemKey.source(it)] }
+                        if (channelSourceUrl != null && channelOfflineState != null) {
+                            item {
+                                ElevatedCard(
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(16.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Text(
+                                                text = when (channelOfflineState) {
+                                                    OfflineDownloadState.CloudOnly -> "内容仅在云端"
+                                                    OfflineDownloadState.Queued -> "等待离线下载"
+                                                    is OfflineDownloadState.Downloading ->
+                                                        "正在离线下载 ${(channelOfflineState.progress.coerceIn(0f, 1f) * 100).toInt()}%"
+                                                    is OfflineDownloadState.Uploading -> {
+                                                        val percent = (channelOfflineState.progress.coerceIn(0f, 1f) * 100).toInt()
+                                                        if (percent > 0) "正在上传到云端 $percent%" else "正在上传到云端"
+                                                    }
+                                                },
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = if (channelOfflineState is OfflineDownloadState.Uploading) {
+                                                    "正在上传全部章节到云端"
+                                                } else {
+                                                    "点击右侧图标下载全部章节到本地离线阅读"
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        OfflineDownloadButton(
+                                            state = channelOfflineState,
+                                            onDownloadClick = { offlineUi.onDownloadSourceOffline(channelSourceUrl) }
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            item {
+                                EmptyStateCard(
+                                    icon = { MainContentChannelLeadingIcon(channel?.icon ?: MainContentChannelIcon.ARTICLE) },
+                                    title = channel?.emptyTitle ?: "暂无文章",
+                                    text = channel?.emptyText ?: "频道不存在",
+                                    modifier = Modifier.testTag("channel_empty")
+                                )
+                            }
                         }
                     } else {
                         items(channel.articles, key = { it.articleId }) { article ->
@@ -5040,9 +5317,16 @@ private fun buildRecentImportEntries(
             val sourceUrl = channel.source?.url ?: return@filter false
             sourceUrl == ImportedContentIds.ROOT_SOURCE_URL ||
                 ImportedContentIds.isImportedEpubSourceUrl(sourceUrl) ||
+                sourceUrl.startsWith("watchrss://book/") ||
                 !ImportedContentIds.isImportedContentUrl(sourceUrl)
         }
-        .filter { channel -> channel.articleCount > 0 || channel.source?.url?.let { !ImportedContentIds.isImportedContentUrl(it) } == true }
+        .filter { channel ->
+            val url = channel.source?.url
+            channel.articleCount > 0 ||
+                (url != null && (ImportedContentIds.isImportedEpubSourceUrl(url) ||
+                    url.startsWith("watchrss://book/") ||
+                    !ImportedContentIds.isImportedContentUrl(url)))
+        }
         .map { channel ->
             RecentImportEntry.Channel(
                 channel = channel,
@@ -5360,6 +5644,10 @@ private fun MainContentChannelRow(
         defaultCardColors
     }
 
+    val offlineUi = LocalOfflineDownloadUi.current
+    val sourceUrl = channel.source?.url
+    val offlineState = sourceUrl?.let { offlineUi.states[OfflineItemKey.source(it)] }
+
     ElevatedCard(
         onClick = onClick,
         modifier = modifier
@@ -5390,6 +5678,16 @@ private fun MainContentChannelRow(
             },
             leadingContent = {
                 MainContentChannelLeadingIcon(channel.icon)
+            },
+            trailingContent = if (sourceUrl != null && offlineState != null) {
+                {
+                    OfflineDownloadButton(
+                        state = offlineState,
+                        onDownloadClick = { offlineUi.onDownloadSourceOffline(sourceUrl) }
+                    )
+                }
+            } else {
+                null
             }
         )
     }
@@ -5483,7 +5781,13 @@ private fun MainScreenSourceRow(
                     MainContentChannelLeadingIcon(icon)
                 },
                 trailingContent = {
+                    val offlineUi = LocalOfflineDownloadUi.current
+                    val offlineState = offlineUi.states[OfflineItemKey.source(source.url)]
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        OfflineDownloadButton(
+                            state = offlineState,
+                            onDownloadClick = { offlineUi.onDownloadSourceOffline(source.url) }
+                        )
                         IconButton(
                             onClick = { menuExpanded = true },
                             modifier = Modifier.testTag("source_menu")
@@ -5560,6 +5864,8 @@ private fun MainScreenArticleRow(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val offlineUi = LocalOfflineDownloadUi.current
+                val offlineState = offlineUi.states[OfflineItemKey.article(article.articleId)]
                 Row(verticalAlignment = Alignment.Top) {
                     Text(
                         text = article.title.ifBlank { article.url },
@@ -5569,6 +5875,10 @@ private fun MainScreenArticleRow(
                         maxLines = ARTICLE_CARD_TITLE_LINES,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
+                    )
+                    OfflineDownloadButton(
+                        state = offlineState,
+                        onDownloadClick = { offlineUi.onDownloadArticleOffline(article.articleId) }
                     )
                     if (mainScreenCanDeleteArticle) {
                         Box {

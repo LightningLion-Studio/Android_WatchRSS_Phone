@@ -1,8 +1,11 @@
 package com.lightningstudio.watchrss.phone
 
 import android.graphics.BitmapFactory
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -72,11 +76,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -92,14 +99,17 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontSynthesis
@@ -113,8 +123,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.rememberAsyncImagePainter
+import com.lightningstudio.watchrss.phone.connection.bluetooth.NoteSyncPayload
 import com.lightningstudio.watchrss.phone.data.note.NoteAssetStore
 import com.lightningstudio.watchrss.phone.data.note.NoteEntity
+import com.lightningstudio.watchrss.phone.data.note.NoteEditorStorage
 import com.lightningstudio.watchrss.phone.data.note.NoteRepository
 import com.lightningstudio.watchrss.phone.ui.reader.LocalReaderPresetRuntime
 import com.lightningstudio.watchrss.phone.ui.reader.ReaderBackgroundSurface
@@ -124,12 +136,14 @@ import com.mohamedrejeb.richeditor.model.RichTextState
 import com.mohamedrejeb.richeditor.model.ImageData
 import com.mohamedrejeb.richeditor.model.ImageLoader
 import com.mohamedrejeb.richeditor.model.LocalImageLoader
-import com.mohamedrejeb.richeditor.model.rememberRichTextState
 import com.mohamedrejeb.richeditor.ui.BasicRichTextEditor
 import com.mohamedrejeb.richeditor.ui.BasicRichText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Base64
@@ -141,6 +155,71 @@ private val Heading2Style = SpanStyle(fontSize = 1.5.em, fontWeight = FontWeight
 private val Heading3Style = SpanStyle(fontSize = 1.17.em, fontWeight = FontWeight.Bold)
 private val HeadingStyles = listOf(Heading1Style, Heading2Style, Heading3Style)
 
+internal suspend fun resolveNoteEditorMarkdown(
+    note: NoteEntity,
+    repository: NoteRepository
+): String? {
+    val looksUnhydrated = note.markdown.isEmpty() && (
+        note.plainText.isNotEmpty() || NoteSyncPayload.isUnhydratedPlaceholder(note)
+    )
+    if (!looksUnhydrated) return note.markdown
+    val hydrated = repository.note(note.noteId) ?: return null
+    val stillUnhydrated = hydrated.markdown.isEmpty() && (
+        hydrated.plainText.isNotEmpty() || NoteSyncPayload.isUnhydratedPlaceholder(hydrated)
+    )
+    return if (stillUnhydrated) null else hydrated.markdown
+}
+
+internal fun computeCursorScrollTarget(
+    cursorTopPx: Float,
+    cursorBottomPx: Float,
+    currentScrollPx: Int,
+    viewportHeightPx: Int,
+    maxScrollPx: Int,
+    verticalPaddingPx: Float = 0f
+): Int? {
+    if (viewportHeightPx <= 0 || maxScrollPx <= 0) return null
+    val safePadding = verticalPaddingPx.coerceIn(0f, viewportHeightPx / 3f)
+    val visibleTop = currentScrollPx.toFloat() + safePadding
+    val visibleBottom = (currentScrollPx + viewportHeightPx).toFloat() - safePadding
+    val desiredScroll = when {
+        cursorBottomPx > visibleBottom -> (cursorBottomPx - viewportHeightPx + safePadding).roundToInt()
+        cursorTopPx < visibleTop -> (cursorTopPx - safePadding).roundToInt()
+        else -> return null
+    }
+    val clamped = desiredScroll.coerceIn(0, maxScrollPx)
+    return clamped.takeIf { it != currentScrollPx }
+}
+
+// rc10 can consume a tap on scrolled, wrapped text without moving its caret.
+// Observe the release after the native field, before IME resize scrolls to the old caret.
+internal fun Modifier.onUnmovedRichTap(
+    editor: RichTextState,
+    canRecover: () -> Boolean,
+    onTap: (Offset) -> Unit
+): Modifier = pointerInput(editor) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        val previous = editor.selection
+        if (!previous.collapsed || !canRecover() || editor.composition != null ||
+            currentEvent.changes.size != 1
+        ) return@awaitEachGesture
+        while (true) {
+            val change = awaitPointerEvent(PointerEventPass.Final).changes.singleOrNull()
+                ?: return@awaitEachGesture
+            if (change.id != down.id ||
+                change.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis ||
+                (change.position - down.position).getDistance() > viewConfiguration.touchSlop ||
+                editor.selection != previous || editor.composition != null || !canRecover()
+            ) return@awaitEachGesture
+            if (!change.pressed) {
+                if (change.previousPressed && change.isConsumed) onTap(change.position)
+                return@awaitEachGesture
+            }
+        }
+    }
+}
+
 @Composable
 internal fun NoteEditor(
     note: NoteEntity?,
@@ -148,21 +227,32 @@ internal fun NoteEditor(
     onSaved: () -> Unit,
     scope: CoroutineScope,
     syncCloud: suspend () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    editorScrollState: ScrollState = rememberScrollState()
 ) {
+    // Wait for the local preference before mounting either editor mode.
+    var loadedDraft by remember(repository, note?.noteId) {
+        mutableStateOf(if (note == null) NoteEditorDraft("") else null)
+    }
+    var previewMarkup by remember(note?.noteId) { mutableStateOf(note?.markdown.orEmpty()) }
+    LaunchedEffect(repository, note?.noteId) {
+        if (note != null) {
+            val resolvedMarkdown = resolveNoteEditorMarkdown(note, repository) ?: return@LaunchedEffect
+            previewMarkup = resolvedMarkdown
+            loadedDraft = NoteEditorDraft(resolvedMarkdown, repository.editorSourceMode(note.noteId))
+        }
+    }
+    val draft = loadedDraft ?: return
     var title by remember(note?.noteId) { mutableStateOf(note?.title.orEmpty()) }
     var keepOriginal by remember(note?.noteId) { mutableStateOf(false) }
     var linkDialogVisible by remember { mutableStateOf(false) }
     var tableDialogVisible by remember { mutableStateOf(false) }
-    var previewMarkup by remember(note?.noteId) { mutableStateOf(note?.markdown.orEmpty()) }
-    var previewMode by remember(note?.noteId) {
-        mutableStateOf(note?.markdown?.shouldOpenInNotePreview() == true)
-    }
+    var previewMode by remember(note?.noteId) { mutableStateOf(false) }
     var focusEditorAfterPreview by remember(note?.noteId) { mutableStateOf(false) }
     var viewerImage by remember(note?.noteId) { mutableStateOf<NotePreviewBlock.Image?>(null) }
     val editorNoteId = remember(note?.noteId) { note?.noteId ?: UUID.randomUUID().toString() }
-    val editor = rememberRichTextState()
-    val editorScrollState = rememberScrollState()
+    val editor = draft.editor
+    var sourceValue by remember(draft) { mutableStateOf(TextFieldValue(draft.sourceText)) }
     val editorFocusRequester = remember { FocusRequester() }
     var editorFocused by remember(note?.noteId) { mutableStateOf(false) }
     var editorTextLayout by remember(note?.noteId) {
@@ -179,14 +269,35 @@ internal fun NoteEditor(
     val configuration = LocalConfiguration.current
     val density = LocalDensity.current
     val imageStore = remember(context) { NoteAssetStore(context) }
-    val imageLoader = remember(context) { NoteImageLoader(context.filesDir) }
+    val imageLoader = remember(context) { NoteImageLoader(context) }
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) scope.launch {
-            val asset = imageStore.importImage(editorNoteId, uri, keepOriginal)
-            val registeredAsset = repository.registerAsset(asset.entity)
-            asset.additionalAssets.forEach { repository.registerAsset(it) }
-            if (registeredAsset.storageKey != asset.entity.storageKey) {
-                imageStore.discardImportedAsset(asset.entity.storageKey)
+            val asset = imageStore.importImageResult(editorNoteId, uri, keepOriginal).getOrElse { error ->
+                Toast.makeText(
+                    context,
+                    "插入图片失败：${error.message ?: "无法读取图片"}",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@launch
+            }
+            val registeredAsset = try {
+                withContext(Dispatchers.IO) {
+                    val registered = repository.registerAsset(asset.entity)
+                    asset.additionalAssets.forEach { repository.registerAsset(it) }
+                    if (registered.storageKey != asset.entity.storageKey) {
+                        imageStore.discardImportedAsset(asset.entity.storageKey)
+                    }
+                    registered
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                Toast.makeText(
+                    context,
+                    "插入图片失败：${error.message ?: "无法保存图片"}",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@launch
             }
             val (imageWidthSp, imageHeightSp) = fitNoteImageDisplaySize(
                 pixelWidth = asset.pixelWidth,
@@ -203,21 +314,24 @@ internal fun NoteEditor(
                 imageWidthSp,
                 imageHeightSp
             )
-            previewMarkup = editor.toNoteStorageMarkup()
+            draft.markBodyEdited()
             focusManager.clearFocus()
             keyboardController?.hide()
-            previewMode = true
         }
     }
 
     LaunchedEffect(editor, note?.noteId) {
-        val markup = note?.markdown.orEmpty()
-        val editorMarkup = markup.toNoteEditorMarkup()
-        if (markup.isNoteRichHtmlMarkup()) editor.setHtml(editorMarkup) else editor.setMarkdown(editorMarkup)
+        if (draft.sourceMode) return@LaunchedEffect
         editor.selection = TextRange.Zero
         var previousText = editor.annotatedString.text
-        snapshotFlow { editor.annotatedString.text to editor.selection }
-            .collectLatest { (currentText, selection) ->
+        var previousLogicalText = editor.toText()
+        var previousFocus = editorFocused
+        snapshotFlow { Triple(editor.annotatedString to editor.toText(), editor.selection, editor.composition) to editorFocused }
+            .collectLatest { (snapshot, focused) ->
+                val (content, selection) = snapshot
+                val (projection, logicalText) = content
+                val currentText = projection.text
+                if (logicalText != previousLogicalText) draft.markBodyEdited()
                 if (
                     shouldExitHeadingAfterEdit(
                         previousText = previousText,
@@ -229,6 +343,14 @@ internal fun NoteEditor(
                     HeadingStyles.forEach(editor::removeSpanStyle)
                 }
                 previousText = currentText
+                previousLogicalText = logicalText
+                // rc10 can refresh its selected-background mask after the focus callback.
+                // Observe the annotations too, and keep the unfocused projection canonical.
+                // While typing, only a focus transition refreshes this cache.
+                if (!focused || focused != previousFocus) {
+                    NoteVisualDocument.focusProjection(editor, focused)
+                }
+                previousFocus = focused
             }
     }
     LaunchedEffect(previewMode, focusEditorAfterPreview) {
@@ -255,7 +377,9 @@ internal fun NoteEditor(
     }
     val editorShape = RoundedCornerShape(20.dp)
     Column(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         OutlinedTextField(
@@ -278,25 +402,29 @@ internal fun NoteEditor(
                 modifier = Modifier.fillMaxWidth()
             )
         } else {
-            NoteFormattingToolbar(
-                editor = editor,
-                readerTextColor = bodyTextStyle.color,
-                onRestoreEditorFocus = restoreEditorFocus,
-                onPreview = {
-                    previewMarkup = editor.toNoteStorageMarkup()
-                    focusManager.clearFocus()
-                    keyboardController?.hide()
-                    previewMode = true
-                },
-                onEditLink = { linkDialogVisible = true },
-                onInsertTable = { tableDialogVisible = true },
-                onInsertImage = { imagePicker.launch("image/*") },
-                modifier = Modifier.fillMaxWidth()
-            )
+            CompositionLocalProvider(LocalNoteFormattingEnabled provides !draft.sourceMode) {
+                NoteFormattingToolbar(
+                    editor = editor,
+                    onBodyEdited = draft::markBodyEdited,
+                    readerTextColor = bodyTextStyle.color,
+                    onRestoreEditorFocus = restoreEditorFocus,
+                    onPreview = {
+                        previewMarkup = draft.previewMarkup()
+                        focusManager.clearFocus()
+                        keyboardController?.hide()
+                        previewMode = true
+                    },
+                    onEditLink = { linkDialogVisible = true },
+                    onInsertTable = { tableDialogVisible = true },
+                    onInsertImage = { imagePicker.launch("image/*") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
         }
 
         ReaderBackgroundSurface(
             modifier = Modifier
+                .testTag("note_editor_body")
                 .weight(1f)
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp)
@@ -322,10 +450,56 @@ internal fun NoteEditor(
                             onImageClick = { viewerImage = it },
                             modifier = Modifier.fillMaxSize()
                         )
+                    } else if (draft.sourceMode) {
+                        BasicTextField(
+                            value = sourceValue,
+                            onValueChange = {
+                                sourceValue = it
+                                draft.editSource(it.text)
+                            },
+                            textStyle = editorTextStyle,
+                            modifier = Modifier
+                                .testTag("note_body_input")
+                                .fillMaxSize()
+                                .verticalScroll(editorScrollState)
+                                .focusRequester(editorFocusRequester)
+                                .padding(horizontal = 20.dp, vertical = 16.dp)
+                        )
                     } else {
                         val editorContentPadding = 20.dp
+                        val editorVerticalPadding = 16.dp
                         val editorContentPaddingPx = with(density) {
                             editorContentPadding.toPx()
+                        }
+                        val editorVerticalPaddingPx = with(density) {
+                            editorVerticalPadding.toPx()
+                        }
+                        val viewportHeightPx = with(density) {
+                            editorViewportHeight.roundToPx()
+                        }
+                        LaunchedEffect(
+                            editorFocused,
+                            editor.selection,
+                            editor.annotatedString.length,
+                            editorTextLayout,
+                            editorViewportHeight,
+                            editorScrollState.maxValue
+                        ) {
+                            if (!editorFocused) return@LaunchedEffect
+                            val layout = editorTextLayout ?: return@LaunchedEffect
+                            val cursorOffset = editor.selection.end.coerceIn(0, layout.layoutInput.text.length)
+                            val cursorRect = layout.getCursorRect(cursorOffset)
+                            val targetScroll = computeCursorScrollTarget(
+                                cursorTopPx = cursorRect.top + editorVerticalPaddingPx,
+                                cursorBottomPx = cursorRect.bottom + editorVerticalPaddingPx,
+                                currentScrollPx = editorScrollState.value,
+                                viewportHeightPx = viewportHeightPx,
+                                maxScrollPx = editorScrollState.maxValue,
+                                verticalPaddingPx = editorVerticalPaddingPx
+                            )
+                            if (targetScroll != null) {
+                                editorScrollState.scrollTo(targetScroll)
+                            }
                         }
                         Column(
                             modifier = Modifier
@@ -342,7 +516,10 @@ internal fun NoteEditor(
                                         text = "开始记录…",
                                         style = editorTextStyle,
                                         color = bodyTextStyle.color.copy(alpha = 0.52f),
-                                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp)
+                                        modifier = Modifier.padding(
+                                            horizontal = editorContentPadding,
+                                            vertical = editorVerticalPadding
+                                        )
                                     )
                                 }
                                 CompositionLocalProvider(LocalImageLoader provides imageLoader) {
@@ -350,14 +527,31 @@ internal fun NoteEditor(
                                         state = editor,
                                         textStyle = editorTextStyle,
                                         modifier = Modifier
+                                            .testTag("note_body_input")
                                             .fillMaxWidth()
                                             .heightIn(min = editorViewportHeight)
                                             .focusRequester(editorFocusRequester)
                                             .onFocusChanged { editorFocused = it.isFocused }
                                             .padding(
                                                 horizontal = editorContentPadding,
-                                                vertical = 16.dp
-                                            ),
+                                                vertical = editorVerticalPadding
+                                            )
+                                            .onUnmovedRichTap(
+                                                editor = editor,
+                                                canRecover = { editorFocused && !editorScrollState.isScrollInProgress }
+                                            ) { position ->
+                                                val layout = editorTextLayout ?: return@onUnmovedRichTap
+                                                // rc10 uses identity offset mapping. This modifier is inside
+                                                // the padding and scroll container, in the text's local space.
+                                                if (layout.layoutInput.text.text != editor.annotatedString.text) {
+                                                    return@onUnmovedRichTap
+                                                }
+                                                val offset = layout.getOffsetForPosition(position)
+                                                if (offset != editor.selection.start) {
+                                                    editor.selection = TextRange(offset)
+                                                    keyboardController?.show()
+                                                }
+                                            },
                                         onTextLayout = { editorTextLayout = it }
                                     )
                                 }
@@ -384,9 +578,8 @@ internal fun NoteEditor(
                                                             val textPosition = Offset(
                                                                 x = (up.position.x - editorContentPaddingPx)
                                                                     .coerceAtLeast(0f),
-                                                                y = (up.position.y - with(density) {
-                                                                    16.dp.toPx()
-                                                                }).coerceAtLeast(0f)
+                                                                y = (up.position.y - editorVerticalPaddingPx)
+                                                                    .coerceAtLeast(0f)
                                                             )
                                                             editor.selection = TextRange(
                                                                 layout.getOffsetForPosition(textPosition)
@@ -423,17 +616,13 @@ internal fun NoteEditor(
             Button(
                 onClick = {
                     scope.launch {
-                        val editorMarkup = editor.toNoteStorageMarkup()
                         repository.save(
                             editorNoteId,
                             title,
-                            selectNoteStorageMarkup(
-                                previewMode = previewMode,
-                                previewMarkup = previewMarkup,
-                                editorMarkup = editorMarkup
-                            ),
+                            draft.storageMarkup(),
                             note?.folderId,
-                            note?.pinned ?: false
+                            note?.pinned ?: false,
+                            editorSourceMode = draft.sourceMode
                         )
                         // The encrypted cloud service remains the authority for account checks.
                         runCatching { syncCloud() }
@@ -451,6 +640,7 @@ internal fun NoteEditor(
     if (linkDialogVisible) {
         LinkEditorDialog(
             editor = editor,
+            onBodyEdited = draft::markBodyEdited,
             onDismiss = {
                 linkDialogVisible = false
                 restoreEditorFocus()
@@ -461,11 +651,10 @@ internal fun NoteEditor(
         TableInsertDialog(
             onConfirm = { rows, columns ->
                 editor.addTextAfterSelection(markdownTable(rows, columns))
-                previewMarkup = editor.toNoteStorageMarkup()
+                draft.markBodyEdited()
                 tableDialogVisible = false
                 focusManager.clearFocus()
                 keyboardController?.hide()
-                previewMode = true
             },
             onDismiss = {
                 tableDialogVisible = false
@@ -486,6 +675,7 @@ internal fun NoteEditor(
 private fun NoteFormattingToolbar(
     editor: RichTextState,
     readerTextColor: Color,
+    onBodyEdited: () -> Unit,
     onRestoreEditorFocus: () -> Unit,
     onPreview: () -> Unit,
     onEditLink: () -> Unit,
@@ -500,6 +690,7 @@ private fun NoteFormattingToolbar(
         ?: TextAlign.Justify
     val applyAndRestoreFocus: (() -> Unit) -> Unit = { action ->
         action()
+        onBodyEdited()
         onRestoreEditorFocus()
     }
 
@@ -509,12 +700,13 @@ private fun NoteFormattingToolbar(
         tonalElevation = 2.dp
     ) {
         LazyRow(
+            modifier = Modifier.testTag("note_formatting_toolbar"),
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             item {
-                EditorToolButton(label = "预览", onClick = onPreview) {
+                EditorToolButton(label = "预览", enabled = true, onClick = onPreview) {
                     Icon(Icons.Default.Visibility, contentDescription = null)
                 }
             }
@@ -596,7 +788,7 @@ private fun NoteFormattingToolbar(
                 TextColorToolButton(
                     editor = editor,
                     readerTextColor = readerTextColor,
-                    onApplied = onRestoreEditorFocus
+                    onApplied = { onBodyEdited(); onRestoreEditorFocus() }
                 )
             }
             item {
@@ -712,13 +904,26 @@ private fun NotePreviewToolbar(
     }
 }
 
-private class NoteImageLoader(private val filesDir: File) : ImageLoader {
+@Composable
+private fun currentNoteAsset(context: android.content.Context, path: String): File? {
+    val key = path.removePrefix("assets/").takeIf {
+        path.startsWith("assets/") && com.lightningstudio.watchrss.phone.data.note.NoteAssetFiles.isSafe(it)
+    } ?: return null
+    val publication = com.lightningstudio.watchrss.phone.data.note.NoteAssetFiles.publication.collectAsState()
+    val file = produceState<File?>(null, context, key, publication.value) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val app = context.applicationContext as? PhoneCompanionApplication
+            if (app != null) app.container.noteAssetFile(key)
+            else com.lightningstudio.watchrss.phone.data.note.NoteAssetFiles.legacy(context.filesDir, key)
+        }
+    }
+    return file.value
+}
+
+private class NoteImageLoader(private val context: android.content.Context) : ImageLoader {
     @Composable
     override fun load(model: Any): ImageData {
-        val resolved = (model as? String)
-            ?.takeIf { it.startsWith("assets/") }
-            ?.let { File(filesDir, "notes/$it") }
-            ?: model
+        val resolved = (model as? String)?.let { currentNoteAsset(context, it) } ?: model
         return ImageData(
             painter = rememberAsyncImagePainter(resolved),
             contentDescription = null
@@ -785,6 +990,23 @@ private const val NoteEditorImageUrlPrefix = "watchrss-note-image:"
 
 private fun String.escapeMarkdownLabel(): String = replace("\\", "\\\\").replace("]", "\\]")
 
+private fun String.unescapeMarkdownLabel(): String {
+    val result = StringBuilder(length)
+    var index = 0
+    while (index < length) {
+        val current = this[index]
+        val next = getOrNull(index + 1)
+        if (current == '\\' && next != null && (next == '\\' || next == '[' || next == ']')) {
+            result.append(next)
+            index += 2
+        } else {
+            result.append(current)
+            index++
+        }
+    }
+    return result.toString()
+}
+
 private fun String.toNoteEditorImagePayload(): NoteEditorImagePayload? {
     if (!startsWith(NoteEditorImageUrlPrefix)) return null
     val encoded = removePrefix(NoteEditorImageUrlPrefix)
@@ -805,10 +1027,10 @@ private val NoteEditorHtmlLinkRegex = Regex(
     """(?is)<a\b[^>]*\bhref=[\"'](watchrss-note-image:[^\"']+)[\"'][^>]*>.*?</a>"""
 )
 private val NoteEditorMarkdownLinkRegex = Regex(
-    """\[[^]]*]\((watchrss-note-image:[^)\s]+)\)"""
+    """\[(?:\\.|[^\]])*\]\((watchrss-note-image:[^)\s]+)\)"""
 )
 private val NoteMarkdownImageRegex = Regex(
-    """!\[([^]]*)]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)"""
+    """!\[((?:\\.|[^\]])*)\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)"""
 )
 
 internal fun String.toNoteEditorMarkup(): String {
@@ -821,7 +1043,7 @@ internal fun String.toNoteEditorMarkup(): String {
         if (!path.startsWith("assets/")) return@replace match.value
         val payload = NoteEditorImagePayload(
             path = path,
-            description = match.groupValues[1],
+            description = match.groupValues[1].unescapeMarkdownLabel(),
             widthSp = 320,
             heightSp = 240
         )
@@ -838,7 +1060,7 @@ private fun String.preserveNoteEditorRepeatedSpaces(): String =
 private fun String.restoreNoteEditorRepeatedSpaces(): String =
     replace(NOTE_EDITOR_PRESERVED_SPACE, ' ')
 
-private fun String.restoreNoteImagePlaceholders(): String {
+internal fun String.restoreNoteImagePlaceholders(): String {
     val htmlConverted = NoteEditorHtmlLinkRegex.replace(this) { match ->
         match.groupValues[1].toNoteEditorImagePayload()?.toHtmlImage() ?: match.value
     }
@@ -974,18 +1196,14 @@ internal enum class NoteTableAlignment { Start, Center, End }
 internal fun String.containsMarkdownTable(): Boolean =
     !isNoteRichHtmlMarkup() && parseNotePreviewBlocks(this).any { it is NotePreviewBlock.Table }
 
-internal fun String.shouldOpenInNotePreview(): Boolean =
-    parseNotePreviewBlocks(this).any {
-        it is NotePreviewBlock.Image || it is NotePreviewBlock.Table
-    }
-
 /**
  * Splits portable Markdown into rich-text runs and independently scrollable tables. Besides GFM
  * pipe tables, pasted TSV blocks are accepted so tabular text does not collapse into one line.
  */
 internal fun parseNotePreviewBlocks(markup: String): List<NotePreviewBlock> {
-    if (markup.isNoteRichHtmlMarkup()) return parseHtmlNotePreviewBlocks(markup)
-    return parseMarkdownImagePreviewBlocks(markup)
+    val content = NoteEditorStorage.sourceText(markup) ?: markup
+    if (content.isNoteRichHtmlMarkup()) return parseHtmlNotePreviewBlocks(content)
+    return parseMarkdownImagePreviewBlocks(content)
 }
 
 private fun parseHtmlNotePreviewBlocks(markup: String): List<NotePreviewBlock> {
@@ -1233,7 +1451,7 @@ private fun markdownFenceMarker(line: String): MarkdownFence? {
 @Composable
 internal fun ReadOnlyMarkdown(markup: String, modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    val imageLoader = remember(context) { NoteImageLoader(context.filesDir) }
+    val imageLoader = remember(context) { NoteImageLoader(context) }
     var viewerImage by remember { mutableStateOf<NotePreviewBlock.Image?>(null) }
     NoteMarkdownPreview(
         markup = markup,
@@ -1342,13 +1560,12 @@ private fun NoteImagePreviewBlock(
         return
     }
     val context = LocalContext.current
-    val aspectRatio = remember(image.path, image.widthSp, image.heightSp) {
+    val file = currentNoteAsset(context, image.path)
+    val aspectRatio = remember(file, image.widthSp, image.heightSp) {
         noteImageAspectRatio(
             storedWidth = image.widthSp,
             storedHeight = image.heightSp,
-            file = image.path
-                .takeIf { it.startsWith("assets/") }
-                ?.let { File(context.filesDir, "notes/$it") }
+            file = file
         )
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1582,15 +1799,19 @@ private fun HeadingToolButton(
     }
 }
 
+private val LocalNoteFormattingEnabled = staticCompositionLocalOf { true }
+
 @Composable
 private fun EditorToolButton(
     label: String,
     selected: Boolean = false,
+    enabled: Boolean = LocalNoteFormattingEnabled.current,
     onClick: () -> Unit,
     content: @Composable () -> Unit
 ) {
     IconToggleButton(
         checked = selected,
+        enabled = enabled,
         onCheckedChange = { onClick() },
         modifier = Modifier
             .size(42.dp)
@@ -1709,8 +1930,13 @@ private fun ColorMenuItem(option: NoteTextColor, selected: Boolean, onClick: () 
     Row(
         modifier = Modifier
             .width(148.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
+            .clickable(
+                onClickLabel = "设置文字颜色：${option.label}",
+                role = Role.Button,
+                onClick = onClick
+            )
             .padding(horizontal = 8.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1813,7 +2039,11 @@ private fun CustomColorDialog(
 }
 
 @Composable
-private fun LinkEditorDialog(editor: RichTextState, onDismiss: () -> Unit) {
+private fun LinkEditorDialog(
+    editor: RichTextState,
+    onBodyEdited: () -> Unit,
+    onDismiss: () -> Unit
+) {
     var text by remember { mutableStateOf(editor.selectedLinkText.orEmpty()) }
     var url by remember { mutableStateOf(editor.selectedLinkUrl.orEmpty()) }
     val editingExistingLink = editor.isLink
@@ -1854,6 +2084,7 @@ private fun LinkEditorDialog(editor: RichTextState, onDismiss: () -> Unit) {
                         !editor.selectedLinkText.isNullOrBlank() -> editor.addLinkToSelection(url.trim())
                         else -> editor.addLink(text.trim(), url.trim())
                     }
+                    onBodyEdited()
                     onDismiss()
                 }
             ) { Text("完成") }
@@ -1861,7 +2092,7 @@ private fun LinkEditorDialog(editor: RichTextState, onDismiss: () -> Unit) {
         dismissButton = {
             Row {
                 if (editingExistingLink) {
-                    TextButton(onClick = { editor.removeLink(); onDismiss() }) { Text("移除链接") }
+                    TextButton(onClick = { editor.removeLink(); onBodyEdited(); onDismiss() }) { Text("移除链接") }
                 }
                 TextButton(onClick = onDismiss) { Text("取消") }
             }
@@ -1882,16 +2113,10 @@ internal fun RichTextState.toNoteStorageMarkup(): String {
         .normalizeNoteImageDimensionAttributes()
 }
 
-internal fun selectNoteStorageMarkup(
-    previewMode: Boolean,
-    previewMarkup: String,
-    editorMarkup: String
-): String = if (previewMode) previewMarkup else editorMarkup
-
 private const val NOTE_EDITOR_PRESERVED_SPACE = '\u00A0'
 private val NOTE_EDITOR_REPEATED_SPACE_REGEX = Regex(" {2,}")
 
-internal fun String.isNoteRichHtmlMarkup(): Boolean = listOf(
+internal fun String.isNoteRichHtmlMarkup(): Boolean = NoteVisualDocument.isEncoded(this) || listOf(
         "color:",
         "background:",
         "text-align:",

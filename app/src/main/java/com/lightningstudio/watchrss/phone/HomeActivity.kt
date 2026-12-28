@@ -30,13 +30,17 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
+import com.lightningstudio.watchrss.phone.connection.bluetooth.WatchDebugLogForegroundRestricted
 import com.lightningstudio.watchrss.phone.BuildConfig
 import com.lightningstudio.watchrss.phone.data.backup.WATCHRSS_BACKUP_EXTENSION
 import com.lightningstudio.watchrss.phone.data.backup.WATCHRSS_BACKUP_MIME_TYPE
 import com.lightningstudio.watchrss.phone.data.importer.LocalFileImportTarget
 import com.lightningstudio.watchrss.phone.data.importer.classifyLocalFileImport
 import com.lightningstudio.watchrss.phone.data.note.NoteImportExportService
+import com.lightningstudio.watchrss.phone.pairing.WatchPairingDeepLink
 import com.lightningstudio.watchrss.phone.ui.MainScreen
+import com.lightningstudio.watchrss.phone.ui.shouldShowFirstUseGuide
+import com.lightningstudio.watchrss.phone.ui.shouldSuppressFirstUseGuideForNewIntent
 import com.lightningstudio.watchrss.phone.tips.TipParameters
 import com.lightningstudio.watchrss.phone.tips.TipParameterValues
 import com.lightningstudio.watchrss.phone.tips.ui.TipOverlayHost
@@ -80,6 +84,7 @@ class HomeActivity : ComponentActivity() {
     }
 
     private val pendingSupportDestination = mutableStateOf<String?>(null)
+    private val suppressQuickStartForNewIntent = mutableStateOf(false)
 
     private val viewModel: MainViewModel by viewModels {
         val container = (application as PhoneCompanionApplication).container
@@ -89,11 +94,16 @@ class HomeActivity : ComponentActivity() {
             container.llmTokenUsageRepository,
             container.usageTelemetry,
             container.backupService,
-            container.tipManager
+            container.tipManager,
+            container::requestCloudSyncAfterLocalChange,
+            container.offlineDownloadManager,
+            container.diagnosticLogReporter,
+            container.diagnosticLogCollector
         )
     }
 
     private var pendingBluetoothAction: (() -> Unit)? = null
+    private var notifyBluetoothDenial = true
     private val announcementRepository by lazy { PhoneAnnouncementRepository(this) }
     private val appUpdateDownloader by lazy { AppUpdateDownloader(this) }
     private val noteImportService by lazy {
@@ -104,6 +114,8 @@ class HomeActivity : ComponentActivity() {
     }
     private val pendingAnnouncement = mutableStateOf<PhoneAnnouncement?>(null)
     private val storageUsedBytes = mutableStateOf(0L)
+    private val storageCleanableBytes = mutableStateOf(0L)
+    private val showStorageCleanupReminder = mutableStateOf(false)
     private val reviewCoordinator by lazy {
         (application as PhoneCompanionApplication).container.oppoReviewCoordinator
     }
@@ -113,11 +125,11 @@ class HomeActivity : ComponentActivity() {
     private var homeScreenStartedAt: Long = 0L
 
     private val bluetoothPermissionsLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-            if (result.values.all { it }) {
-                pendingBluetoothAction?.invoke()
-            }
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            val action = pendingBluetoothAction
             pendingBluetoothAction = null
+            if (hasRequiredBluetoothPermissions()) action?.invoke()
+            else if (notifyBluetoothDenial) showBluetoothPermissionDenied(this)
         }
 
     private val exportBackupLauncher =
@@ -185,13 +197,58 @@ class HomeActivity : ComponentActivity() {
                 WatchSyncBindingHost(viewModel)
                 ProvideReaderPreset(container.readerPresetRepository) {
                     val state by viewModel.uiState.collectAsState()
+                    val guidePreferences = remember {
+                        this@HomeActivity
+                            .getSharedPreferences("watchrss_quick_start", MODE_PRIVATE)
+                    }
+                    val quickStartVisible = androidx.compose.runtime.saveable.rememberSaveable {
+                        mutableStateOf(shouldShowFirstUseGuide(
+                            alreadySeen = guidePreferences.getBoolean("seen", false),
+                            action = intent.action,
+                            hasSupportDestination = intent.hasExtra(EXTRA_SUPPORT_DESTINATION)
+                        ))
+                    }
+                    LaunchedEffect(suppressQuickStartForNewIntent.value) {
+                        if (suppressQuickStartForNewIntent.value) quickStartVisible.value = false
+                    }
+                    if (quickStartVisible.value && pendingAnnouncement.value == null && pendingReviewPrompt.value == null) {
+                        com.lightningstudio.watchrss.phone.ui.QuickStartGuideDialog(onDismiss = {
+                            quickStartVisible.value = false
+                            guidePreferences.edit().putBoolean("seen", true).apply()
+                        })
+                    }
+                    // 首次启动申请蓝牙权限，让手表在用户点「同步」前也能连上手机侧连接服务。
+                    // 等四步入门关闭后再申请，权限说明不与入门弹窗互相遮挡；旋转重建不重复申请。
+                    val startupBluetoothRequested = androidx.compose.runtime.saveable.rememberSaveable {
+                        mutableStateOf(false)
+                    }
+                    LaunchedEffect(quickStartVisible.value) {
+                        if (!quickStartVisible.value && !startupBluetoothRequested.value) {
+                            startupBluetoothRequested.value = true
+                            if (!hasRequiredBluetoothPermissions()) {
+                                ensureBluetoothPermissions(
+                                    action = {
+                                        (application as PhoneCompanionApplication).startWatchBaseStationIfPermitted()
+                                    },
+                                    fromStartup = true
+                                )
+                            }
+                        }
+                    }
                     val updateState by appUpdateDownloader.state.collectAsState()
                     val currentStorageUsedBytes by storageUsedBytes
+                    val currentStorageCleanableBytes by storageCleanableBytes
+                    val currentShowStorageCleanupReminder by showStorageCleanupReminder
                     val tipSuppression = remember { TipSuppressionState() }
 
                     LaunchedEffect(Unit) {
                         viewModel.toastEvent.collect { msg ->
-                            Toast.makeText(this@HomeActivity, msg, Toast.LENGTH_SHORT).show()
+                            LatestToast.show(this@HomeActivity, msg)
+                        }
+                    }
+                    LaunchedEffect(Unit) {
+                        viewModel.supportLogCodeEvent.collect { code ->
+                            com.lightningstudio.watchrss.phone.ui.copySupportLogCode(this@HomeActivity, code)
                         }
                     }
 
@@ -201,6 +258,16 @@ class HomeActivity : ComponentActivity() {
                     ) {
                         MainScreen(
                         uiState = state,
+                        onReauthenticate = if (
+                            com.lightningstudio.watchrss.phone.account.rememberAccountSessionStatus(container.accountRepository) ==
+                            com.lightningstudio.watchrss.phone.account.AccountSessionStatus.EXPIRED
+                        ) {
+                            {
+                                startActivity(AccountActivity.createIntent(
+                                    this@HomeActivity, finishAfterLogin = true, reauthenticate = true
+                                ))
+                            }
+                        } else null,
                         supportDestination = pendingSupportDestination.value,
                         onSupportDestinationConsumed = {
                             pendingSupportDestination.value = null
@@ -214,6 +281,9 @@ class HomeActivity : ComponentActivity() {
                     onConfirmSharedFileImport = ::importSharedFile,
                     onDismissSharedImport = viewModel::dismissSharedImportPrompt,
                     onSyncLibrary = { ensureBluetoothPermissions(viewModel::syncLibraryByBluetooth) },
+                    onOpenQrScanner = {
+                        WatchPairingActivity.launchUniversalScanner(this@HomeActivity)
+                    },
                     onOpenProfile = {
                         startActivity(ProfileActivity.createIntent(this@HomeActivity))
                     },
@@ -221,6 +291,8 @@ class HomeActivity : ComponentActivity() {
                         startActivity(NotesActivity.createIntent(this@HomeActivity))
                     },
                     storageUsedBytes = currentStorageUsedBytes,
+                    storageCleanableBytes = currentStorageCleanableBytes,
+                    showStorageCleanupReminder = currentShowStorageCleanupReminder,
                     onOpenStorage = {
                         startActivity(SettingsActivity.createIntent(this@HomeActivity, openStorage = true))
                     },
@@ -287,7 +359,10 @@ class HomeActivity : ComponentActivity() {
                     onShowManualConflictOptions = viewModel::showManualConflictOptions,
                     onDismissMessage = viewModel::clearMessage,
                     onDismissSupportAlert = viewModel::dismissSupportAlert,
+                    onUploadDiagnosticLogs = viewModel::uploadDiagnosticLogs,
                     onImportFile = ::selectLocalFile,
+                    onDownloadSourceOffline = viewModel::downloadSourceOffline,
+                    onDownloadArticleOffline = viewModel::downloadArticleOffline,
                     tipSuppression = tipSuppression
                 )
                     }
@@ -428,26 +503,25 @@ class HomeActivity : ComponentActivity() {
                 pendingReviewPrompt.value = moment
             }
         }
-        ensureBluetoothPermissions {
-            (application as PhoneCompanionApplication).startWatchBaseStationIfPermitted()
-        }
+        // 已有权限时立即启动；缺权限时由入门关闭后的启动申请补上。
+        (application as PhoneCompanionApplication).startWatchBaseStationIfPermitted()
     }
 
     private fun launchStoreUpdateOrFallback(versionCode: Int) {
         if (OppoMarketLauncher.launchUpdate(this, versionCode)) return
 
-        Toast.makeText(this, "无法打开 OPPO 软件商店，正在检查 APK 更新", Toast.LENGTH_SHORT).show()
+        LatestToast.show(this, "无法打开 OPPO 软件商店，正在检查 APK 更新")
         lifecycleScope.launch {
             // The user explicitly requested this update, so a prior "later" dismissal
             // must not hide an otherwise usable APK fallback.
             val announcement = announcementRepository.check(includeDismissed = true)
             pendingAnnouncement.value = announcement
             if (announcement == null) {
-                Toast.makeText(
+                LatestToast.show(
                     this@HomeActivity,
                     "软件商店不可用，未能获取可用的 APK 更新",
-                    Toast.LENGTH_LONG
-                ).show()
+                    android.widget.Toast.LENGTH_LONG
+                )
             }
         }
     }
@@ -456,8 +530,12 @@ class HomeActivity : ComponentActivity() {
         super.onResume()
         val manager = (application as PhoneCompanionApplication).container.appStorageManager
         lifecycleScope.launch {
-            runCatching { manager.calculate().totalBytes }
-                .onSuccess { storageUsedBytes.value = it }
+            runCatching { manager.summaryStats() }
+                .onSuccess { stats ->
+                    storageUsedBytes.value = stats.totalBytes
+                    storageCleanableBytes.value = stats.cleanableBytes
+                    showStorageCleanupReminder.value = stats.shouldRemindCleanup
+                }
         }
         (appUpdateDownloader.state.value as? AppUpdateState.Ready)?.let { ready ->
             if (packageManager.canRequestPackageInstalls()) {
@@ -491,13 +569,22 @@ class HomeActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         pendingSupportDestination.value = intent.getStringExtra(EXTRA_SUPPORT_DESTINATION)
+        if (shouldSuppressFirstUseGuideForNewIntent(
+                action = intent.action,
+                hasSupportDestination = intent.hasExtra(EXTRA_SUPPORT_DESTINATION)
+            )
+        ) {
+            suppressQuickStartForNewIntent.value = true
+        }
         handleInboundIntent(intent)
     }
 
-    private fun ensureBluetoothPermissions(action: () -> Unit) {
+    /** [fromStartup] 为启动时的自动申请：系统已不再弹窗时不打扰，被拒后不弹拒绝说明。 */
+    private fun ensureBluetoothPermissions(action: () -> Unit, fromStartup: Boolean = false) {
         val permissions = buildList {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
                 add(android.Manifest.permission.BLUETOOTH_CONNECT)
+                add(android.Manifest.permission.BLUETOOTH_SCAN)
                 add(android.Manifest.permission.BLUETOOTH_ADVERTISE)
             }
         }
@@ -508,9 +595,26 @@ class HomeActivity : ComponentActivity() {
             action()
             return
         }
-        pendingBluetoothAction = action
-        bluetoothPermissionsLauncher.launch(missing.toTypedArray())
+        explainBluetoothPermissions(
+            this, missing.toTypedArray(),
+            skipIfSettingsRequired = fromStartup,
+            onRequest = {
+                notifyBluetoothDenial = !fromStartup
+                pendingBluetoothAction = action
+                bluetoothPermissionsLauncher.launch(missing.toTypedArray())
+            },
+            onCancel = { pendingBluetoothAction = null }
+        )
     }
+
+    private fun hasRequiredBluetoothPermissions(): Boolean =
+        android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S || listOf(
+            android.Manifest.permission.BLUETOOTH_CONNECT,
+            android.Manifest.permission.BLUETOOTH_ADVERTISE
+        ).all { permission ->
+            ContextCompat.checkSelfPermission(this, permission) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
 
     private fun exportBluetoothLog() {
         // Probing a paired watch can take a few seconds. Show progress before the
@@ -519,11 +623,15 @@ class HomeActivity : ComponentActivity() {
         lifecycleScope.launch {
             val container = (application as PhoneCompanionApplication).container
             viewModel.showSyncStatusMessage("正在连接手表并收集手表日志…")
-            val watchLog = runCatching {
+            val watchLogResult = runCatching {
                 viewModel.collectWatchDebugLog()
             }.onFailure { throwable ->
+                if (throwable is kotlinx.coroutines.CancellationException) throw throwable
                 Log.w(TAG, "Watch log unavailable; sharing phone log only", throwable)
-            }.getOrNull()
+            }
+            val watchLog = watchLogResult.getOrNull()
+            val watchHint = (watchLogResult.exceptionOrNull()
+                as? WatchDebugLogForegroundRestricted)?.message
             runCatching {
                 val directory = File(cacheDir, "shared_logs").apply { mkdirs() }
                 val file = File(directory, "watchrss-logs-${System.currentTimeMillis()}.txt")
@@ -540,7 +648,8 @@ class HomeActivity : ComponentActivity() {
                     "分享 WatchRSS 日志"
                 ))
                 val suffix = when {
-                    watchLog == null -> "（未连接到手表，仅含手机日志）"
+                    watchHint != null -> "（仅含手机日志）$watchHint"
+                    watchLog == null -> "（未能读取手表日志，仅含手机日志）"
                     watchLog.truncated -> "（含手表日志，已截取最新部分）"
                     else -> "（含手表日志）"
                 }
@@ -604,9 +713,7 @@ class HomeActivity : ComponentActivity() {
         when (classifyLocalFileImport(file.fileName, file.mimeType)) {
             LocalFileImportTarget.MARKDOWN_NOTE -> {
                 val note = noteImportService.importMarkdown(file.fileName, file.mimeType, file.bytes)
-                runCatching {
-                    (application as PhoneCompanionApplication).container.cloudSyncService.syncNow()
-                }
+                (application as PhoneCompanionApplication).container.requestCloudSyncAfterLocalChange()
                 viewModel.showContentMessage("已导入备忘录：${note.title}")
             }
             LocalFileImportTarget.LOCAL_CONTENT -> viewModel.importLocalContent(
@@ -647,6 +754,14 @@ class HomeActivity : ComponentActivity() {
 
     private fun handleInboundIntent(intent: Intent?) {
         if (intent == null) return
+        val pairingDeepLink = WatchPairingDeepLink.extractRawUri(intent)
+        if (pairingDeepLink != null) {
+            startActivity(
+                WatchPairingActivity.createDeepLinkIntent(this, pairingDeepLink)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            )
+            return
+        }
         val url = extractInboundUrl(intent)
         val fileUri = extractInboundFileUri(intent)
         if (fileUri != null) {

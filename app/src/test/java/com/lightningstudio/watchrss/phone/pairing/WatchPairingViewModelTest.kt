@@ -21,12 +21,12 @@ class WatchPairingViewModelTest {
         val data=PairingTestData
         override val changes=MutableSharedFlow<Unit>(extraBufferCapacity=10)
         var current:PairingOwner?=data.owner
-        var hasKeys=true;var cloudFailure:Exception?=null;var keyReceiptFailure=false;var finishFailure=false
+        var hasKeys=true;var cloudEnabled=true;var cloudFailure:Exception?=null;var keyReceiptFailure=false;var finishFailure=false
         var watchConfirmed=true;var watchRejected=false;var conflict=false;var replaceCap=true
         var replacementGate:CompletableDeferred<Unit>?=null;var ignoreReplacementCancellation=false
         var replaceCalls=0;var replacementFailure:Exception?=null;var replacementReceipt:JSONObject?=null
         var issueFailure:Exception?=null;var statusGate:CompletableDeferred<Unit>?=null
-        var statusFailure:Exception?=null
+        var statusFailure:Exception?=null;var statusReceipt:JSONObject?=null
         var issueCalls=0;var cloudCalls=0;var opens=0;var closes=0;var invalidated=false
         var claimGate:CompletableDeferred<Unit>?=null
         var prepareGate:CompletableDeferred<Unit>?=null
@@ -45,7 +45,7 @@ class WatchPairingViewModelTest {
             val gate=qrGate?:return qrResult
             return if(ignoreQrCancellation)withContext(NonCancellable){gate.await()}else gate.await()
         }
-        override suspend fun prepareCloud(owner:PairingOwner):PairingCloudPreparation {calls+="prepareCloud";return if(hasKeys)PairingCloudPreparation.Ready(data.epoch)else PairingCloudPreparation.NeedsKey(data.epoch,true)}
+        override suspend fun prepareCloud(owner:PairingOwner):PairingCloudPreparation {calls+="prepareCloud";return if(!cloudEnabled)PairingCloudPreparation.AccountOnly else if(hasKeys)PairingCloudPreparation.Ready(data.epoch)else PairingCloudPreparation.NeedsKey(data.epoch,true)}
         override fun openChannel(qr:WatchPairingQr,owner:PairingOwner):WatchPairingChannel {opens++;channelFactory?.let { return it(qr) };return object:WatchPairingChannel {
             override suspend fun connect(){calls+="claim";claimGate?.await()}
             override suspend fun request(message:JSONObject):JSONObject {
@@ -55,7 +55,7 @@ class WatchPairingViewModelTest {
                         if(ignorePrepareCancellation)withContext(NonCancellable){prepareGate?.await()}else prepareGate?.await()
                         prepareReceipt?:uxPrepare(data,watchConfirmed,conflict,replaceCap)
                     }
-                    "pairingStatus"->{statusGate?.await();statusFailure?.let {throw it};uxStatus(message.getString("decision"),watchConfirmed,watchRejected,conflict)}
+                    "pairingStatus"->{statusGate?.await();statusFailure?.let {throw it};statusReceipt?:uxStatus(message.getString("decision"),watchConfirmed,watchRejected,conflict)}
                     "replaceAccount"->{replaceCalls++;if(ignoreReplacementCancellation)withContext(NonCancellable){replacementGate?.await()}else replacementGate?.await();replacementFailure?.let {throw it};conflict=false;replacementReceipt?:JSONObject().put("success",true).put("action","replaceAccount").put("released",true).put("cleared",true).put("userId",data.user).put("deviceId",data.device).put("installId",data.install).put("publicKeySpki",data.spki)}
                     "configure"->{configureGate?.await();configureFailure?.let {throw it};configureReceipt?:JSONObject().put("success",true).put("bound",true).put("userId",data.user).put("deviceId",data.device)}
                     "key"->{if(keyReceiptFailure)throw IOException("key response lost");JSONObject().put("success",true).put("cloudReady",true).put("keyVersion",1).put("deviceId",data.device)}
@@ -82,6 +82,58 @@ class WatchPairingViewModelTest {
     }
     private fun TestScope.vm(p:Ports)=WatchPairingViewModel(p,backgroundScope,{d.now},{testScheduler.currentTime})
     private fun TestScope.scan(vm:WatchPairingViewModel) {vm.onPageEntered();vm.startScan(true);runCurrent();assertTrue(vm.state.value is WatchPairingState.Scanning);vm.onQrDecoded(d.raw);runCurrent();assertTrue(vm.state.value is WatchPairingState.Confirming)}
+    @Test fun renegotiationRejectionEndsSessionWithoutRetryOrCredentialIssuance()=runTest {
+        val p=Ports();p.watchConfirmed=false
+        val vm=vm(p);scan(vm)
+        p.statusFailure=PairingException("pairing_renegotiation_rejected","配对验证未通过，已取消；请重新扫码")
+        vm.confirmSas(true);runCurrent()
+        val failed=vm.state.value as WatchPairingState.Failed
+        assertFalse(failed.canRetry);assertTrue(p.invalidated);assertEquals(1,p.closes)
+        assertEquals(0,p.issueCalls);assertEquals(0,p.cloudCalls)
+        vm.retry();runCurrent();assertEquals(1,p.opens);assertFalse(p.calls.contains("configure"));vm.cancel()
+    }
+    @Test fun composeFifteenFramesKeepBothConfirmationsBeforeIssuance()=runTest {
+        val p=Ports();p.watchConfirmed=false
+        p.prepareReceipt=uxPrepare(d,false,false,false).put("messageSequenceMax",15)
+        val vm=vm(p);scan(vm);assertEquals(0,p.issueCalls)
+        vm.confirmSas(true);runCurrent();assertEquals(0,p.issueCalls);assertEquals(0,p.cloudCalls)
+        p.watchConfirmed=true;advanceTimeBy(8_000);runCurrent()
+        assertEquals(WatchPairingState.Done(true,true),vm.state.value)
+        assertEquals(1,p.issueCalls);assertEquals(1,p.cloudCalls)
+        assertFalse(p.calls.contains("replaceAccount"));assertTrue(p.messages.size<=16);vm.cancel()
+    }
+    @Test fun composeFifteenFramesReserveThreeFramesAfterLongWatchWait()=runTest {
+        val p=Ports();p.watchConfirmed=false
+        p.prepareReceipt=uxPrepare(d,false,false,false).put("messageSequenceMax",15)
+        val vm=vm(p);scan(vm);vm.confirmSas(true);runCurrent()
+        advanceTimeBy(80_000);runCurrent();assertEquals(0,p.issueCalls)
+        p.watchConfirmed=true;advanceTimeBy(8_000);runCurrent()
+        assertEquals(WatchPairingState.Done(true,true),vm.state.value)
+        assertTrue(p.calls.count{it=="pairingStatus"}<=12)
+        assertTrue(p.messages.size<=16);assertEquals(listOf("configure","key","finish"),p.messages.takeLast(3).map{it.getString("action")});vm.cancel()
+    }
+    @Test fun composePhoneConfirmationBeforePrepareDoesNotSpendAnExtraStatusFrame()=runTest {
+        val p=Ports();p.watchConfirmed=false;p.prepareGate=CompletableDeferred()
+        p.prepareReceipt=uxPrepare(d,false,false,false).put("messageSequenceMax",15)
+        val vm=vm(p);vm.startScan(true);runCurrent();vm.onQrDecoded(d.raw);runCurrent();vm.confirmSas(true);runCurrent()
+        p.prepareGate!!.complete(Unit);runCurrent();assertEquals(1,p.calls.count{it=="pairingStatus"})
+        advanceTimeBy(80_000);runCurrent();assertEquals(11,p.calls.count{it=="pairingStatus"})
+        p.watchConfirmed=true;advanceTimeBy(8_000);runCurrent()
+        assertEquals(WatchPairingState.Done(true,true),vm.state.value);assertEquals(16,p.messages.size);vm.cancel()
+    }
+    @Test fun advertised255CannotFallBackOnAChangedStatusBudget()=runTest {
+        val p=Ports();p.statusReceipt=uxStatus("pending",false).put("messageSequenceMax",15)
+        val vm=vm(p);vm.startScan(true);runCurrent();vm.onQrDecoded(d.raw);runCurrent();vm.confirmSas(true);runCurrent()
+        assertTrue(vm.state.value is WatchPairingState.Failed);assertEquals(0,p.issueCalls);assertEquals(0,p.cloudCalls)
+        assertEquals(1,p.calls.count{it=="prepare"});assertFalse(p.calls.contains("configure"));vm.cancel()
+    }
+    @Test fun composeBudgetTimeoutClosesSessionWithoutIssuingOrOfferingUnsafeRetry()=runTest {
+        val p=Ports();p.watchConfirmed=false;p.prepareReceipt=uxPrepare(d,false,false,false).put("messageSequenceMax",15)
+        val vm=vm(p);scan(vm);vm.confirmSas(true);runCurrent();advanceTimeBy(90_000);runCurrent()
+        val failed=vm.state.value as WatchPairingState.Failed
+        assertFalse(failed.canRetry);assertTrue(failed.message.contains("重新扫描"));assertTrue(p.invalidated)
+        assertEquals(0,p.issueCalls);assertEquals(0,p.cloudCalls);assertTrue(p.calls.count{it=="pairingStatus"}<=12);vm.cancel()
+    }
     @Test fun phoneMayConfirmBeforeClaimAndPrepareButBothMustArriveBeforeIssuance()=runTest {
         val p=Ports();p.claimGate=CompletableDeferred();p.prepareGate=CompletableDeferred();p.configureGate=CompletableDeferred()
         val vm=vm(p);vm.startScan(true);runCurrent();vm.onQrDecoded(d.raw);runCurrent()
@@ -266,6 +318,40 @@ class WatchPairingViewModelTest {
             assertEquals(0,p.cloudCalls);assertEquals(0,p.calls.count{it=="key"});vm.cancel()
         }
     }
+    @Test fun accountOnlyPairingBindsWatchWithoutCloudKeyDelivery()=runTest {
+        val p=Ports();p.cloudEnabled=false
+        val vm=vm(p);scan(vm);vm.confirmSas(true);runCurrent()
+        assertEquals(WatchPairingState.Done(bound=true,cloudReady=false),vm.state.value)
+        assertEquals(1,p.issueCalls);assertEquals(0,p.cloudCalls)
+        assertEquals(0,p.calls.count {it=="key"})
+        val finish=p.messages.last {it.getString("action")=="finish"}
+        assertFalse(finish.getBoolean("cloudReady"));vm.cancel()
+    }
+    @Test fun cameraFailureLeavesAccountOnlyPairingOpenAndRetryRechecksPermission() = runTest {
+        val ports = Ports().apply { cloudEnabled = false }
+        val viewModel = vm(ports)
+        viewModel.startScan(cameraPermissionGranted = true)
+        runCurrent()
+        val abandonedCamera = viewModel.qrCallback()
+
+        viewModel.onScannerFailure("无法打开相机，请检查相机是否可用后重试")
+        val failed = viewModel.state.value as WatchPairingState.Failed
+        assertTrue(failed.canRetry)
+        assertTrue(failed.message.contains("无法打开相机"))
+
+        viewModel.retry(cameraPermissionGranted = false)
+        runCurrent()
+        assertEquals(WatchPairingState.Scanning(PairingCameraPermission.REQUEST_REQUIRED), viewModel.state.value)
+        viewModel.onCameraPermissionResult(true)
+        abandonedCamera(d.raw)
+        runCurrent()
+        assertEquals(0, ports.opens)
+
+        viewModel.onScannerFailure("二维码识别组件无法加载，请更新腕上RSS后重试", canRetry = false)
+        assertFalse((viewModel.state.value as WatchPairingState.Failed).canRetry)
+        viewModel.cancel()
+    }
+
     @Test fun ownerChangeOrCancelWhilePhoneAwaitsPrepareCannotTriggerIssuanceFromALateReceipt()=runTest {
         for(change in listOf("cancel","user","logout","backend","epoch")) {
             val p=Ports();p.prepareGate=CompletableDeferred();p.ignorePrepareCancellation=true
@@ -403,10 +489,22 @@ class WatchPairingViewModelTest {
             }
             runCurrent();old.complete(WatchQrRequest.Opened);runCurrent()
             if(change=="restart") {assertEquals(1,p.qrRequests);assertEquals(WatchQrRequest.Opened,vm.watchQrRequest.value)}
+            else if (change == "owner") { assertEquals(2,p.qrRequests); assertEquals(WatchQrRequest.Opened,vm.watchQrRequest.value) }
             else assertNull(vm.watchQrRequest.value)
             vm.cancel()
         }
     }
+    @Test fun completedQrRequestRestartsOnceWhenAccountChanges() = runTest {
+        val p = Ports()
+        val vm = vm(p)
+        vm.onPageEntered(); runCurrent()
+        p.current = d.owner.copy(userId = "other")
+        repeat(2) { p.changes.emit(Unit); runCurrent() }
+        assertEquals(2, p.qrRequests)
+        assertEquals(WatchQrRequest.Opened, vm.watchQrRequest.value)
+        vm.cancel()
+    }
+
     @Test fun pageEntryIsOncePerRetainedViewModelAndDoesNotStartCameraOrCloudPreparation()=runTest {
         val p=Ports();val vm=vm(p);vm.onPageEntered();runCurrent()
         assertEquals(WatchPairingState.Idle,vm.state.value);assertTrue(p.calls.isEmpty());assertEquals(1,p.qrRequests)
@@ -575,4 +673,102 @@ class WatchPairingViewModelTest {
             vm.cancel()
         }
     }
+    @Test fun universalScannerOpensCameraWithoutPreparingCloudAndCompletesAccountOnlyWhenCloudDisabled()=runTest {
+        val p=Ports().apply { cloudEnabled=false }
+        val vm=vm(p)
+        vm.startUniversalScan(cameraPermissionGranted=true)
+        assertEquals(WatchPairingState.Scanning(PairingCameraPermission.GRANTED),vm.state.value)
+        assertFalse(p.calls.contains("prepareCloud"))
+
+        vm.onQrDecoded(d.raw);runCurrent()
+        assertTrue(vm.state.value is WatchPairingState.Confirming)
+        assertFalse(p.calls.contains("prepareCloud"))
+
+        vm.confirmSas(true);runCurrent()
+        assertEquals(WatchPairingState.Done(bound=true,cloudReady=false),vm.state.value)
+        assertEquals(1,p.issueCalls);assertEquals(0,p.cloudCalls)
+        assertEquals(0,p.calls.count {it=="key"})
+        val finish=p.messages.last {it.getString("action")=="finish"}
+        assertFalse(finish.getBoolean("cloudReady"));vm.cancel()
+    }
+    @Test fun universalScannerFallsBackToAccountOnlyWhenCloudNeedsKey()=runTest {
+        val p=Ports().apply { cloudEnabled=true; hasKeys=false }
+        val vm=vm(p)
+        vm.startUniversalScan(cameraPermissionGranted=true)
+        assertEquals(WatchPairingState.Scanning(PairingCameraPermission.GRANTED),vm.state.value)
+        assertFalse(p.calls.contains("prepareCloud"))
+
+        vm.onQrDecoded(d.raw);runCurrent()
+        vm.confirmSas(true);runCurrent()
+        assertEquals(WatchPairingState.Done(bound=true,cloudReady=false),vm.state.value)
+        assertEquals(1,p.issueCalls);assertEquals(0,p.cloudCalls)
+        assertEquals(0,p.calls.count {it=="key"})
+        val finish=p.messages.last {it.getString("action")=="finish"}
+        assertFalse(finish.getBoolean("cloudReady"));vm.cancel()
+    }
+    @Test fun universalScannerDeliversCloudKeyWhenCloudSyncIsReady()=runTest {
+        val p=Ports().apply { cloudEnabled=true; hasKeys=true }
+        val vm=vm(p)
+        vm.startUniversalScan(cameraPermissionGranted=true)
+        assertEquals(WatchPairingState.Scanning(PairingCameraPermission.GRANTED),vm.state.value)
+        assertFalse(p.calls.contains("prepareCloud"))
+
+        vm.onQrDecoded(d.raw);runCurrent()
+        vm.confirmSas(true);runCurrent()
+        assertEquals(WatchPairingState.Done(bound=true,cloudReady=true),vm.state.value)
+        assertEquals(1,p.issueCalls);assertEquals(1,p.cloudCalls)
+        assertEquals(1,p.calls.count {it=="key"})
+        val finish=p.messages.last {it.getString("action")=="finish"}
+        assertTrue(finish.getBoolean("cloudReady"));vm.cancel()
+    }
+    @Test fun manualPairingDirectEntryRequestsWatchQrInBackgroundWhileOpeningCameraImmediately()=runTest {
+        val p=Ports().apply { cloudEnabled=false; qrGate=CompletableDeferred() }
+        val vm=vm(p)
+        vm.onPageEntered()
+        vm.startUniversalScan(cameraPermissionGranted=true)
+        assertEquals(WatchPairingState.Scanning(PairingCameraPermission.GRANTED),vm.state.value)
+        assertEquals(WatchQrRequest.Sending,vm.watchQrRequest.value)
+        runCurrent()
+        assertEquals(1,p.qrRequests)
+        assertFalse(p.calls.contains("prepareCloud"))
+
+        vm.onQrDecoded(d.raw);runCurrent()
+        vm.confirmSas(true);runCurrent()
+        assertEquals(WatchPairingState.Done(bound=true,cloudReady=false),vm.state.value)
+        assertEquals(1,p.issueCalls);assertEquals(0,p.cloudCalls)
+        p.qrGate!!.complete(WatchQrRequest.Opened);runCurrent()
+        assertEquals(WatchQrRequest.Opened,vm.watchQrRequest.value);vm.cancel()
+    }
+
+    @Test fun lateReceiptBeforeAccountNotificationStartsOneReplacement() = runTest {
+        val p = Ports()
+        val old = CompletableDeferred<WatchQrRequest>()
+        p.qrGate = old
+        val vm = vm(p)
+        vm.onPageEntered(); runCurrent()
+        p.current = d.owner.copy(userId = "new")
+        p.qrGate = null
+        p.qrResult = WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NOT_PAIRED)
+        old.complete(WatchQrRequest.Opened); runCurrent()
+        p.changes.emit(Unit); runCurrent()
+        assertEquals(2, p.qrRequests)
+        assertEquals(p.qrResult, vm.watchQrRequest.value)
+        vm.cancel()
+    }
+
+    @Test fun grantingBluetoothPermissionRetriesOnceDuringCooldown() = runTest {
+        val p = Ports()
+        p.qrResult = WatchQrRequest.NotOpened(WatchQrNotOpenedReason.PERMISSION_MISSING)
+        val vm = vm(p)
+        vm.onPageEntered(); runCurrent()
+        p.qrResult = WatchQrRequest.Opened
+        repeat(2) { vm.onBluetoothPermissionGranted() }
+        runCurrent()
+        vm.onBluetoothPermissionGranted(); runCurrent()
+        assertEquals(2, p.qrRequests)
+        assertEquals(p.qrResult, vm.watchQrRequest.value)
+        assertEquals(WatchPairingState.Idle, vm.state.value)
+        vm.cancel()
+    }
+
 }

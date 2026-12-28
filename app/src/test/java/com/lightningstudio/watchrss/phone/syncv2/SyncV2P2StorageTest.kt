@@ -46,7 +46,7 @@ class SyncV2P2StorageTest {
     @Test fun invalidBookCannotEnterProjectionAndBusinessSaveSurvivesRejection() {
         val db=room(root().resolve("phone.db"));val p=adapter(db);p.install()
         val book=JSONObject().put("bookId","phone-1-book").put("fingerprint","synthetic-book-fingerprint-phone-1").put("title","").put("chapterCount",1).put("deletedChapters",JSONArray()).put("deletionClock",0).put("deleted",false).put("deletedAt",0).put("updatedAt",0).put("sourceDeviceId","")
-        db.openHelper.writableDatabase.execSQL("INSERT INTO imported_books VALUES(?,?,'synthetic-hash',0)",arrayOf<Any>("phone-1-book",SyncV2Codec.canonical(book)))
+        db.openHelper.writableDatabase.execSQL("INSERT INTO imported_books(bookId,stateJson,packageSha256,packageBytes) VALUES(?,?,'synthetic-hash',0)",arrayOf<Any>("phone-1-book",SyncV2Codec.canonical(book)))
         assertEquals("invalid_schema",code{p.scanPage("imported_books")})
         assertEquals(1,scalar(db,"SELECT COUNT(*) FROM imported_books"));assertEquals(0,scalar(db,"SELECT COUNT(*) FROM syncv2_candidates"))
     }
@@ -96,6 +96,25 @@ class SyncV2P2StorageTest {
         val candidate=p.candidate("note","note")!!.second.getJSONObject("payload").getJSONObject("noteConflicts").getJSONArray("records")
         assertEquals(3,candidate.length());assertEquals(7,candidate.getJSONObject(2).getLong("resolvedAt"))
     }
+    @Test fun manualNoteResolutionKeepsTheSelectedUtf8Bytes() {
+        val db = room(root().resolve("phone.db"))
+        seed(db)
+        val projection = adapter(db)
+        projection.install()
+        projection.scanPage("notes")
+        choiceBase(db, projection)
+        val text = "\uFEFF选择😀"
+        projection.resolveNoteChoice(projection.captureNoteChoice("note"), "manual", text, 100, "new-source", root())
+        db.openHelper.readableDatabase.query("""SELECT CAST(markdown AS BLOB),CAST(plainText AS BLOB),
+            CAST(baseMarkdown AS BLOB),contentHash,baseContentHash FROM notes WHERE noteId='note'""").use { row ->
+            assertTrue(row.moveToFirst())
+            for (i in 0..2) assertArrayEquals(text.toByteArray(), row.getBlob(i))
+            val hash = com.lightningstudio.watchrss.phone.data.note.MarkdownNoteCodec.sha256(text)
+            assertEquals(hash, row.getString(3))
+            assertEquals(hash, row.getString(4))
+        }
+    }
+
     @Test fun noteWriterFailureAndPreparationRaceKeepLatestDataAndAllUnresolvedRows() {
         for(boundary in listOf("note-resolution-written","note-resolution-prepared")) {
             val db=room(root().resolve("phone.db"));seed(db);var armed=false
@@ -162,6 +181,15 @@ class SyncV2P2StorageTest {
                     val parent=path.removePrefix("state-refs/");val ref=index.refs.single{it.getJSONObject("body").getString("stateOid")==parent}
                     json(dto().put("parentOid",parent).put("refsOid",SyncV2Codec.oid("state-refs",ref)).put("authorDeviceId",signer().deviceId).put("keyId",signer().keyId).put("totalBytes",SyncV2Codec.utf8(SyncV2Codec.canonical(ref)).size))
                 }
+                path == "objects/batch-get" -> {
+                    val requested = JSONObject(request.body.readUtf8()).getJSONArray("oids")
+                    val found = JSONArray()
+                    for (i in 0 until requested.length()) {
+                        val oid = requested.getString(i)
+                        found.put(JSONObject().put("oid", oid).put("bytes", SyncV2Codec.b64(objects.getValue(oid))))
+                    }
+                    json(dto().put("objects", found).put("nextOids", JSONArray()))
+                }
                 path.startsWith("objects/") -> {val oid=path.removePrefix("objects/");okhttp3.mockwebserver.MockResponse().setHeader("ETag",oid).setBody(okio.Buffer().write(objects.getValue(oid)))}
                 path=="events" ->json(JSONObject().put("error",JSONObject().put("code","history_expired").put("retryable",true).put("retryAfterMillis",JSONObject.NULL).put("details",JSONObject()))).setResponseCode(410)
                 else ->okhttp3.mockwebserver.MockResponse().setResponseCode(500)
@@ -191,7 +219,7 @@ class SyncV2P2StorageTest {
     @Test fun c11ControlPublicationQueriesCurrentPrefixAfterHistoricalReserveBeforePut() {
         val db=room(root().resolve("phone.db"));seed(db);val p=adapter(db);p.install();p.scanPage("notes")
         SyncV2P3Fixture().use { f ->
-            val calls=mutableListOf<String>()
+            val calls=java.util.Collections.synchronizedList(mutableListOf<String>())
             val mapping=JSONObject().put("scope",identity.scope).put("deviceId",f.signer.deviceId).put("keyId",f.signer.keyId)
                 .put("legacyDeviceId","synthetic-phone").put("approvalRevision","1")
             val binding=identity.signingBinding(f.signer,f.now,"0").put("deviceMapping",f.signer.signed("wrss.sync.v2/device-mapping",mapping))
@@ -219,9 +247,14 @@ class SyncV2P2StorageTest {
                 }
             }
             val sync=SyncV2CloudSync(f.client(),identity,p,{it=="synthetic-phone"},{contentKey},{f.now})
-            try{sync.publishIndex(f.signer,contentKey,1);fail("expected synthetic stop after first PUT")}
+            try{sync.publishIndex(f.signer,contentKey,1);fail("expected synthetic upload failure")}
             catch(e:SyncV2CloudError){assertEquals("cloud_account_busy",e.code)}
-            assertEquals(listOf("reserve","have","put"),calls);assertNull(p.pendingPublish());assertTrue(f.putOffsets.isEmpty())
+            assertEquals(listOf("reserve", "have"), calls.take(2))
+            val puts = calls.drop(2)
+            assertTrue(puts.size in 1..8)
+            assertTrue(puts.all { it == "put" })
+            assertNull(p.pendingPublish())
+            assertTrue(f.putOffsets.isEmpty())
         }
     }
     @Test fun definitiveCasRejectionDropsOnlyAttemptAndAllowsFreshRequest() {

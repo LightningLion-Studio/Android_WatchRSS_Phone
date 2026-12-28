@@ -29,7 +29,11 @@ internal class WatchLibraryClearException(
     cause: Throwable? = null
 ) : IllegalStateException(errorCode, cause)
 
-internal class ProbeTransportException(val stage: String, cause: Throwable) : IOException("probe_$stage", cause)
+internal class ProbeTransportException(
+    val stage: String,
+    cause: Throwable,
+    val stageElapsedMs: Long? = null
+) : IOException("probe_$stage", cause)
 
 internal fun watchLibraryClearFailure(failure: Throwable, phase: WatchLibraryClearPhase): WatchLibraryClearException {
     val chain = generateSequence(failure) { it.cause }.toList()
@@ -101,6 +105,12 @@ internal class WatchLibraryClearOperation(
             lease = null
             publish(state.copy(phase = WatchLibraryClearPhase.COMPLETE, clearPercent = 100))
         } catch (failure: Throwable) {
+            if (isTerminalAccountSyncFailure(failure)) {
+                publish(state.copy(phase = WatchLibraryClearPhase.FAILED, clearPercent = null,
+                    errorCode = "clear_account_required", retryable = failure is com.lightningstudio.watchrss.phone.account.PhoneAccountTemporarilyUnavailable,
+                    remoteMayHaveChanged = false))
+                throw failure
+            }
             val classified = watchLibraryClearFailure(failure, state.phase)
             val mayHaveChanged = state.phase == WatchLibraryClearPhase.CLEARING &&
                 classified.errorCode !in setOf("clear_library_busy", "clear_library_database")

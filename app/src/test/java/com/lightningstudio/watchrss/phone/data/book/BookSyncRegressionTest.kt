@@ -77,6 +77,18 @@ class BookSyncRegressionTest {
             for(j in hashes.indices)assertEquals(c.getJSONArray("articleIds").getString(j),BookSync.articleId(c.getString("bookId"),j+1))
         }
     }
+    @Test fun legacyManifestAndReadingRoundTripUnknownNumbersLikeV1() = runBlocking<Unit> {
+        val persisted = fixture().seed()
+        val manifest = copy(persisted).put("updatedAt", persisted.getLong("updatedAt") + 1)
+            .put("extra", JSONArray().put(JSONObject().put("negativeZero", -0.0)))
+        val expected = BookSync.canonical(copy(manifest))
+        assertEquals(expected, BookSync.canonical(BookSync.merge(null, manifest)))
+        assertEquals(expected, BookSync.canonical(BookSync.merge(persisted, manifest)))
+        assertEquals(expected, BookSync.canonical(BookSync.merge(manifest, persisted)))
+
+        val reading = reading(persisted.getString("bookId")).put("negativeZero", -0.0)
+        assertEquals(BookSync.canonical(copy(reading)), BookSync.canonical(BookSync.mergeReading(null, reading)))
+    }
     @Test fun deletionUnionAndWholeTombstoneAreCommutativeAssociativeIdempotent()=runBlocking<Unit> {
         val state=fixture().seed()
         val a=copy(state).put("deletedChapters",JSONArray(listOf(1))).put("deletionClock",20)
@@ -249,9 +261,9 @@ class BookSyncRegressionTest {
             execSQL("DROP TABLE imported_books");execSQL("DROP TABLE imported_book_chapters");execSQL("DROP TABLE imported_book_reading");version=16
         }
         first.close()
-        val migrated=Room.databaseBuilder(context,PhoneCompanionDatabase::class.java,name).addMigrations(PhoneCompanionDatabase.MIGRATION_16_17,PhoneCompanionDatabase.MIGRATION_17_18,PhoneCompanionDatabase.MIGRATION_18_19).allowMainThreadQueries().build()
+        val migrated=Room.databaseBuilder(context,PhoneCompanionDatabase::class.java,name).addMigrations(PhoneCompanionDatabase.MIGRATION_16_17,PhoneCompanionDatabase.MIGRATION_17_18,PhoneCompanionDatabase.MIGRATION_18_19,PhoneCompanionDatabase.MIGRATION_19_20,PhoneCompanionDatabase.MIGRATION_20_21).allowMainThreadQueries().build()
         try {
-            assertEquals(article,migrated.phoneArticleDao().getById("existing"));assertTrue(migrated.bookDao().all().isEmpty());assertEquals(19,migrated.openHelper.readableDatabase.version)
+            assertEquals(article,migrated.phoneArticleDao().getById("existing"));assertTrue(migrated.bookDao().all().isEmpty());assertEquals(21,migrated.openHelper.readableDatabase.version)
         } finally {migrated.close();context.deleteDatabase(name)}
     }
 
@@ -288,7 +300,8 @@ class BookSyncRegressionTest {
             val manifest=LibrarySyncPayload.buildManifestRequestFromEntries("watch",emptyList(),emptyList()).put("success",true)
                 .put("supportsReaderPresets",false).put("supportsNoteManifestV2",false).put("supportsNoteAssetInventory",false).put("supportsBookSyncV1",modern)
             val frames=buildList {
-                add(ok("syncLibrary").put("supportsBookSyncV1",modern))
+                add(ok("syncLibrary").asLegacyPodJsProbe().put("supportsBookSyncV1",modern))
+                add(ok("syncAccount").put("boundUserId","owner"))
                 if(modern){add(reply("manifest").put("books",JSONArray().put(copy(state).put("contentAvailable",true))).put("missingBookIds",JSONArray()));add(readingReply())}
                 add(ok("syncLibrary","cursor"));add(manifest);add(ok("syncLibrary","complete").put("articles",JSONArray()))
                 add(ok("syncNotes").put("notes",JSONArray()));add(ok("syncLlmTokenUsage").put("records",JSONArray()));add(BluetoothSyncProtocol.buildSessionControlResponse(14,"complete"))
@@ -298,9 +311,12 @@ class BookSyncRegressionTest {
             val device=PhoneBluetoothWatchDevice("watch","11:22:33:44:55:66",1,"watch",supportsPersistentSession=true)
             val session=PhoneSyncSession(PhoneBluetoothSyncClient(context,log),device,"phone",PhoneSyncSession.Transport(ByteArrayInputStream(input.toByteArray()),output,"test",false,{}),true,false,false)
             val manager=PhoneBluetoothSyncManager(context,f.repo,com.lightningstudio.watchrss.phone.data.note.NoteRepository(f.db.noteDao(),"phone"),f.reader,
-                PhoneLlmTokenUsageRepository(f.db.llmTokenUsageDao()),"phone",log)
+                PhoneLlmTokenUsageRepository(f.db.llmTokenUsageDao()),"phone",log,
+                canSyncAccount={true},currentPhoneUserId={"owner"},buildAccountSyncRequest={_,_,_->JSONObject().put("action","syncAccount")})
             manager.syncAll(device,reusableSession=session)
             val wire=ByteArrayInputStream(output.toByteArray());val sent=buildList{while(wire.available()>0)add(BluetoothSyncProtocol.readFrame(wire))}
+            assertEquals(1,sent.count{it.optString("action")=="syncAccount"})
+            assertTrue(sent.indexOfFirst{it.optString("action")=="syncAccount"}<sent.indexOfFirst{it.optString("action")=="syncLibrary"&&it.optString("phase")=="manifest"})
             val library=sent.single{it.optString("action")=="syncLibrary"&&it.optString("phase")=="manifest"}
             assertEquals(if(modern)0 else 3,library.getJSONArray("articleManifest").length())
             assertEquals(if(modern)1 else 0,sent.count{it.optString("action")=="syncBooks"&&it.optString("phase")=="manifest"})

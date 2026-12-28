@@ -4,6 +4,7 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.ui.layout.onGloballyPositioned
 
+import com.lightningstudio.watchrss.phone.account.WatchAccountRefreshResult
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -67,6 +68,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -92,6 +94,8 @@ import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
+import com.lightningstudio.watchrss.phone.account.AccountSessionStatus
+import com.lightningstudio.watchrss.phone.account.rememberAccountSessionStatus
 import com.lightningstudio.watchrss.phone.account.AccountLoginAction
 import com.lightningstudio.watchrss.phone.account.AccountDeletionResult
 import com.lightningstudio.watchrss.phone.account.AccountSecurityStatus
@@ -124,11 +128,15 @@ import com.lightningstudio.watchrss.phone.ui.AdaptiveWindowScope
 import com.lightningstudio.watchrss.phone.ui.SupportContactInlineFooter
 import com.lightningstudio.watchrss.phone.ui.generateQRCode
 import com.lightningstudio.watchrss.phone.ui.theme.WatchRssPhoneTheme
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import com.lightningstudio.watchrss.phone.ui.releaseSmokeError
 
 class AccountActivity : ComponentActivity() {
     private var screenStartedAt: Long = 0L
@@ -158,13 +166,9 @@ class AccountActivity : ComponentActivity() {
                     usageTelemetry = container.usageTelemetry,
                     onBack = ::finish,
                     returnWhenCloudReady = returnWhenCloudReady,
+                    forceReauthentication = intent.getBooleanExtra(EXTRA_REAUTHENTICATE, false),
                     onLoginComplete = {
-                        if (finishAfterLogin) {
-                            lifecycleScope.launch {
-                                container.appAccessCoordinator.reconcile()
-                                finish()
-                            }
-                        }
+                        if (finishAfterLogin) finish()
                     },
                     loginWithPasskey = passkeyCoordinator::login,
                     createPasskey = passkeyCoordinator::createPasskey,
@@ -196,14 +200,16 @@ class AccountActivity : ComponentActivity() {
     }
 
     companion object {
+        internal const val EXTRA_REAUTHENTICATE = "same_account_reauthentication"
         private const val EXTRA_SECTION = "account_section"
         private const val EXTRA_RETURN_WHEN_CLOUD_READY = "return_when_cloud_ready"
         private const val EXTRA_FINISH_AFTER_LOGIN =
             "com.lightningstudio.watchrss.phone.extra.FINISH_AFTER_LOGIN"
 
         fun createIntent(context: Context, finishAfterLogin: Boolean = false, section: AccountSection = AccountSection.ROOT,
-            returnWhenCloudReady: Boolean = false): Intent =
+            returnWhenCloudReady: Boolean = false, reauthenticate: Boolean = false): Intent =
             Intent(context, AccountActivity::class.java).apply {
+                putExtra(EXTRA_REAUTHENTICATE, reauthenticate)
                 putExtra(EXTRA_FINISH_AFTER_LOGIN, finishAfterLogin)
                 putExtra(EXTRA_SECTION, section.name)
                 putExtra(EXTRA_RETURN_WHEN_CLOUD_READY, returnWhenCloudReady)
@@ -262,18 +268,47 @@ internal fun AccountScreen(
     leadingPane: (@Composable () -> Unit)? = null,
     initialSection: AccountSection = AccountSection.ROOT,
     /** Opened from watch pairing for the cloud key: go straight back once the key exists, and Back returns there too. */
-    returnWhenCloudReady: Boolean = false
+    returnWhenCloudReady: Boolean = false,
+    forceReauthentication: Boolean = false,
+    accessCoordinatorOverride: com.lightningstudio.watchrss.phone.account.AppAccessCoordinator? = null,
+    membershipLinksOverride: com.lightningstudio.watchrss.phone.rollout.WeChatMembershipLinks? = null,
+    isAccountPageActive: () -> Boolean = { true }
 ) {
     val session by accountRepository.session.collectAsState()
+    var authenticationCompleted by rememberSaveable { mutableStateOf(false) }
+    // Save only safe categories and their owner, never an exception or its response body.
+    var authorizationFailure by rememberSaveable { mutableStateOf<AccountAuthorizationFailure?>(null) }
+    var authorizationOwner by rememberSaveable { mutableStateOf<String?>(null) }
+    var forceReauthenticationConsumed by rememberSaveable { mutableStateOf(false) }
+    val sessionStatus = rememberAccountSessionStatus(accountRepository)
+    val hasUsableSession = sessionStatus == AccountSessionStatus.USABLE
+    val sessionExpired = sessionStatus == AccountSessionStatus.EXPIRED
+    LaunchedEffect(forceReauthentication) {
+        if (forceReauthentication && !forceReauthenticationConsumed) {
+            forceReauthenticationConsumed = true
+            accountRepository.beginSameAccountReauthentication()
+        }
+    }
     val context = LocalContext.current
     val tipManager = LocalTipManager.current
-    val accessCoordinator = (context.applicationContext as PhoneCompanionApplication).container.appAccessCoordinator
+    val accessCoordinator = accessCoordinatorOverride ?: (context.applicationContext as PhoneCompanionApplication).container.appAccessCoordinator
     val appAccessState by accessCoordinator.state.collectAsState()
     val cloudSyncState by cloudSyncService.state.collectAsState()
+    val cloudEntryAllowed = (context.applicationContext as? PhoneCompanionApplication)?.container?.let {
+        com.lightningstudio.watchrss.phone.cloud.rememberCloudSyncEntryAllowed(it)
+    } ?: cloudSyncService.canOpenCloudSync()
     val coroutineScope = rememberCoroutineScope()
-    var page by rememberSaveable(session?.userId) {
-        mutableStateOf(if (initialSection == AccountSection.CLOUD_SYNC && session != null) AccountPage.CLOUD_SYNC else AccountPage.ROOT)
+    var page by rememberSaveable {
+        mutableStateOf(if (initialSection == AccountSection.CLOUD_SYNC && cloudEntryAllowed) AccountPage.CLOUD_SYNC else AccountPage.ROOT)
     }
+    var showCloudInventory by remember(session?.userId) { mutableStateOf(false) }
+    LaunchedEffect(cloudEntryAllowed) {
+        if (!cloudEntryAllowed) {
+            page = AccountPage.ROOT
+            showCloudInventory = false
+        }
+    }
+    val purchaseLauncher = rememberWeChatPurchaseLauncher(membershipLinksOverride)
     val sectionRequester = remember { BringIntoViewRequester() }
     var sectionReady by remember(session?.userId, initialSection) { mutableStateOf(false) }
     val sectionAnchor = Modifier.bringIntoViewRequester(sectionRequester)
@@ -291,6 +326,7 @@ internal fun AccountScreen(
     var otpResendAvailableAt by rememberSaveable { mutableLongStateOf(0L) }
     var elapsedRealtime by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var busy by remember { mutableStateOf(false) }
+    var loggingOut by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var registeredPasskeys by remember(session?.userId) {
@@ -337,11 +373,36 @@ internal fun AccountScreen(
     var paymentOrders by remember(session?.userId) { mutableStateOf<List<AppPaymentOrder>>(emptyList()) }
     var paymentOrdersLoading by remember(session?.userId) { mutableStateOf(session != null) }
     var showPaymentAgreement by remember { mutableStateOf(false) }
+    var showCloudPurchaseHelp by remember { mutableStateOf(false) }
+    val membershipPurchase = remember(session?.userId) { MembershipPurchaseState<AccountPage>() }
+    var membershipRefreshRevision by remember(session?.userId) { mutableStateOf(0) }
+    var paymentOrdersRevision by remember(session?.userId) { mutableStateOf(0) }
     var pendingRefundOrder by remember { mutableStateOf<AppPaymentOrder?>(null) }
     var refundVerificationToken by remember { mutableStateOf<String?>(null) }
     var deleteVerificationToken by remember { mutableStateOf<String?>(null) }
     var accountDeletionResult by remember { mutableStateOf<AccountDeletionResult?>(null) }
     val canManageTotp = session != null
+
+    fun openCloudMembership(source: AccountPage, authenticated: Boolean) {
+        val launcher = purchaseLauncher ?: return
+        if (busy || launcher.busy || showCloudPurchaseHelp) return
+        val snapshot = accountRepository.captureWeChatPurchaseSession(session, authenticated) ?: return
+        launcher.launch(
+            isPageActive = { isAccountPageActive() && page == source && !showCloudInventory },
+            withCurrentSession = { action -> accountRepository.withCurrentWeChatPurchaseSession(snapshot, action) },
+            requestHandoff = if (authenticated) {
+                suspend { accountRepository.createWeChatHandoff(snapshot) }
+            } else {
+                null
+            },
+            onNoHandler = { showCloudPurchaseHelp = true }
+        )
+    }
+
+    fun closeAccount() {
+        purchaseLauncher?.cancelPending()
+        onBack()
+    }
 
     LaunchedEffect(session?.userId) {
         if (session == null) {
@@ -356,7 +417,7 @@ internal fun AccountScreen(
         passkeysLoading = false
     }
 
-    LaunchedEffect(session?.userId) {
+    LaunchedEffect(session?.userId, paymentOrdersRevision) {
         if (session == null) {
             paymentOrders = emptyList()
             paymentOrdersLoading = false
@@ -375,8 +436,13 @@ internal fun AccountScreen(
         }
         repeat(120) {
             delay(5_000)
-            val refreshed = paymentOrders.map { order ->
-                if (order.status == "refund_pending") {
+            val snapshot = if (paymentOrders.any { it.status == "refund_pending" && it.provider == "xunhupay" }) {
+                runCatching { accountRepository.paymentOrders() }.getOrDefault(paymentOrders)
+            } else {
+                paymentOrders
+            }
+            val refreshed = snapshot.map { order ->
+                if (order.status == "refund_pending" && order.provider != "xunhupay") {
                     runCatching { accountRepository.paymentOrder(order.orderId) }.getOrDefault(order)
                 } else {
                     order
@@ -497,8 +563,73 @@ internal fun AccountScreen(
         securityVerificationInput = ""
     }
 
+    suspend fun completeAuthentication() {
+        val owner = accountRepository.session.value?.userId ?: return
+        val result = completePhoneAccountAuthentication(accessCoordinator)
+        if (accountRepository.session.value?.userId != owner) return
+        authorizationOwner = owner
+        authenticationCompleted = result == WatchAccountRefreshResult.Ready
+        authorizationFailure = when (result) {
+            WatchAccountRefreshResult.Ready -> null
+            is WatchAccountRefreshResult.AccountUnrecoverable -> AccountAuthorizationFailure.ACCOUNT_UNRECOVERABLE
+            is WatchAccountRefreshResult.DeviceVerificationRequired -> AccountAuthorizationFailure.DEVICE_VERIFICATION_REQUIRED
+            is WatchAccountRefreshResult.TemporaryFailure -> AccountAuthorizationFailure.TEMPORARY_FAILURE
+        }
+        when (result) {
+            WatchAccountRefreshResult.Ready -> {
+                message = "登录成功"
+                error = null
+                onLoginComplete()
+            }
+            is WatchAccountRefreshResult.AccountUnrecoverable -> {
+                // The newly signed-in account was rejected: pause it without releasing cloud custody.
+                accountRepository.beginSameAccountReauthentication()
+                loginProgress = null
+                password = ""
+                otp = ""
+                passwordTotp = ""
+                otpResendAvailableAt = 0L
+                message = null
+                error = "登录已失效，请重新登录"
+            }
+            else -> {
+                message = null
+                error = null // The authorization panel shows the typed reason beside its retry action.
+            }
+        }
+    }
+
+    val authorizationMatchesAccount = authorizationOwner != null && authorizationOwner == session?.userId
+    val pendingAuthorizationFailure = authorizationFailure.takeIf {
+        authorizationMatchesAccount && it != AccountAuthorizationFailure.ACCOUNT_UNRECOVERABLE
+    }
+    val accountError = if (authorizationMatchesAccount &&
+        authorizationFailure == AccountAuthorizationFailure.ACCOUNT_UNRECOVERABLE
+    ) "登录已失效，请重新登录" else error
+    val forceLoginPending = forceReauthentication && !authenticationCompleted &&
+        (authorizationOwner == null || authorizationMatchesAccount)
     val accountControls: @Composable ColumnScope.(() -> Unit) -> Unit = { onCloudSyncClick ->
-        if (session == null) {
+        if (pendingAuthorizationFailure != null) {
+            Text("设备授权尚未完成", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text(
+                when (pendingAuthorizationFailure) {
+                    AccountAuthorizationFailure.DEVICE_VERIFICATION_REQUIRED -> "手机设备身份需要验证，请重试设备授权"
+                    else -> "账号服务暂时不可用，请稍后重试"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Button(
+                onClick = {
+                    runAction {
+                        if (accountRepository.session.value?.userId != authorizationOwner) return@runAction
+                        busy = true
+                        try { completeAuthentication() } finally { busy = false }
+                    }
+                },
+                enabled = !busy
+            ) { Text(if (busy) "正在重试…" else "重试设备授权") }
+        } else if (!hasUsableSession || forceLoginPending) {
             Text(
                 "登录",
                 style = MaterialTheme.typography.titleLarge,
@@ -526,13 +657,12 @@ internal fun AccountScreen(
                         .semantics { contentType = ContentType.PhoneNumber }
                 )
             }
-            fun applyLoginProgress(progress: LoginProgress) {
+            suspend fun applyLoginProgress(progress: LoginProgress) {
                 loginProgress = progress
                 progress.session?.let { signedIn ->
-                    message = "登录成功"
                     usageTelemetry.recordAccountSignedIn(signedIn.userId)
                     tipManager?.recordEvent(TipEvents.ACCOUNT_SIGNED_IN)
-                    onLoginComplete()
+                    completeAuthentication()
                 } ?: run {
                     // Two-step sign-in: move straight to the next factor instead of
                     // leaving the user on the one that just succeeded.
@@ -622,10 +752,11 @@ internal fun AccountScreen(
                                 runAction {
                                     busy = true
                                     error = null
+                                    authorizationFailure = null
                                     runCatching {
                                         val progress = loginProgress ?: accountRepository.startLogin(phone)
                                         accountRepository.loginWithPasswordFactor(progress.transactionId, password)
-                                    }.onSuccess(::applyLoginProgress)
+                                    }.onSuccess { applyLoginProgress(it) }
                                         .onFailure { error = it.message ?: "密码验证失败" }
                                     busy = false
                                 }
@@ -649,6 +780,7 @@ internal fun AccountScreen(
                                     runAction {
                                         busy = true
                                         error = null
+                                        authorizationFailure = null
                                         runCatching {
                                             val progress = loginProgress ?: accountRepository.startLogin(phone)
                                             loginProgress = progress
@@ -683,10 +815,11 @@ internal fun AccountScreen(
                                 runAction {
                                     busy = true
                                     error = null
+                                    authorizationFailure = null
                                     runCatching {
                                         val progress = loginProgress ?: accountRepository.startLogin(phone)
                                         accountRepository.verifyPhoneOtpFactor(progress.transactionId, otp)
-                                    }.onSuccess(::applyLoginProgress)
+                                    }.onSuccess { applyLoginProgress(it) }
                                         .onFailure { error = accountLoginErrorMessage(AccountLoginAction.VERIFY_OTP, it) }
                                     busy = false
                                 }
@@ -714,6 +847,7 @@ internal fun AccountScreen(
                                 runAction {
                                     busy = true
                                     error = null
+                                    authorizationFailure = null
                                     runCatching {
                                         val progress = loginProgress ?: accountRepository.startLogin(phone)
                                         accountRepository.verifyTotpFactor(
@@ -721,7 +855,7 @@ internal fun AccountScreen(
                                             passwordTotp
                                         )
                                     }
-                                        .onSuccess(::applyLoginProgress)
+                                        .onSuccess { applyLoginProgress(it) }
                                         .onFailure { error = it.message ?: "动态验证码无效" }
                                     busy = false
                                 }
@@ -741,10 +875,11 @@ internal fun AccountScreen(
                                 runAction {
                                     busy = true
                                     error = null
+                                    authorizationFailure = null
                                     runCatching {
                                         val progress = loginProgress ?: accountRepository.startLogin(phone)
                                         loginWithPasskey(phone, progress.transactionId)
-                                    }.onSuccess(::applyLoginProgress)
+                                    }.onSuccess { applyLoginProgress(it) }
                                         .onFailure {
                                             Log.w(ACCOUNT_LOG_TAG, "Passkey login failed", it)
                                             error = accountLoginErrorMessage(AccountLoginAction.PASSKEY_LOGIN, it)
@@ -957,36 +1092,43 @@ internal fun AccountScreen(
                 enabled = !busy && !totpLoading,
                 modifier = Modifier.fillMaxWidth()
             ) { Text("添加 TOTP 验证器") }
-            CloudSyncEntryCard(
+            if (cloudEntryAllowed) CloudSyncEntryCard(
                 summary = cloudSyncMenuSummary(
                     member = cloudSyncState.member,
                     hasLocalKey = cloudSyncService.hasLocalAccountKey()
                 ),
-                enabled = !busy && appAccessState is AppAccessState.Authorized,
+                enabled = !busy,
                 onClick = onCloudSyncClick
             )
             val pairingContext = LocalContext.current
             Button(
-                onClick = { pairingContext.startActivity(WatchPairingActivity.createIntent(pairingContext)) },
+                onClick = { WatchPairingActivity.launch(pairingContext) },
                 enabled = !busy && appAccessState is AppAccessState.Authorized,
                 modifier = Modifier.fillMaxWidth()
             ) { Text("扫码绑定手表") }
             OutlinedButton(
                 onClick = {
+                    val expected = session
+                    busy = true
+                    loggingOut = true
                     runAction {
-                        busy = true
-                        runCatching { accessCoordinator.logout() }
-                            .onSuccess { released ->
-                                message = if (released) "已退出登录并释放名额" else "已在本机退出；名额将在联网后释放"
-                            }
-                            .onFailure { error = it.message ?: "退出失败" }
-                        busy = false
+                        try {
+                            val released = withContext(Dispatchers.IO) { accessCoordinator.logout(expected) }
+                            message = if (released) "已退出登录并释放名额" else "已在本机退出；名额将在联网后释放"
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            error = failure.message ?: "退出失败"
+                        } finally {
+                            loggingOut = false
+                            busy = false
+                        }
                     }
                 },
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("退出登录")
+                Text(if (loggingOut) "正在退出登录…" else "退出登录")
             }
             OutlinedButton(
                 onClick = {
@@ -1029,10 +1171,13 @@ internal fun AccountScreen(
         }
     }
 
-    var showCloudInventory by remember(session?.userId) { mutableStateOf(false) }
+    val cloudPaneError = rememberCloudPaneError(session?.userId, cloudSyncState.lastCompletedAt)
+    var cloudPaneMessage by remember(session?.userId) { mutableStateOf<String?>(null) }
 
     fun openCloudSync() {
+        if (!cloudSyncService.canOpenCloudSync()) return
         if (page == AccountPage.CLOUD_SYNC || paneTransition != null) return
+        purchaseLauncher?.cancelPending()
         page = AccountPage.CLOUD_SYNC
         if (leadingPane != null) {
             completePaneTransition(AccountPaneTransition.OPENING_CLOUD)
@@ -1040,9 +1185,10 @@ internal fun AccountScreen(
     }
 
     fun leaveCloudSync() {
-        if (returnWhenCloudReady) { onBack(); return }
+        if (returnWhenCloudReady) { closeAccount(); return }
         if (page != AccountPage.CLOUD_SYNC || paneTransition != null) return
         if (showCloudInventory) { showCloudInventory = false; return }
+        purchaseLauncher?.cancelPending()
         page = AccountPage.ROOT
         if (leadingPane != null) {
             completePaneTransition(AccountPaneTransition.CLOSING_CLOUD)
@@ -1052,7 +1198,7 @@ internal fun AccountScreen(
     if (returnWhenCloudReady) {
         LaunchedEffect(session?.userId) {
             while (session != null) {
-                if (cloudSyncService.hasLocalAccountKey()) { onBack(); break }
+                if (cloudSyncService.hasLocalAccountKey()) { closeAccount(); break }
                 delay(800)
             }
         }
@@ -1060,7 +1206,7 @@ internal fun AccountScreen(
 
     BackHandler(enabled = true) {
         if (paneTransition != null) return@BackHandler
-        if (page == AccountPage.CLOUD_SYNC) leaveCloudSync() else onBack()
+        if (page == AccountPage.CLOUD_SYNC) leaveCloudSync() else closeAccount()
     }
 
     if (showAddMethodDialog) {
@@ -1686,6 +1832,28 @@ internal fun AccountScreen(
         )
     }
 
+    MembershipPurchaseDialogs(
+        state = membershipPurchase,
+        visiblePage = page.takeIf { isAccountPageActive() },
+        ownerId = session?.userId?.takeIf { accountRepository.hasUsableSession },
+        repository = accountRepository,
+        onWeChat = { source -> openCloudMembership(source, authenticated = accountRepository.hasUsableSession) },
+        onPaid = { ownerId ->
+            membershipRefreshRevision++
+            paymentOrdersRevision++
+            if (page != AccountPage.CLOUD_SYNC) {
+                coroutineScope.launch {
+                    runCatching { cloudSyncService.loadMembership(ownerId) }
+                }
+            }
+        },
+        onCheckoutClosed = { paymentOrdersRevision++ }
+    )
+
+    if (showCloudPurchaseHelp) {
+        WeChatPurchaseFallbackDialog(onDismiss = { showCloudPurchaseHelp = false })
+    }
+
     if (showPaymentAgreement) {
         PaidServiceAgreementDialog(
             onOpenAgreement = {
@@ -1726,7 +1894,7 @@ internal fun AccountScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("订单 ${refundOrder.merchantOrderId} 将全额原路退回 ¥${refundOrder.amountFen / 100}。")
-                    Text("退款成功后立即减少 3 台手机容量；若设备超额，系统会自动撤销最早激活的设备。该操作不可撤销。")
+                    Text(refundConsequenceText(refundOrder))
                 }
             },
             confirmButton = {
@@ -1736,21 +1904,30 @@ internal fun AccountScreen(
                             busy = true
                             runCatching {
                                 accountRepository.refundPaymentOrder(
-                                    refundOrder.orderId,
-                                    refundToken,
-                                    "refund-${refundOrder.orderId}"
+                                    refundOrder,
+                                    refundToken
                                 )
                             }.onSuccess { updated ->
-                                paymentOrders = accountRepository.paymentOrders()
-                                accessCoordinator.reconcile()
+                                pendingRefundOrder = null
+                                refundVerificationToken = null
+                                paymentOrders = paymentOrders.map { order ->
+                                    if (order.orderId == updated.orderId) updated else order
+                                }
+                                paymentOrdersRevision++
                                 message = when (updated.status) {
-                                    "refunded" -> "退款成功，授权容量已回收"
+                                    "refunded" -> if (refundOrder.isCloudMembership) "退款成功，云会员权益已回收"
+                                    else "退款成功，授权容量已回收"
                                     "refund_pending" -> "退款申请已提交，正在等待支付渠道处理"
                                     else -> "退款未完成，请稍后重试"
                                 }
+                                runCatching { accessCoordinator.reconcile() }
+                                    .onFailure { error = it.message ?: "权益刷新失败" }
+                            }.onFailure {
                                 pendingRefundOrder = null
                                 refundVerificationToken = null
-                            }.onFailure { error = it.message ?: "退款失败" }
+                                paymentOrdersRevision++
+                                error = it.message ?: "退款失败"
+                            }
                             busy = false
                         }
                     },
@@ -1846,14 +2023,25 @@ internal fun AccountScreen(
         )
     }
 
-    LaunchedEffect(sectionReady, paymentOrdersLoading) {
-        if (sectionReady && !paymentOrdersLoading) sectionRequester.bringIntoView()
+    LaunchedEffect(sectionReady, paymentOrdersLoading, sessionExpired) {
+        if (sectionReady && !paymentOrdersLoading && !sessionExpired) sectionRequester.bringIntoView()
     }
 
     AdaptiveWindowScope(modifier = Modifier.fillMaxSize()) { windowInfo ->
         val rootPane: @Composable () -> Unit = {
-            AccountPageScaffold(title = "账号", onBack = onBack) {
+            AccountPageScaffold(title = "账号", onBack = ::closeAccount, scrollToTop = sessionExpired) {
+                if (sessionExpired && !forceLoginPending) {
+                    AccountReauthenticationCard {
+                        context.startActivity(AccountActivity.createIntent(context, finishAfterLogin = true, reauthenticate = true))
+                    }
+                }
+                if (forceLoginPending) {
+                    accountControls(::openCloudSync)
+                    AccountFeedback(message = message, error = accountError)
+                    return@AccountPageScaffold
+                }
                 AccountIdentityPanel(summary = session?.phoneMasked ?: "未登录")
+                PublicLegalLinks()
                 val accessSummary = when (val access = appAccessState) {
                     is AppAccessState.Authorized -> access.summary
                     is AppAccessState.PurchaseRequired -> access.summary
@@ -1875,7 +2063,7 @@ internal fun AccountScreen(
                             }
                             PaidAccessTransparencyCard(
                                 product = accessSummary.product,
-                                compact = true
+                                compact = false
                             )
                             Button(onClick = { showPaymentAgreement = true }) {
                                 Text("购买手机版设备授权 ¥6")
@@ -1889,10 +2077,24 @@ internal fun AccountScreen(
                             Modifier.padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Text("订单与退款", fontWeight = FontWeight.SemiBold,
-                                modifier = if (initialSection == AccountSection.ORDERS) sectionAnchor else Modifier)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "订单与退款",
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f).then(
+                                        if (initialSection == AccountSection.ORDERS) sectionAnchor else Modifier
+                                    )
+                                )
+                                TextButton(
+                                    onClick = { paymentOrdersRevision++ },
+                                    enabled = !paymentOrdersLoading
+                                ) { Text("刷新订单") }
+                            }
                             Text(
-                                "订单对应的是手机版设备授权包，不是哔哩哔哩、抖音或WatchRSS云会员。",
+                                "查看手机版设备授权包和云会员的订单。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1907,6 +2109,14 @@ internal fun AccountScreen(
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
+                                        if (order.isXunhuMembership && order.status == "pending") {
+                                            TextButton(
+                                                onClick = {
+                                                    membershipPurchase.resume(AccountPage.ROOT, order)
+                                                },
+                                                enabled = !busy && hasUsableSession
+                                            ) { Text("继续支付") }
+                                        }
                                         if (order.refundable) {
                                             TextButton(
                                                 onClick = {
@@ -1929,22 +2139,86 @@ internal fun AccountScreen(
                         }
                     }
                 }
-                accountControls(::openCloudSync)
+                if (!sessionExpired) accountControls(::openCloudSync)
+                if (cloudEntryAllowed && !hasUsableSession) {
+                    CloudSyncEntryCard(
+                        summary = if (sessionExpired) "登录已过期" else "登录后可管理云同步",
+                        enabled = !busy,
+                        onClick = ::openCloudSync
+                    )
+                }
+                if (cloudEntryAllowed && page == AccountPage.ROOT && !hasUsableSession) {
+                    CloudMembershipPurchaseButton(enabled = !busy && purchaseLauncher?.busy == false) {
+                        membershipPurchase.open(AccountPage.ROOT)
+                    }
+                }
                 if (page == AccountPage.ROOT) {
-                    AccountFeedback(message = message, error = error)
+                    AccountFeedback(message = message, error = accountError)
                 }
             }
         }
         val cloudPane: @Composable () -> Unit = {
-            androidx.compose.runtime.key(showCloudInventory) {
-                AccountPageScaffold(
+            androidx.compose.runtime.key(showCloudInventory, session?.userId) {
+                val paneAlive = remember { java.util.concurrent.atomic.AtomicBoolean(true) }
+                DisposableEffect(paneAlive) { onDispose { paneAlive.set(false) } }
+                fun acceptsCloudFeedback(owner: String): Boolean =
+                    paneAlive.get() && page == AccountPage.CLOUD_SYNC && !showCloudInventory &&
+                        accountRepository.session.value?.userId == owner
+
+                val resetOwner = session?.userId
+                var resetScreen by remember(resetOwner) { mutableStateOf<Boolean?>(null) }
+                var checkedReset by remember(resetOwner) { mutableStateOf(false) }
+                LaunchedEffect(resetOwner, page, showCloudInventory, sessionStatus) {
+                    if (page != AccountPage.CLOUD_SYNC || showCloudInventory || !hasUsableSession) {
+                        checkedReset = false
+                        resetScreen = null
+                    } else if (resetOwner != null && !checkedReset) {
+                        checkedReset = true
+                        if (accountRepository.hasUsableSession && cloudSyncService.hasPendingCloudStorageReset(resetOwner)) {
+                            resetScreen = true
+                        }
+                    }
+                }
+                val resumeReset = resetScreen
+                if (resumeReset != null && resetOwner != null && page == AccountPage.CLOUD_SYNC &&
+                    hasUsableSession) {
+                    com.lightningstudio.watchrss.phone.cloud.CloudStorageResetScreen(
+                        service = cloudSyncService,
+                        userId = resetOwner,
+                        resume = resumeReset,
+                        onClose = { resetMessage ->
+                            cloudPaneMessage = resetMessage
+                            cloudPaneError.value = null
+                            resetScreen = null
+                        }
+                    )
+                } else AccountPageScaffold(
                     title = if (showCloudInventory) "频道云库存" else "云同步",
                     onBack = ::leaveCloudSync,
-                    backEnabled = paneTransition == null
+                    backEnabled = paneTransition == null,
+                    scrollToTop = sessionExpired
                 ) {
                     val activeSession = session
-                    if (activeSession == null) {
-                        Text("登录后可管理云同步。")
+                    if (!cloudEntryAllowed) {
+                        return@AccountPageScaffold
+                    }
+                    if (activeSession == null || !hasUsableSession) {
+                        val onLogin = {
+                            context.startActivity(AccountActivity.createIntent(
+                                context, finishAfterLogin = true, reauthenticate = sessionExpired
+                            ))
+                        }
+                        if (sessionExpired) {
+                            AccountReauthenticationCard(cloud = true, onLogin = onLogin)
+                        } else {
+                            Text("登录后可管理云同步。")
+                            Button(onClick = onLogin) { Text("去登录") }
+                        }
+                        if (!showCloudInventory) {
+                            CloudMembershipPurchaseButton(enabled = !busy && purchaseLauncher?.busy == false) {
+                                membershipPurchase.open(AccountPage.CLOUD_SYNC)
+                            }
+                        }
                     } else if (showCloudInventory) {
                         com.lightningstudio.watchrss.phone.cloud.CloudInventoryPanel(
                             service = cloudSyncService, userId = activeSession.userId,
@@ -1953,26 +2227,41 @@ internal fun AccountScreen(
                     } else {
                         CloudAccountPanel(
                             service = cloudSyncService,
-                            onOpenInventory = { showCloudInventory = true },
+                            onOpenInventory = {
+                                purchaseLauncher?.cancelPending()
+                                showCloudInventory = true
+                            },
+                            purchaseReturnRevision = (purchaseLauncher?.returnRevision ?: 0) + membershipRefreshRevision,
+                            purchaseEnabled = purchaseLauncher?.busy == false,
+                            onPurchase = { membershipPurchase.open(AccountPage.CLOUD_SYNC) },
                             userId = activeSession.userId,
+                            onOpenCloudReset = { resetScreen = false },
+                            refreshActive = page == AccountPage.CLOUD_SYNC,
                             busy = busy,
                             runAction = runAction,
                             onBusyChange = { busy = it },
                             onMessage = {
-                                message = it
-                                error = null
-                                if (it == "加密云备份已启用") {
-                                    tipManager?.recordEvent(TipEvents.CLOUD_ENCRYPTION_ENABLED)
+                                if (acceptsCloudFeedback(activeSession.userId)) {
+                                    cloudPaneMessage = it
+                                    cloudPaneError.value = null
+                                    if (it == "加密云备份已启用") {
+                                        tipManager?.recordEvent(TipEvents.CLOUD_ENCRYPTION_ENABLED)
+                                    }
                                 }
                             },
                             onError = {
-                                error = it
-                                message = null
+                                if (acceptsCloudFeedback(activeSession.userId)) {
+                                    cloudPaneError.value = it
+                                    cloudPaneMessage = null
+                                }
                             }
                         )
                     }
                     if (page == AccountPage.CLOUD_SYNC) {
-                        AccountFeedback(message = message, error = error)
+                        AccountFeedback(
+                            message = cloudPaneMessage.takeUnless { !showCloudInventory && it == cloudSyncState.message },
+                            error = cloudPaneError.value
+                        )
                     }
                 }
             }
@@ -2052,8 +2341,13 @@ private fun AccountPageScaffold(
     title: String,
     onBack: () -> Unit,
     backEnabled: Boolean = true,
+    scrollToTop: Boolean = false,
     content: @Composable ColumnScope.() -> Unit
 ) {
+    val scroll = rememberScrollState()
+    LaunchedEffect(scrollToTop) {
+        if (scrollToTop) scroll.scrollTo(0)
+    }
     AdaptiveWindowScope(modifier = Modifier.fillMaxSize()) { windowInfo ->
         Scaffold(
             topBar = {
@@ -2079,7 +2373,7 @@ private fun AccountPageScaffold(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
+                            .verticalScroll(scroll)
                             .padding(
                                 horizontal = if (windowInfo.isMediumOrExpanded) 32.dp else 20.dp,
                                 vertical = 20.dp
@@ -2145,6 +2439,10 @@ private fun CloudSyncEntryCard(
 }
 
 @Composable
+internal fun rememberCloudPaneError(userId: String?, lastCompletedAt: Long) =
+    remember(userId, lastCompletedAt) { mutableStateOf<String?>(null) }
+
+@Composable
 private fun AccountFeedback(message: String?, error: String?) {
     message?.let {
         Text(
@@ -2157,6 +2455,7 @@ private fun AccountFeedback(message: String?, error: String?) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
                 text = it,
+                modifier = Modifier.releaseSmokeError(),
                 color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodyMedium
             )
@@ -2311,4 +2610,38 @@ internal fun trialRemainingText(expiresAtMillis: Long?, nowMillis: Long): String
     }
 }
 
+private enum class AccountAuthorizationFailure {
+    ACCOUNT_UNRECOVERABLE, DEVICE_VERIFICATION_REQUIRED, TEMPORARY_FAILURE
+}
+
 private const val MAX_PASSKEY_DISPLAY_NAME_CHARS = 64
+
+@Composable
+internal fun AccountReauthenticationCard(cloud: Boolean = false, onLogin: () -> Unit) {
+    ElevatedCard(
+        modifier = Modifier.fillMaxWidth(),
+        colors = androidx.compose.material3.CardDefaults.elevatedCardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer,
+            contentColor = MaterialTheme.colorScheme.onErrorContainer
+        )
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                if (cloud) "登录已过期，请重新登录以继续云同步" else "登录已过期，请重新登录",
+                fontWeight = FontWeight.SemiBold
+            )
+            Button(onClick = onLogin) { Text("重新登录") }
+        }
+    }
+}
+
+/** The real login-completion callback always runs device authorization reconciliation. */
+internal suspend fun completePhoneAccountAuthentication(coordinator: com.lightningstudio.watchrss.phone.account.AppAccessCoordinator) = coordinator.reconcile()
+
+
+internal fun refundConsequenceText(order: AppPaymentOrder): String =
+    if (order.isCloudMembership) {
+        "退款成功后，只回收本订单剩余的云会员时长。退款不可撤销。"
+    } else {
+        "退款成功后立即减少 3 台手机容量；若设备超额，系统会自动撤销最早激活的设备。该操作不可撤销。"
+    }

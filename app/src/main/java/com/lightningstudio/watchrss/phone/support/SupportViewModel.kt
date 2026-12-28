@@ -33,7 +33,8 @@ class SupportViewModel internal constructor(
     constructor(application: Application) : this(
         application,
         (application as PhoneCompanionApplication).container.accountRepository.session,
-        SupportClient(AccountEnvironment.active(application), (application as PhoneCompanionApplication).container.accountRepository.session)
+        SupportClient(AccountEnvironment.active(application), (application as PhoneCompanionApplication).container.accountRepository.session,
+            application.container.accountRepository::recordAuthenticationResponse)
     )
     private val mutable = MutableStateFlow(SupportState())
     val state = mutable.asStateFlow()
@@ -42,19 +43,7 @@ class SupportViewModel internal constructor(
     private val receipts = application.getSharedPreferences("support_log_receipts", 0)
     internal var uploadLogs: suspend (String, (String) -> Unit) -> String = { text, progress -> SupportLogUploader(application).upload(text, progress) }
     internal var collectLogs: suspend () -> Pair<String, String> = {
-        val app = application as PhoneCompanionApplication
-        val watch = kotlinx.coroutines.withTimeoutOrNull(12_000) {
-            try { app.container.bluetoothSyncManager.collectWatchDebugLog().text }
-            catch (e: CancellationException) { throw e }
-            catch (_: Exception) { null }
-        }
-        val phone = withContext(Dispatchers.IO) {
-            val process = ProcessBuilder("logcat", "-d", "-t", "1500", "--pid=${android.os.Process.myPid()}").start()
-            try { process.inputStream.bufferedReader().use { it.readText().takeLast(250_000) } }
-            finally { process.destroy() }
-        }
-        val text = withContext(Dispatchers.IO) { app.container.bluetoothDebugLog.snapshot(watch) + "\n===== Phone application log =====\n" + phone }
-        redactSupportLog(text) to if (watch == null) "未能读取手表日志，本次上传了手机诊断日志。" else "已包含手机和手表诊断日志。"
+        (application as PhoneCompanionApplication).container.diagnosticLogCollector.collect()
     }
 
     fun declineLogs(id: String) {
@@ -73,7 +62,7 @@ class SupportViewModel internal constructor(
             try {
                 val (text, detail) = collectLogs()
                 val code = uploadLogs(text) { progress -> if (mutable.value.user == user) updateMessage(id) { it.copy(logDetail = progress) } }
-                check(code.matches(Regex("[0-9]{6}"))) { "日志上传服务未返回有效报错代码" }
+                check(code.matches(Regex("[0-9]{6}"))) { "日志上传服务未返回有效日志码" }
                 if (mutable.value.user == user) {
                     saveReceipt(id, "uploaded", code)
                     updateMessage(id) { it.copy(logState = "uploaded", logCode = code, logDetail = detail) }
@@ -99,7 +88,7 @@ class SupportViewModel internal constructor(
     init {
         viewModelScope.launch {
             sessions.collect { session ->
-                val user = session?.takeUnless { it.isExpired }?.userId
+                val user = session?.takeUnless { !it.isUsableForAuthentication }?.userId
                 if (mutable.value.user != user || mutable.value.loading && user == null) {
                     operation?.cancel(); uploadOperation?.cancel(); client.cancel()
                     mutable.value = SupportState(user = user, loading = user != null)

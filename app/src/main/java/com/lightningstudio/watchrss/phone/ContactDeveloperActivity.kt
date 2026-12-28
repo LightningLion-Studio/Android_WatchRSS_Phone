@@ -164,7 +164,7 @@ fun ContactDeveloperScreen(
                                         onClick = {
                                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                             clipboard.setPrimaryClip(ClipData.newPlainText("QQ群号", WATCH_RSS_QQ_GROUP_NUMBER))
-                                            Toast.makeText(context, "群号已复制", Toast.LENGTH_SHORT).show()
+                                            LatestToast.show(context, "群号已复制")
                                         },
                                         modifier = Modifier.weight(1f)
                                     ) {
@@ -174,7 +174,7 @@ fun ContactDeveloperScreen(
                                         onClick = {
                                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                             clipboard.setPrimaryClip(ClipData.newPlainText("QQ群链接", WATCH_RSS_QQ_GROUP_URL))
-                                            Toast.makeText(context, "加群链接已复制", Toast.LENGTH_SHORT).show()
+                                            LatestToast.show(context, "加群链接已复制")
                                         },
                                         modifier = Modifier.weight(1f)
                                     ) {
@@ -244,7 +244,7 @@ private fun BeianNumberText(onClick: () -> Unit) {
                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 val clip = ClipData.newPlainText("备案号", beianText)
                 clipboard.setPrimaryClip(clip)
-                Toast.makeText(context, "备案号已复制", Toast.LENGTH_SHORT).show()
+                LatestToast.show(context, "备案号已复制")
             }
         )
     )

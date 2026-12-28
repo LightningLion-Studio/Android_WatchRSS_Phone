@@ -16,6 +16,10 @@ import org.json.JSONObject
 import java.security.KeyFactory
 import java.security.Signature
 import java.security.spec.X509EncodedKeySpec
+import com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneLoginRequired
+import com.lightningstudio.watchrss.phone.cloud.CloudDeviceSessionRequest
+import com.lightningstudio.watchrss.phone.network.CloudHttpDeadline
+import com.lightningstudio.watchrss.phone.network.LogoutHttpTimeout
 
 class AppAccessCoordinator(
     private val context: Context,
@@ -23,18 +27,58 @@ class AppAccessCoordinator(
     private val identity: LicenseDeviceIdentity,
     private val scope: CoroutineScope,
     private val store: AppAccessStore = AppAccessStore(context, AccountEnvironment.active(context).storageSuffix),
+    environmentOverride: AccountEnvironment? = null,
     private val onAuthorized: () -> Unit = {}
-) {
+) : CloudDeviceSessionRequest {
     private val operationMutex = Mutex()
+    private data class OnlineProof(val session: PhoneAccountSession, val version: Long)
+    private var refreshProof: OnlineProof? = null
+    private val sessionRefresh = DeviceSessionRefreshCoordinator(
+        load = store::load,
+        save = { authorization -> saveOnlineAuthorization(authorization, refreshProof); refreshProof = null },
+        owner = { accountRepository.session.value?.userId },
+        refresh = { current ->
+            refreshProof = onlineProof()
+            accountRepository.refreshAppAccess(current)
+        },
+        elapsedMillis = android.os.SystemClock::elapsedRealtime,
+        wallMillis = { store.trustedNowMillis() ?: System.currentTimeMillis() }
+    )
     private val authorizationNotifier = AuthorizationReadyNotifier(onAuthorized)
-    private val environment = AccountEnvironment.active(context)
+    private val environment = environmentOverride ?: AccountEnvironment.active(context)
     private val _state = MutableStateFlow<AppAccessState>(AppAccessState.Loading)
     val state: StateFlow<AppAccessState> = _state.asStateFlow()
 
-    val isAuthorized: Boolean get() = _state.value is AppAccessState.Authorized
+    val isAuthorized: Boolean get() = _state.value is AppAccessState.Authorized &&
+        accountRepository.session.value?.userId?.let { !accountRepository.offlineAuthorizationBlocked(it) } != false
     val deviceAccessToken: String? get() = store.load()?.deviceAccessToken
 
+    /** Wait for a rotation, then retain that session until the HTTP response headers arrive. */
+    override suspend fun <T> withDeviceSession(expectedUserId: String, request: suspend (String?) -> T): T =
+        try {
+            sessionRefresh.withSession(expectedUserId, request).also { result ->
+                if (result is okhttp3.Response && !result.isSuccessful) {
+                    accountRepository.recordAuthenticationResponse(expectedUserId, result.code,
+                        if (result.code in setOf(401, 403)) "" else result.peekBody(4096).string())
+                }
+            }
+        } catch (error: Throwable) {
+            accountRepository.recordAuthenticationFailure(expectedUserId, error)
+            throw error
+        }
+
     init {
+        scope.launch(Dispatchers.IO) {
+            accountRepository.offlineAuthorizationChanges.collect {
+                val owner = accountRepository.session.value?.userId ?: return@collect
+                accountRepository.withOfflineAuthorizationStatus(owner) { blocked ->
+                    val candidate = _state.value
+                    if (blocked && candidate is AppAccessState.Authorized) {
+                        _state.compareAndSet(candidate, blockedAccessState())
+                    }
+                }
+            }
+        }
         scope.launch(Dispatchers.IO) {
             state.collectLatest { accessState ->
                 val expiresAt = (accessState as? AppAccessState.Authorized)
@@ -49,86 +93,188 @@ class AppAccessCoordinator(
         }
     }
 
+    private fun blockedAccessState(): AppAccessState =
+        if (accountRepository.hasUsableSession) AppAccessState.ValidationError("需要联网完成账号验证")
+        else AppAccessState.LoggedOut
+
+    private fun publishAccessState(candidate: AppAccessState): Boolean {
+        if (candidate !is AppAccessState.Authorized) {
+            _state.value = candidate
+            return false
+        }
+        val owner = accountRepository.session.value?.userId
+        if (owner == null) {
+            _state.value = candidate
+            return true
+        }
+        // Check admission and publish under the same lock that commits refusals.
+        return accountRepository.withOfflineAuthorizationStatus(owner) { blocked ->
+            _state.value = if (blocked) blockedAccessState() else candidate
+            !blocked
+        }
+    }
+
     fun initialize() { scope.launch(Dispatchers.IO) { reconcile() } }
 
-    suspend fun reconcile() {
-        operationMutex.withLock { reconcileLocked() }
+    internal suspend fun reconcile(): WatchAccountRefreshResult {
+        val result = operationMutex.withLock { reconcileLocked() }
         authorizationNotifier.afterReconcile(isAuthorized)
+        return result
     }
 
-    /** Refresh a rotated session using the existing device possession proof, never reclaim a revoked device. */
-    suspend fun refreshRejectedDeviceSession(rejectedToken: String, expectedUserId: String): Boolean = operationMutex.withLock {
-        if (accountRepository.session.value?.userId != expectedUserId) return@withLock false
-        if (store.load()?.deviceAccessToken != rejectedToken) {
-            return@withLock !store.load()?.deviceAccessToken.isNullOrBlank()
+    /** Uses the existing lease/possession refresh; account tokens have no refresh API here. */
+    internal suspend fun buildWatchAccountSyncRequest(watch: String, install: String?, name: String?): JSONObject {
+        if (!accountRepository.hasUsableSession) throw PhoneLoginRequired()
+        val owner = accountRepository.session.value!!.userId
+        try {
+            val readiness = operationMutex.withLock {
+                val result = reconcileLocked()
+                if (result != WatchAccountRefreshResult.Ready) return@withLock result
+                if (accountRepository.session.value?.userId != owner) WatchAccountRefreshResult.DeviceVerificationRequired()
+                else if (!accountRepository.hasUsableSession) WatchAccountRefreshResult.AccountUnrecoverable()
+                else if (deviceAccessToken.isNullOrBlank()) WatchAccountRefreshResult.DeviceVerificationRequired()
+                else result
+            }
+            readiness.requireReady()
+            authorizationNotifier.afterReconcile(isAuthorized)
+            return withWatchAccountDeviceRefresh(
+                deviceToken = { deviceAccessToken },
+                refresh = { rejected -> refreshWatchDeviceSession(rejected, owner) },
+                build = { withDeviceSession(owner) { accountRepository.buildAccountSyncRequest(watch, install, name) } }
+            )
+        } catch (error: Throwable) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            accountRepository.recordAuthenticationFailure(owner, error)
+            if (isAccountNetworkFailure(error) && !accountRepository.offlineAuthorizationBlocked(owner)) {
+                val cached = store.load()
+                val now = store.trustedNowMillis()
+                if (cached != null && now != null && LeaseVerifier.verify(
+                        cached.lease, identity.deviceId, environment.appAccessPublicKey, now / 1000
+                    )) {
+                    val request = accountRepository.cachedBluetoothAccount(watch, now)
+                    if (request != null && accountRepository.session.value?.userId == owner && accountRepository.hasUsableSession) {
+                        store.recordTrustedTime(now)
+                        return request
+                    }
+                }
+            }
+            throw error
         }
-        reconcileLocked()
-        accountRepository.session.value?.userId == expectedUserId &&
-            store.load()?.deviceAccessToken?.let { it.isNotBlank() && it != rejectedToken } == true
     }
 
-    private suspend fun reconcileLocked() {
+    /** A response to an older request cannot clear a newer explicit refusal. */
+    private suspend fun onlineAuthorization(request: suspend () -> AppAuthorization): AppAuthorization {
+        val proof = onlineProof()
+        val authorization = request()
+        saveOnlineAuthorization(authorization, proof)
+        return authorization
+    }
+
+    private fun onlineProof(): OnlineProof? = accountRepository.session.value?.let {
+        OnlineProof(it, accountRepository.offlineAuthorizationVersion(it.userId))
+    }
+
+    private fun saveOnlineAuthorization(authorization: AppAuthorization, proof: OnlineProof?) {
+        check(proof != null && accountRepository.session.value == proof.session) { "账号已切换，请重试" }
+        // A refused response may still have rotated the server token. Retain it for the
+        // next possession check. The refusal generation prevents it from granting access.
+        store.save(authorization)
+        if (authorization.serverTimeMillis > 0 && LeaseVerifier.verify(authorization.lease,
+                identity.deviceId, environment.appAccessPublicKey, authorization.serverTimeMillis / 1000)) {
+            accountRepository.confirmOnlineAuthorization(proof.session.userId, proof.version)
+        }
+    }
+
+    internal suspend fun refreshWatchDeviceSession(rejectedToken: String, expectedUserId: String): WatchAccountRefreshResult = try { operationMutex.withLock {
+        if (accountRepository.session.value?.userId != expectedUserId) return@withLock WatchAccountRefreshResult.DeviceVerificationRequired()
+        if (!accountRepository.hasUsableSession) return@withLock WatchAccountRefreshResult.AccountUnrecoverable()
+        val current = store.load()?.deviceAccessToken
+        val blocked = accountRepository.offlineAuthorizationBlocked(expectedUserId)
+        if (!blocked && !current.isNullOrBlank() && current != rejectedToken) return@withLock WatchAccountRefreshResult.Ready
+        sessionRefresh.checkBackoff(expectedUserId)
+        val result = reconcileLocked(if (blocked) current else rejectedToken)
+        if (result != WatchAccountRefreshResult.Ready) return@withLock result
+        sessionRefresh.checkBackoff(expectedUserId)
+        if (accountRepository.session.value?.userId != expectedUserId) return@withLock WatchAccountRefreshResult.DeviceVerificationRequired()
+        if (store.load()?.deviceAccessToken?.let { it.isNotBlank() && it != rejectedToken } == true) WatchAccountRefreshResult.Ready
+        else WatchAccountRefreshResult.DeviceVerificationRequired()
+    }} catch (error: Throwable) { accountSyncFailureResult(error) }
+
+    /** Cloud and watch callers share rotations/backoff; the watch keeps classified failures. */
+    suspend fun refreshRejectedDeviceSession(rejectedToken: String, expectedUserId: String): Boolean =
+        refreshWatchDeviceSession(rejectedToken, expectedUserId).let { result -> result.requireReady(); true }
+
+    private suspend fun reconcileLocked(rejectedToken: String? = null): WatchAccountRefreshResult = try {
         val cached = store.load()
         val trustedNow = store.trustedNowMillis()
         val cachedValid = cached != null && trustedNow != null && LeaseVerifier.verify(
-            compact = cached.lease,
-            expectedDeviceId = identity.deviceId,
-            publicKeyPem = environment.appAccessPublicKey,
-            nowSeconds = trustedNow / 1000
+            compact = cached.lease, expectedDeviceId = identity.deviceId,
+            publicKeyPem = environment.appAccessPublicKey, nowSeconds = trustedNow / 1000
         )
+        // A signed old-boot lease is usable only as an input to online possession
+        // refresh. A malformed/unverified cache retains the baseline status path.
+        val refreshWithoutTime = cached != null && trustedNow == null && LeaseVerifier.verify(
+            cached.lease, identity.deviceId, environment.appAccessPublicKey, 0)
         if (cachedValid) store.recordTrustedTime(trustedNow!!)
-        if (cached != null && !cachedValid) store.clear()
+        if (cached != null && !cachedValid && !refreshWithoutTime) store.clear()
         val hasUsableSession = accountRepository.hasUsableSession
-        initialAppAccessState(
-            cachedSummary = cached?.access,
-            cachedLeaseValid = cachedValid,
-            hasUsableSession = hasUsableSession
-        )?.let { _state.value = it }
-
-        if (!hasUsableSession) {
-            return
-        }
-
-        val sessionUserId = accountRepository.session.value?.userId.orEmpty()
-        store.loadPendingOrder(sessionUserId)?.let { order ->
-            if (order.status == "pending") {
-                _state.value = AppAccessState.PaymentPending(order)
-                refreshPaymentLocked(order.orderId)
-                return
+        val offlineBlocked = accountRepository.session.value?.userId
+            ?.let(accountRepository::offlineAuthorizationBlocked) == true
+        initialAppAccessState(cached?.access, cachedValid, hasUsableSession, offlineBlocked)
+            ?.let(::publishAccessState)
+        if (!hasUsableSession) WatchAccountRefreshResult.AccountUnrecoverable()
+        else {
+            val order = store.loadPendingOrder(accountRepository.session.value!!.userId)
+            when {
+                order?.status == "pending" -> {
+                    _state.value = AppAccessState.PaymentPending(order)
+                    refreshPaymentLocked(order.orderId)
+                }
+                cached == null || (!cachedValid && !refreshWithoutTime) -> loadServerStatusLocked()
+                else -> refreshLeaseLocked(requireNotNull(cached), rejectedToken ?: cached.deviceAccessToken.takeIf { offlineBlocked })
             }
         }
+    } catch (error: Throwable) { accountSyncFailureResult(error) }
 
-        if (!cachedValid) {
-            loadServerStatusLocked()
-            return
+    private suspend fun refreshLeaseLocked(cached: AppAuthorization, rejectedToken: String? = null): WatchAccountRefreshResult = try {
+        val refreshed = sessionRefresh.refresh(accountRepository.session.value?.userId.orEmpty(), rejectedToken)
+        if (publishAccessState(AppAccessState.Authorized(refreshed.access, offline = false))) {
+            WatchAccountRefreshResult.Ready
+        } else {
+            WatchAccountRefreshResult.DeviceVerificationRequired()
         }
+    } catch (error: Throwable) { handleValidLeaseRefreshFailure(cached, error) }
 
-        try {
-            val refreshed = accountRepository.refreshAppAccess(cached!!).also(store::save)
-            _state.value = AppAccessState.Authorized(refreshed.access, offline = false)
-        } catch (error: Throwable) {
-            handleValidLeaseRefreshFailure(cached!!, error)
+    private suspend fun handleValidLeaseRefreshFailure(cached: AppAuthorization, error: Throwable): WatchAccountRefreshResult {
+        val failure = accountSyncFailureResult(error) // Cancellation always escapes before fallback I/O.
+        val now = store.trustedNowMillis()
+        val offlineValid = now != null &&
+            accountRepository.session.value?.userId?.let { accountRepository.offlineAuthorizationBlocked(it) } != true &&
+            LeaseVerifier.verify(cached.lease, identity.deviceId, environment.appAccessPublicKey, now / 1000)
+        fun retainOfflineState() {
+            publishAccessState(if (offlineValid) AppAccessState.Authorized(cached.access, offline = true)
+                else blockedAccessState())
         }
-    }
-
-    private suspend fun handleValidLeaseRefreshFailure(
-        cached: AppAuthorization,
-        error: Throwable
-    ) {
         if (error.findAccountHttpException()?.statusCode != 403) {
-            _state.value = AppAccessState.Authorized(cached.access, offline = true)
-            return
+            retainOfflineState()
+            return failure
         }
-        val serverSummary = runCatching { accountRepository.appAccessStatus() }.getOrNull()
-        val decision = validLeaseRefreshDecision(cached.access, serverSummary)
+        val summary = try { accountRepository.appAccessStatus() } catch (statusError: Throwable) {
+            retainOfflineState()
+            return accountSyncFailureResult(statusError)
+        }
+        val decision = validLeaseRefreshDecision(cached.access, summary)
         if (decision.clearCache) store.clear()
-        _state.value = decision.state
+        publishAccessState(if (!offlineValid && decision.state is AppAccessState.Authorized)
+            blockedAccessState() else decision.state)
+        return failure
     }
 
-    suspend fun claim() {
+    internal suspend fun claim(): WatchAccountRefreshResult {
         val wasAuthorized = isAuthorized
-        operationMutex.withLock { claimLocked() }
+        val result = operationMutex.withLock { claimLocked() }
         notifyIfNewlyAuthorized(wasAuthorized)
+        return result
     }
 
     suspend fun startTrial() {
@@ -136,12 +282,12 @@ class AppAccessCoordinator(
         operationMutex.withLock {
             val activationProof = accountRepository.session.value?.activationProof.orEmpty()
             try {
-                val authorization = accountRepository.startTrialAppAccess(store.claimIdempotencyKey())
-                store.save(authorization)
+                val authorization = onlineAuthorization { accountRepository.startTrialAppAccess(store.claimIdempotencyKey()) }
                 store.clearClaimIdempotencyKey()
                 accountRepository.consumeActivationProof(activationProof)
-                _state.value = AppAccessState.Authorized(authorization.access, false)
+                publishAccessState(AppAccessState.Authorized(authorization.access, false))
             } catch (error: Throwable) {
+                if (error is kotlinx.coroutines.CancellationException) throw error
                 val summary = runCatching { accountRepository.appAccessStatus() }
                     .getOrDefault(AppAccessSummary())
                 _state.value = when (error.findAccountHttpException()?.statusCode) {
@@ -154,34 +300,48 @@ class AppAccessCoordinator(
         notifyIfNewlyAuthorized(wasAuthorized)
     }
 
-    private suspend fun claimLocked() {
+    private suspend fun claimLocked(): WatchAccountRefreshResult {
         val activationProof = accountRepository.session.value?.activationProof.orEmpty()
-        try {
-            val authorization = accountRepository.claimAppAccess(store.claimIdempotencyKey())
-            store.save(authorization)
+        if (activationProof.isBlank()) {
+            _state.value = AppAccessState.ReauthenticationRequired(store.load()?.access ?: AppAccessSummary())
+            return WatchAccountRefreshResult.DeviceVerificationRequired()
+        }
+        return try {
+            val authorization = onlineAuthorization { accountRepository.claimAppAccess(store.claimIdempotencyKey()) }
             store.clearClaimIdempotencyKey()
             accountRepository.consumeActivationProof(activationProof)
-            _state.value = AppAccessState.Authorized(authorization.access, false)
+            if (publishAccessState(AppAccessState.Authorized(authorization.access, false))) {
+                WatchAccountRefreshResult.Ready
+            } else {
+                WatchAccountRefreshResult.DeviceVerificationRequired()
+            }
         } catch (error: Throwable) {
+            val failure = accountSyncFailureResult(error)
             val cached = store.load()?.takeIf {
-                val trustedNow = store.trustedNowMillis() ?: return@takeIf false
-                LeaseVerifier.verify(
-                    compact = it.lease,
-                    expectedDeviceId = identity.deviceId,
-                    publicKeyPem = environment.appAccessPublicKey,
-                    nowSeconds = trustedNow / 1000
-                )
+                val now = store.trustedNowMillis() ?: return@takeIf false
+                LeaseVerifier.verify(it.lease, identity.deviceId, environment.appAccessPublicKey, now / 1000)
             }
-            if (cached != null) {
-                _state.value = AppAccessState.Authorized(cached.access, offline = true)
-                return
+            if (cached != null) publishAccessState(AppAccessState.Authorized(cached.access, offline = true))
+            else {
+                val status = try { accountRepository.appAccessStatus() } catch (statusError: Throwable) {
+                    val statusFailure = accountSyncFailureResult(statusError)
+                    _state.value = AppAccessState.ValidationError(statusError.message ?: "授权状态获取失败")
+                    // Authentication is definitive; temporary failures must not become device rejection.
+                    return when {
+                        failure is WatchAccountRefreshResult.AccountUnrecoverable -> failure
+                        statusFailure is WatchAccountRefreshResult.AccountUnrecoverable -> statusFailure
+                        failure is WatchAccountRefreshResult.TemporaryFailure -> failure
+                        statusFailure is WatchAccountRefreshResult.TemporaryFailure -> statusFailure
+                        else -> failure
+                    }
+                }
+                _state.value = when (error.findAccountHttpException()?.statusCode) {
+                    402 -> AppAccessState.PurchaseRequired(status)
+                    409 -> AppAccessState.ReauthenticationRequired(status)
+                    else -> AppAccessState.ValidationError(error.message ?: "设备授权失败")
+                }
             }
-            val status = runCatching { accountRepository.appAccessStatus() }.getOrDefault(AppAccessSummary())
-            _state.value = when ((error as? PhoneAccountHttpException)?.statusCode) {
-                402 -> AppAccessState.PurchaseRequired(status)
-                409 -> AppAccessState.ReauthenticationRequired(status)
-                else -> AppAccessState.ValidationError(error.message ?: "设备授权失败")
-            }
+            return failure
         }
     }
 
@@ -195,13 +355,14 @@ class AppAccessCoordinator(
         return order
     }
 
-    suspend fun refreshPayment(orderId: String) {
+    internal suspend fun refreshPayment(orderId: String): WatchAccountRefreshResult {
         val wasAuthorized = isAuthorized
-        operationMutex.withLock { refreshPaymentLocked(orderId) }
+        val result = operationMutex.withLock { refreshPaymentLocked(orderId) }
         notifyIfNewlyAuthorized(wasAuthorized)
+        return result
     }
 
-    suspend fun cancelPendingPayment() = operationMutex.withLock {
+    internal suspend fun cancelPendingPayment() = operationMutex.withLock {
         store.clearPendingOrder()
         loadServerStatusLocked()
     }
@@ -210,47 +371,48 @@ class AppAccessCoordinator(
         authorizationNotifier.afterPotentialTransition(wasAuthorized, isAuthorized)
     }
 
-    private suspend fun refreshPaymentLocked(orderId: String) {
-        runCatching { accountRepository.paymentOrder(orderId) }.onSuccess { order ->
-            when (order.status) {
-                "paid" -> {
-                    store.clearPendingOrder()
-                    val cached = store.load()
-                    if (cached != null) {
-                        val refreshed = accountRepository.refreshAppAccess(cached).also(store::save)
-                        _state.value = AppAccessState.Authorized(refreshed.access, offline = false)
-                    } else {
-                        claimLocked()
+    private suspend fun refreshPaymentLocked(orderId: String): WatchAccountRefreshResult = try {
+        val order = accountRepository.paymentOrder(orderId)
+        when (order.status) {
+            "paid" -> {
+                store.clearPendingOrder()
+                val cached = store.load()
+                if (cached != null) refreshLeaseLocked(cached, cached.deviceAccessToken) else claimLocked()
+            }
+            "pending" -> {
+                accountRepository.session.value?.userId?.let { store.savePendingOrder(order, it) }
+                _state.value = AppAccessState.PaymentPending(order)
+                WatchAccountRefreshResult.DeviceVerificationRequired()
+            }
+            else -> { store.clearPendingOrder(); loadServerStatusLocked() }
+        }
+    } catch (error: Throwable) { accountSyncFailureResult(error) }
+
+    suspend fun logout(expected: PhoneAccountSession? = accountRepository.session.value): Boolean =
+        accountRepository.withPurchasesBlockedForLogout {
+            operationMutex.withLock {
+                val released = accountRepository.logoutWithSessionCheck(expected) {
+                    val current = store.load()
+                    val released = if (current != null) {
+                        runCatching {
+                            CloudHttpDeadline.runOrNull(LogoutHttpTimeout.PHONE_AUTHORIZATION_MILLIS) {
+                                accountRepository.releaseAppAccess(current)
+                            } == true
+                        }.getOrDefault(false)
+                    } else true
+                    if (!released && current != null) {
+                        store.queueRelease(identity.deviceId, current.releaseGrant)
+                        PendingReleaseWorker.schedule(context)
                     }
-                }
-                "pending" -> {
-                    accountRepository.session.value?.userId?.let { userId ->
-                        store.savePendingOrder(order, userId)
-                    }
-                    _state.value = AppAccessState.PaymentPending(order)
-                }
-                else -> {
+                    store.clear()
                     store.clearPendingOrder()
-                    loadServerStatusLocked()
+                    store.clearOrderIdempotencyKey()
+                    released
                 }
+                _state.value = AppAccessState.LoggedOut
+                released
             }
         }
-    }
-
-    suspend fun logout(): Boolean = operationMutex.withLock {
-        val current = store.load()
-        val released = if (current != null) runCatching { accountRepository.releaseAppAccess(current) }.getOrDefault(false) else true
-        if (!released && current != null) {
-            store.queueRelease(identity.deviceId, current.releaseGrant)
-            PendingReleaseWorker.schedule(context)
-        }
-        store.clear()
-        store.clearPendingOrder()
-        store.clearOrderIdempotencyKey()
-        accountRepository.logout()
-        _state.value = AppAccessState.LoggedOut
-        return released
-    }
 
     suspend fun deleteAccount(verificationToken: String): AccountDeletionResult =
         operationMutex.withLock {
@@ -263,32 +425,28 @@ class AppAccessCoordinator(
             result
         }
 
-    /**
-     * A revoked device must produce a new SMS/Passkey activation proof before claiming again.
-     * Keep local content and the revoked authorization record intact; only forget the account
-     * session so AccountActivity presents the real login flow.
-     */
+    /** Pause authenticated operations while retaining the owner and its cloud custody. */
     suspend fun beginReauthentication() = operationMutex.withLock {
-        store.clearPendingOrder()
-        store.clearOrderIdempotencyKey()
-        accountRepository.logout()
-        _state.value = AppAccessState.LoggedOut
+        accountRepository.beginSameAccountReauthentication()
     }
 
-    private suspend fun loadServerStatusLocked() {
-        runCatching { accountRepository.appAccessStatus() }.onSuccess { summary ->
-            if (summary.accessMode != "none" && accountRepository.session.value?.activationProof?.isNotBlank() == true) {
-                claimLocked()
-                return@onSuccess
-            }
+    private suspend fun loadServerStatusLocked(): WatchAccountRefreshResult = try {
+        val summary = accountRepository.appAccessStatus()
+        if (summary.accessMode != "none" && accountRepository.session.value?.activationProof?.isNotBlank() == true) claimLocked()
+        else {
             _state.value = when (summary.deviceStatus) {
-                "authorized" -> AppAccessState.ReauthenticationRequired(summary)
+                "authorized", "unclaimed" -> AppAccessState.ReauthenticationRequired(summary)
                 "revoked" -> AppAccessState.Revoked(summary)
-                "unclaimed" -> AppAccessState.ReauthenticationRequired(summary)
                 else -> AppAccessState.PurchaseRequired(summary)
             }
-        }.onFailure { _state.value = AppAccessState.ValidationError(it.message ?: "授权状态获取失败") }
+            WatchAccountRefreshResult.DeviceVerificationRequired()
+        }
+    } catch (error: Throwable) {
+        val failure = accountSyncFailureResult(error)
+        _state.value = AppAccessState.ValidationError(error.message ?: "授权状态获取失败")
+        failure
     }
+
 }
 
 /**
@@ -317,8 +475,11 @@ internal data class ValidLeaseRefreshDecision(
 internal fun initialAppAccessState(
     cachedSummary: AppAccessSummary?,
     cachedLeaseValid: Boolean,
-    hasUsableSession: Boolean
+    hasUsableSession: Boolean,
+    offlineBlocked: Boolean
 ): AppAccessState? = when {
+    offlineBlocked && !hasUsableSession -> AppAccessState.LoggedOut
+    offlineBlocked -> AppAccessState.ValidationError("需要联网完成账号验证")
     cachedLeaseValid && cachedSummary != null ->
         AppAccessState.Authorized(cachedSummary, offline = true)
     !hasUsableSession -> AppAccessState.LoggedOut

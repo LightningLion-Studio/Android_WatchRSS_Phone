@@ -30,17 +30,21 @@ internal object SyncV2Index {
         if (sorted.map { it.getString("entityKey") }.distinct().size != rows.size) SyncV2Codec.fail("invalid_schema")
         val objects = linkedMapOf<String, ByteArray>()
         fun node(prefix: String, values: List<JSONObject>): String {
-            val leaf = JSONObject().put("version", 2).put("scope", scope).put("form", "leaf").put("prefix", prefix).put("rows", JSONArray(values))
-            val leafBytes = SyncV2Codec.utf8(SyncV2Codec.canonical(leaf))
-            val value = if (values.size <= 256 && leafBytes.size <= 262144) leaf else {
+            val leafBytes = if (values.size <= 256) {
+                val leaf = JSONObject().put("version", 2).put("scope", scope).put("form", "leaf")
+                    .put("prefix", prefix).put("rows", JSONArray(values))
+                SyncV2Codec.utf8(SyncV2Codec.canonical(leaf)).takeIf { it.size <= 262144 }
+            } else null
+            val bytes = leafBytes ?: run {
                 if (prefix.length >= 64) SyncV2Codec.fail("object_too_large")
                 val children = JSONArray()
                 for ((digit, group) in values.groupBy { it.getString("entityKey")[prefix.length] }.toSortedMap()) {
                     children.put(JSONObject().put("digit", digit.toString()).put("oid", node(prefix + digit, group)).put("count", group.size))
                 }
-                JSONObject().put("version", 2).put("scope", scope).put("form", "node").put("prefix", prefix).put("children", children)
+                val node = JSONObject().put("version", 2).put("scope", scope).put("form", "node")
+                    .put("prefix", prefix).put("children", children)
+                SyncV2Codec.utf8(SyncV2Codec.canonical(node))
             }
-            val bytes = SyncV2Codec.utf8(SyncV2Codec.canonical(value))
             val oid = "tree:sha256:${SyncV2Codec.hex(SyncV2Codec.sha(bytes))}"; objects[oid] = bytes; return oid
         }
         return Tree(node(prefix, sorted), objects)
@@ -139,6 +143,69 @@ internal object SyncV2Index {
         mark(next)
         return Edit(Tree(next,objects.filterKeys{it in reachable}),retired-reachable)
     }
+    data class Delta(val changes: Map<String, JSONObject?>, val edit: Edit)
+
+    /** Compare children under a previously verified root. Rebuild the edited paths
+     * with the canonical writer and require the exact signed target OID. */
+    fun delta(scope: JSONObject, oldRoot: String, newRoot: String,
+        oldObject: (String) -> ByteArray, newObject: (String) -> ByteArray, limit: Int = 64): Delta? {
+        val changes = linkedMapOf<String, JSONObject?>()
+        var visited = 0
+        fun read(oid: String, prefix: String, get: (String) -> ByteArray): JSONObject {
+            SyncV2Wire.oid(oid, "tree")
+            val bytes = get(oid)
+            if (oid.substringAfter(":sha256:") != SyncV2Codec.hex(SyncV2Codec.sha(bytes))) SyncV2Codec.fail("hash_mismatch")
+            return SyncV2Wire.parse(bytes, 262144, true).also {
+                if (it.optString("prefix") != prefix || it.getInt("version") != 2 ||
+                    SyncV2Codec.scope(it.getJSONObject("scope")) != SyncV2Codec.scope(scope)) SyncV2Codec.fail("invalid_schema")
+            }
+        }
+        fun compare(oldOid: String, newOid: String, prefix: String): Boolean {
+            if (oldOid == newOid) return true
+            if (++visited > limit * 4 || prefix.length > 64) return false
+            val old = read(oldOid, prefix, oldObject)
+            val next = read(newOid, prefix, newObject)
+            val form = old.getString("form")
+            if (form != next.getString("form")) return false
+            if (form == "leaf") {
+                fun rows(node: JSONObject): Map<String, JSONObject> {
+                    val values = node.getJSONArray("rows")
+                    if (values.length() > 256) SyncV2Codec.fail("invalid_schema")
+                    return buildMap {
+                        for (i in 0 until values.length()) {
+                            val value = values.getJSONObject(i)
+                            row(value)
+                            val key = value.getString("entityKey")
+                            if (!key.startsWith(prefix) || put(key, value) != null) SyncV2Codec.fail("invalid_schema")
+                        }
+                    }
+                }
+                val before = rows(old)
+                val after = rows(next)
+                for (key in before.keys + after.keys) {
+                    if (SyncV2Codec.canonical(before[key]) != SyncV2Codec.canonical(after[key])) changes[key] = after[key]
+                }
+                return changes.size <= limit
+            }
+            if (form != "node" || prefix.length == 64) SyncV2Codec.fail("invalid_schema")
+            val a = old.getJSONArray("children")
+            val b = next.getJSONArray("children")
+            if (a.length() != b.length() || a.length() !in 1..16) return false
+            for (i in 0 until a.length()) {
+                val previous = a.getJSONObject(i)
+                val current = b.getJSONObject(i)
+                val digit = previous.getString("digit")
+                if (current.getString("digit") != digit) return false
+                if (!compare(previous.getString("oid"), current.getString("oid"), prefix + digit)) return false
+            }
+            return true
+        }
+        if (!compare(oldRoot, newRoot, "")) return null
+        val edit = edit(scope, oldRoot, changes, oldObject)
+        if (edit.tree.root != newRoot) SyncV2Codec.fail("invalid_schema")
+        return Delta(changes, edit)
+    }
+
     /** A point lookup under an already authenticated root, including hash/prefix checks. */
     fun find(scope:JSONObject,root:String,entity:String,get:(String)->ByteArray):JSONObject? {
         SyncV2Codec.unhex(entity,32);var oid=root;var prefix=""

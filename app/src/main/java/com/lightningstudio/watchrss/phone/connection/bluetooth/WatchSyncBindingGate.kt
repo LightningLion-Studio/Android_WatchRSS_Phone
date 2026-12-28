@@ -4,6 +4,8 @@ import org.json.JSONObject
 import java.security.MessageDigest
 
 sealed interface WatchSyncBindingEvent {
+    data object RequirePhoneDeviceVerification : WatchSyncBindingEvent
+    data object RequirePhoneLogin : WatchSyncBindingEvent
     data object RequireWatchBinding : WatchSyncBindingEvent
     data object WatchAccountMismatch : WatchSyncBindingEvent
     data object OpenWatchPairing : WatchSyncBindingEvent
@@ -11,6 +13,8 @@ sealed interface WatchSyncBindingEvent {
 
 class WatchSyncBlocked(val event: WatchSyncBindingEvent) : IllegalStateException(
     when (event) {
+        WatchSyncBindingEvent.RequirePhoneDeviceVerification -> "手机设备身份需要验证，请前往账号页面完成验证"
+        WatchSyncBindingEvent.RequirePhoneLogin -> "登录已失效，请重新登录"
         WatchSyncBindingEvent.RequireWatchBinding -> "请先扫码绑定手表，再进行同步"
         WatchSyncBindingEvent.WatchAccountMismatch -> "这块手表已登录其他账号，请先在手表上退出"
         WatchSyncBindingEvent.OpenWatchPairing -> error("Invalid sync rejection")
@@ -19,6 +23,8 @@ class WatchSyncBlocked(val event: WatchSyncBindingEvent) : IllegalStateException
 
 /** Absent fields belong to older watches. Malformed new fields are protocol errors, never 'unbound'. */
 internal fun requireWatchSyncBinding(response: JSONObject, phoneUserId: String) {
+    if (response.optString("error") == "library_owner_mismatch" || response.optString("errorCode") == "library_owner_mismatch")
+        throw IllegalStateException(watchBluetoothFailureMessage(response))
     if (!response.has("account") || response.isNull("account")) return
     val account = response.getJSONObject("account")
     if (!account.has("bound") || account.isNull("bound")) return

@@ -1,8 +1,7 @@
 package com.lightningstudio.watchrss.phone.connection.bluetooth
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 sealed interface WatchQrRequest {
@@ -23,25 +22,43 @@ internal class WatchQrUnavailable(val reason: WatchQrNotOpenedReason) : IllegalS
 
 /** Optional notification only. This action deliberately carries no account or QR secrets. */
 internal class OpenPairingRequest(
-    private val selectTarget: suspend () -> PhoneBluetoothWatchDevice,
+    private val selectTargets: suspend () -> List<PhoneBluetoothWatchDevice>,
     private val exchange: suspend (PhoneBluetoothWatchDevice, JSONObject) -> JSONObject
 ) {
-    suspend fun send(): WatchQrRequest = try {
-        withTimeout(TIMEOUT_MS) {
-            val target = selectTarget()
-            val request = JSONObject().put("version", 1).put("action", BluetoothSyncProtocol.ACTION_OPEN_PAIRING)
-            parseResponse(exchange(target, request))
+    suspend fun send(): WatchQrRequest {
+        var reason = WatchQrNotOpenedReason.NO_RESPONSE
+        return try {
+            withTimeoutOrNull(TIMEOUT_MS) {
+                val targets = selectTargets()
+                if (targets.isEmpty()) return@withTimeoutOrNull WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NOT_PAIRED)
+                val request = JSONObject().put("version", 1).put("action", BluetoothSyncProtocol.ACTION_OPEN_PAIRING)
+                for (target in targets) {
+                    val result = try {
+                        parseResponse(exchange(target, request))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (denied: SecurityException) {
+                        throw denied
+                    } catch (unavailable: WatchQrUnavailable) {
+                        throw unavailable
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (result == WatchQrRequest.Opened) return@withTimeoutOrNull result
+                    if (result == WatchQrRequest.NotOpened(WatchQrNotOpenedReason.UNSUPPORTED_WATCH))
+                        reason = WatchQrNotOpenedReason.UNSUPPORTED_WATCH
+                }
+                WatchQrRequest.NotOpened(reason)
+            } ?: WatchQrRequest.NotOpened(reason)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (unavailable: WatchQrUnavailable) {
+            WatchQrRequest.NotOpened(unavailable.reason)
+        } catch (_: SecurityException) {
+            WatchQrRequest.NotOpened(WatchQrNotOpenedReason.PERMISSION_MISSING)
+        } catch (_: Exception) {
+            WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NO_RESPONSE)
         }
-    } catch (_: TimeoutCancellationException) {
-        WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NO_RESPONSE)
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (unavailable: WatchQrUnavailable) {
-        WatchQrRequest.NotOpened(unavailable.reason)
-    } catch (_: SecurityException) {
-        WatchQrRequest.NotOpened(WatchQrNotOpenedReason.PERMISSION_MISSING)
-    } catch (_: Exception) {
-        WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NO_RESPONSE)
     }
 
     companion object {

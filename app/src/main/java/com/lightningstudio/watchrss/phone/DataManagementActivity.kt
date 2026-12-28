@@ -3,7 +3,6 @@ package com.lightningstudio.watchrss.phone
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -142,10 +141,8 @@ class DataManagementActivity : ComponentActivity() {
     private var versionTooHighState by mutableStateOf<BackupVersionTooHighException?>(null)
     private var isImporting by mutableStateOf(false)
 
-    private var toastMessage by mutableStateOf<String?>(null)
-
     private fun showToast(message: String) {
-        toastMessage = message
+        LatestToast.show(this, message)
     }
 
     private fun exportWrssBackup() {
@@ -205,9 +202,7 @@ class DataManagementActivity : ComponentActivity() {
                         onDismissImport = { importPreviewState = null; pendingImportUri = null },
                         versionTooHigh = versionTooHighState,
                         onDismissVersionTooHigh = { versionTooHighState = null },
-                        isImporting = isImporting,
-                        toastMessage = toastMessage,
-                        onConsumeToast = { toastMessage = null }
+                        isImporting = isImporting
                     )
                     }
                 }
@@ -219,10 +214,6 @@ class DataManagementActivity : ComponentActivity() {
         super.onResume()
         (application as PhoneCompanionApplication).container.tipManager
             .recordEvent(TipEvents.DATA_MANAGEMENT_OPENED)
-        toastMessage?.let {
-            Toast.makeText(this, it, Toast.LENGTH_SHORT).show()
-            toastMessage = null
-        }
     }
 }
 
@@ -238,20 +229,9 @@ fun DataManagementScreen(
     onDismissImport: () -> Unit,
     versionTooHigh: BackupVersionTooHighException?,
     onDismissVersionTooHigh: () -> Unit,
-    isImporting: Boolean,
-    toastMessage: String?,
-    onConsumeToast: () -> Unit
+    isImporting: Boolean
 ) {
     val context = LocalContext.current
-
-    // 显示 Toast
-    androidx.compose.runtime.LaunchedEffect(toastMessage) {
-        if (toastMessage != null) {
-            Toast.makeText(context, toastMessage, Toast.LENGTH_SHORT).show()
-            onConsumeToast()
-        }
-    }
-
     AdaptiveWindowScope(modifier = Modifier.fillMaxSize()) { windowInfo ->
         Scaffold(
             topBar = {

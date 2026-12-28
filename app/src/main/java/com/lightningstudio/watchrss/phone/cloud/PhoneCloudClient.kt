@@ -2,10 +2,17 @@ package com.lightningstudio.watchrss.phone.cloud
 
 import com.lightningstudio.watchrss.phone.account.AccountEnvironment
 import com.lightningstudio.watchrss.phone.account.PhoneAccountSession
+import com.lightningstudio.watchrss.phone.account.PhoneAccountTemporarilyUnavailable
+import com.lightningstudio.watchrss.phone.account.PhoneDeviceVerificationRequired
+import com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneLoginRequired
 import com.lightningstudio.watchrss.phone.data.importer.ImportedRssItem
 import com.lightningstudio.watchrss.phone.data.importer.ImportedRssSource
 import com.lightningstudio.watchrss.phone.network.withWatchRssAppVersionHeader
+import com.lightningstudio.watchrss.phone.network.CloudHttpDeadline
+import com.lightningstudio.watchrss.phone.network.executeBufferedCloudResponse
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -15,14 +22,51 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+internal object CloudAuthorizationRelease : AbstractCoroutineContextElement(Key) {
+    object Key : CoroutineContext.Key<CloudAuthorizationRelease>
+}
+
+/** Holds the current device session while a cloud request uses it. */
+interface CloudDeviceSessionRequest {
+    suspend fun <T> withDeviceSession(expectedUserId: String, request: suspend (String?) -> T): T
+}
 
 class PhoneCloudClient(
     private val environment: AccountEnvironment,
     private val deviceAccessToken: () -> String? = { null },
     private val http: OkHttpClient = defaultHttpClient(),
     private val refreshDeviceSession: suspend (String, String) -> Boolean = { _, _ -> false },
-    private val downloadBackoff: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) }
+    private val downloadBackoff: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
+    private val deviceSessionRequest: (() -> CloudDeviceSessionRequest)? = null,
+    directHttp: OkHttpClient = defaultDirectHttpClient()
 ) {
+    /** Bare OkHttp client for direct OSS blob transfers: no redirects, no WatchRSS auth headers. */
+    internal val bareDirectHttp: OkHttpClient = directHttp.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .authenticator(okhttp3.Authenticator.NONE)
+        .proxyAuthenticator(okhttp3.Authenticator.NONE)
+        .build()
+    internal val controlHttpDispatcher: okhttp3.Dispatcher get() = http.dispatcher
+    private val syncV3DownloadCaches = java.util.concurrent.ConcurrentHashMap<String, com.lightningstudio.watchrss.phone.syncv3.SyncV3DownloadUrlCache>()
+    @Volatile private var activeSyncV3Scope: String? = null
+
+    private fun syncV3DownloadCache(session: PhoneAccountSession): com.lightningstudio.watchrss.phone.syncv3.SyncV3DownloadUrlCache {
+        val scope = scopeId(session)
+        if (activeSyncV3Scope != scope) {
+            activeSyncV3Scope = scope
+            syncV3DownloadCaches.keys.toList().forEach { key ->
+                if (key != scope) syncV3DownloadCaches.remove(key)?.clear()
+            }
+        }
+        return syncV3DownloadCaches.computeIfAbsent(scope) {
+            com.lightningstudio.watchrss.phone.syncv3.SyncV3DownloadUrlCache()
+        }
+    }
+
     internal var allowR48Writes:()->Boolean = { CloudFormatR48.writeV1 }
     val backendBaseUrl: String get() = environment.backendBaseUrl.trimEnd('/')
     internal fun syncV2Account(session:PhoneAccountSession,epoch:String,generation:String):com.lightningstudio.watchrss.phone.syncv2.SyncV2PhoneProduct.Account {
@@ -31,6 +75,56 @@ class PhoneCloudClient(
             requireNotNull(currentDeviceId),epoch,generation,session.accessToken,environment.supabaseAnonKey,
             deviceAccessToken()?.takeIf{it.isNotBlank()}?.let{"Bearer $it"})
     }
+    internal fun syncV3(session: PhoneAccountSession): com.lightningstudio.watchrss.phone.syncv3.SyncV3Http {
+        checkSession(session)
+        val device = requireNotNull(currentDeviceId)
+        val cache = syncV3DownloadCache(session)
+        return com.lightningstudio.watchrss.phone.syncv3.SyncV3Http(
+            baseUrl = backendBaseUrl,
+            device = device,
+            directExecute = { directRequest ->
+                val call = bareDirectHttp.newCall(directRequest)
+                if (directRequest.method == "PUT") call.executeBufferedCloudResponse() else call.execute()
+            },
+            downloadCache = cache
+        ) { builder ->
+            check(device == currentDeviceId)
+            request(session, builder.header("X-WatchRSS-App-Version-Code",
+                com.lightningstudio.watchrss.phone.BuildConfig.VERSION_CODE.toString()), returnSyncV3Errors = true)
+        }
+    }
+
+    private suspend fun <T> withDeviceSession(userId: String, request: suspend (String?) -> T): T {
+        val gate = deviceSessionRequest?.invoke()
+        return if (gate != null) gate.withDeviceSession(userId, request) else request(deviceAccessToken())
+    }
+
+    internal suspend fun withAccountHeadSession(
+        userId: String,
+        probe: suspend (String?) -> CloudHeadReply?
+    ): CloudHeadReply? {
+        val rejected = try {
+            return withDeviceSession(userId, probe)
+        } catch (error: CloudHeadDeviceSessionRejected) {
+            error.token ?: throw error
+        }
+        // Release the reader before refreshing. The shared refresh may reuse a concurrent rotation.
+        currentCoroutineContext().ensureActive()
+        try {
+            if (!refreshDeviceSession(rejected, userId)) throw CloudDeviceSessionRefreshException()
+        } catch (error: PhoneAccountTemporarilyUnavailable) {
+            return CloudHeadReply.RateLimited(error.retryAfterMillis)
+        } catch (error: PhoneLoginRequired) {
+            throw IOException(error.message, error)
+        } catch (error: PhoneDeviceVerificationRequired) {
+            throw IOException(error.message, error)
+        }
+        return withDeviceSession(userId) { token ->
+            if (token.isNullOrBlank() || token == rejected) throw CloudDeviceSessionRefreshException()
+            probe(token)
+        }
+    }
+
     private val epochs = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val contentGenerations = java.util.concurrent.ConcurrentHashMap<String, String>()
     @Volatile private var http1Uploads = false
@@ -54,14 +148,24 @@ class PhoneCloudClient(
     internal suspend fun <T> inContentGeneration(session: PhoneAccountSession, operation: suspend () -> T): T =
         kotlinx.coroutines.withContext(CloudContentGenerationFence(scopeId(session), knownContentGeneration(session))) { operation() }
     internal var checkSession: (PhoneAccountSession) -> Unit = {}
+    internal var blockLegacyBusiness: () -> Boolean = { false }
     internal var onDeviceKeyConflict: (PhoneAccountSession) -> Unit = {}
-    internal var onEpochMismatch: (PhoneAccountSession) -> Unit = {}
+    internal var epochRequestGeneration: () -> Long = { 0L }
+    internal var cloudResetSupported: () -> Boolean = { false }
+    internal var onCloudReset: (PhoneAccountSession, Long, Boolean) -> Unit = { _, _, _ -> }
+    internal var onDeviceAuthorizationRejected: (PhoneAccountSession, Long) -> Unit = { _, _ -> }
+    internal var onEpochMismatch: (PhoneAccountSession, Long) -> Unit = { session, _ -> forgetEpoch(session) }
     internal var onBootstrap: suspend (PhoneAccountSession, CloudBootstrap) -> Unit = { _, _ -> }
     internal var onRecordMetadata: suspend (PhoneAccountSession, JSONObject) -> Unit = { _, _ -> }
     fun scopeId(session: PhoneAccountSession): String = CloudSnapshotCodec.sha256("$backendBaseUrl\n${session.userId}".toByteArray())
     fun useEpoch(session: PhoneAccountSession, epoch: String) { require(epoch.isNotBlank()); epochs[scopeId(session)] = epoch }
     internal fun knownEpoch(session: PhoneAccountSession): String? = epochs[scopeId(session)]
-    fun forgetEpoch(session: PhoneAccountSession) { epochs.remove(scopeId(session)) }
+    fun forgetEpoch(session: PhoneAccountSession) {
+        val scope = scopeId(session)
+        epochs.remove(scope)
+        contentGenerations.remove(scope)
+        syncV3DownloadCaches.remove(scope)?.clear()
+    }
     fun epoch(session: PhoneAccountSession): String = epochs[scopeId(session)] ?: error("请先读取云资料库纪元")
     internal suspend fun v2Post(session: PhoneAccountSession, path: String, body: JSONObject, expectedEpoch: String? = knownEpoch(session)): JSONObject =
         post(session, path, body, expectedEpoch).use { it.jsonBody() }
@@ -89,13 +193,28 @@ class PhoneCloudClient(
     internal suspend fun postRecords(session: PhoneAccountSession, items: JSONArray, expectedEpoch: String? = knownEpoch(session)): JSONObject =
         post(session, "/functions/v1/cloud/records", JSONObject().put("formatVersion", 1).put("items", items), expectedEpoch).use { it.jsonBody() }
 
+    /** Account-wide opt-in. This must only follow a user's explicit confirmation. */
+    internal suspend fun consentRecords(session: PhoneAccountSession, confirmed: Boolean, expectedEpoch: String): Boolean {
+        if (!confirmed) return false
+        post(session, "/functions/v1/cloud/records/consent", JSONObject().put("formatVersion", 1), expectedEpoch).use {
+            val value = it.jsonBody()
+            require(value.opt("formatVersion") == 1 && value.getString("headRevision").matches(Regex("[0-9]+")) &&
+                value.getLong("recordBytes") >= 0) { "云端状态同步响应无效，请升级或稍后重试" }
+        }
+        // Consent is not a read receipt. Do not advance the records cursor here.
+        return true
+    }
+
     suspend fun membership(session: PhoneAccountSession): CloudMemberState =
         get(session, "/functions/v1/account/entitlement").use { response ->
             response.jsonBody().memberState()
         }
 
-    suspend fun bootstrap(session: PhoneAccountSession): CloudBootstrap {
-        val (json, requestedGeneration) = post(session, "/functions/v1/cloud/bootstrap", JSONObject()).use { it.jsonBody() to it.request.tag(CloudContentRequestGeneration::class.java) }
+    suspend fun bootstrap(session: PhoneAccountSession, observeResult: Boolean = true): CloudBootstrap =
+        readBootstrap(session, observeResult)
+
+    internal suspend fun readBootstrap(session: PhoneAccountSession, observe: Boolean): CloudBootstrap {
+        val (json, requestedGeneration) = post(session, "/functions/v1/cloud/bootstrap", JSONObject(), expectedEpoch = null).use { it.jsonBody() to it.request.tag(CloudContentRequestGeneration::class.java) }
         val result = CloudBootstrap(
             member = json.getJSONObject("member").memberState(),
             devices = json.getJSONArray("devices").objects { it.device() }.filterNot { it.deviceId.startsWith("reader-migration-") },
@@ -104,11 +223,21 @@ class PhoneCloudClient(
             keyCommitments = parseCommitments(json),
             legacyKeyVersions = json.optJSONArray("legacyKeyVersions")?.let { versions -> (0 until versions.length()).map { versions.getInt(it) } } ?: emptyList(),
             contentGeneration = json.nullableString("contentGeneration"), contentClearedAt = json.nullableString("contentClearedAt"),
-            contentEmpty = json.optBoolean("contentEmpty"), syncV2 = json.optJSONObject("syncV2"))
-        onBootstrap(session, result)
-        observeContentMetadata(session, json, requestedGeneration)
+            contentEmpty = json.optBoolean("contentEmpty"), syncV2 = json.optJSONObject("syncV2"),
+            cloudResetEnabled = json.optBoolean("cloudResetEnabled"), cloudResetAt = json.nullableString("cloudResetAt"),
+            syncV2ResetScope = json.optJSONObject("syncV2ResetScope"))
+        if (observe) {
+            onBootstrap(session, result)
+            observeContentMetadata(session, json, requestedGeneration)
+        }
         return result
     }
+
+    internal suspend fun resetIntent(session: PhoneAccountSession, epoch: String): CloudResetIntent =
+        CloudResetIntent(v2Post(session, "/functions/v1/cloud/reset-intent", JSONObject(), epoch), epoch)
+
+    internal suspend fun executeReset(session: PhoneAccountSession, epoch: String, body: JSONObject): JSONObject =
+        v2Post(session, "/functions/v1/cloud/reset", body, epoch)
 
     internal fun parseCommitments(json: JSONObject): List<CloudKeyCommitment> =
         (json.optJSONArray("keyCommitments") ?: JSONArray()).objects {
@@ -154,7 +283,7 @@ class PhoneCloudClient(
                     put("credentialEnvelopes", false)
                 })
             }, expectedEpoch
-        ).close()
+        ).closeOnIo()
     }
 
     /** R28: supplement a server-confirmed watch; omit displayName/capabilities, never create its identity. */
@@ -163,7 +292,7 @@ class PhoneCloudClient(
         require(watch.revokedAt == null && !watch.watchSelfRegisteredAt.isNullOrBlank()) { "手表尚未自行登记" }
         post(session, "/functions/v1/cloud/devices/register", JSONObject().put("deviceId", watch.deviceId)
             .put("platform", watch.platform).put("publicKeySpki", watch.publicKeySpki.base64Bytes().base64())
-            .put("keyVersion", watch.keyVersion).put("attestation", attestation).put("attestationKeyVersion", attestationKeyVersion), expectedEpoch).close()
+            .put("keyVersion", watch.keyVersion).put("attestation", attestation).put("attestationKeyVersion", attestationKeyVersion), expectedEpoch).closeOnIo()
     }
 
     suspend fun storeRecoveryEnvelope(
@@ -273,7 +402,7 @@ class PhoneCloudClient(
         require(target.signedUrl == url) { "云上传地址不匹配" }
         val attempt = CloudUploadAttempt(id, onUploadTransportEvent)
         try {
-            request(session, Request.Builder().url(url).tag(CloudR48WriteRequired::class.java,CloudR48WriteRequired(target.requiresR48Write)).put(bytes.toRequestBody("application/octet-stream".toMediaType())), expectedEpoch, attempt).close()
+            request(session, Request.Builder().url(url).tag(CloudR48WriteRequired::class.java,CloudR48WriteRequired(target.requiresR48Write)).put(bytes.toRequestBody("application/octet-stream".toMediaType())), expectedEpoch, attempt).closeOnIo()
         } catch (error: IOException) {
             // Keep the existing service retry budget. Only its next PUT changes transport;
             // control requests, immutable bytes and both content fences remain unchanged.
@@ -303,7 +432,7 @@ class PhoneCloudClient(
                     )
                 )
             }, expectedEpoch,requiresR48Write=migrationContext!=null || snapshot.manifest.requiresR48Write()
-        ).close()
+        ).closeOnIo()
     }
 
     suspend fun snapshotHeads(session: PhoneAccountSession): List<CloudSnapshotHead> =
@@ -369,7 +498,7 @@ class PhoneCloudClient(
                 put("deviceId", deviceId)
                 put("result", result)
             }, expectedEpoch
-        ).close()
+        ).closeOnIo()
     }
 
     suspend fun revokeDevice(session: PhoneAccountSession, deviceId: String, expectedEpoch: String? = knownEpoch(session)) {
@@ -377,7 +506,7 @@ class PhoneCloudClient(
             session,
             "/functions/v1/cloud/devices/$deviceId/revoke",
             JSONObject(), expectedEpoch
-        ).close()
+        ).closeOnIo()
     }
 
     suspend fun resolveRssSource(session: PhoneAccountSession, sourceUrl: String): String =
@@ -418,7 +547,8 @@ class PhoneCloudClient(
                         guid = entry.nullableString("guid"),
                         contentHash = entry.nullableString("contentHash"),
                         dedupKey = entry.nullableString("dedupKey"),
-                        identityLink = entry.nullableString("link")
+                        identityLink = entry.nullableString("link"),
+                        publishedAtMs = rssInventoryTime(entry)
                     )
                 }
             )
@@ -431,7 +561,7 @@ class PhoneCloudClient(
             Request.Builder()
                 .url(environment.backendBaseUrl + "/functions/v1/cloud/snapshots/$snapshotId")
                 .delete(), expectedEpoch
-        ).close()
+        ).closeOnIo()
     }
 
     suspend fun resetLibrary(session: PhoneAccountSession, expectedEpoch: String? = knownEpoch(session)): CloudLibraryResetResult =
@@ -497,7 +627,7 @@ class PhoneCloudClient(
                 put("ephemeralPublicKeySpki", envelope.ephemeralPublicKeySpki ?: JSONObject.NULL)
                 put("createdByDeviceId", createdByDeviceId)
             }, expectedEpoch
-        ).close()
+        ).closeOnIo()
     }
 
     private suspend fun post(
@@ -526,27 +656,35 @@ class PhoneCloudClient(
         session: PhoneAccountSession,
         builder: Request.Builder,
         expectedEpoch: String? = null,
-        uploadAttempt: CloudUploadAttempt? = null
+        uploadAttempt: CloudUploadAttempt? = null,
+        returnSyncV3Errors: Boolean = false
     ): okhttp3.Response = withContext(Dispatchers.IO) {
+        val requestGeneration = epochRequestGeneration()
         checkSession(session)
         require(environment.backendBaseUrl.isNotBlank()) { "云服务地址未配置" }
-        require(!session.isExpired) { "登录已过期，请重新登录" }
+        require(session.isUsableForAuthentication) { "登录已过期，请重新登录" }
         // Capture once, including an authentication refresh. Never retag stale work with a new generation.
         val fence = kotlinx.coroutines.currentCoroutineContext()[CloudContentGenerationFence]
         val expectedGeneration = if (fence?.scope == scopeId(session)) fence.generation else knownContentGeneration(session)
         val initial=builder.build()
+        if (blockLegacyBusiness() && isLegacyCloudBusinessPath(initial.url.encodedPath)) {
+            error("此云端操作当前不可用")
+        }
+        val resetExecute = initial.url.encodedPath == "/functions/v1/cloud/reset"
         val admissionPath=initial.method!="GET" && (initial.url.encodedPath in setOf("/functions/v1/cloud/records","/functions/v1/cloud/snapshots/reserve","/functions/v1/cloud/snapshots/complete") || initial.url.encodedPath.startsWith("/functions/v1/cloud/uploads/"))
         val requiresR48=initial.tag(CloudR48WriteRequired::class.java)?.value==true
         val admission=admissionPath && allowR48Writes() && CloudFormatWritePolicy(true,false).canWrite(formatCapabilities(session))
         if(requiresR48 && !admission)throw CloudHttpException(503,"{\"error\":\"r48_write_feature_disabled\"}")
-        fun buildRequest() = builder
+        fun buildRequest(token: String?) = initial.newBuilder()
             .apply {if(admission)header("x-watchrss-r48-write-v1","1") else removeHeader("x-watchrss-r48-write-v1")}
             .tag(CloudContentRequestGeneration::class.java, CloudContentRequestGeneration(expectedGeneration))
             .also { checkSession(session) }
             .withWatchRssAppVersionHeader()
+            .apply { if (cloudResetSupported()) header(CLOUD_RESET_HEADER, "1") }
             .header("authorization", "Bearer ${session.accessToken}")
             .apply {
-                deviceAccessToken()?.takeIf { it.isNotBlank() }?.let {
+                removeHeader("x-watchrss-device-authorization")
+                token?.takeIf { it.isNotBlank() }?.let {
                     header("x-watchrss-device-authorization", "Bearer $it")
                 }
             }
@@ -568,12 +706,36 @@ class PhoneCloudClient(
             .header("apikey", environment.supabaseAnonKey)
             .header("accept", "application/json")
             .build()
-        val firstRequest = buildRequest()
+        val firstRequest = buildRequest(null)
         val migrationDeadline=kotlinx.coroutines.currentCoroutineContext()[CloudMigrationDeadline]
+        val bootstrapOrRecords = firstRequest.url.encodedPath == "/functions/v1/cloud/bootstrap" ||
+            (firstRequest.method == "GET" && firstRequest.url.encodedPath == "/functions/v1/cloud/records")
+        val syncV3BlobPut = firstRequest.method == "PUT" &&
+            firstRequest.url.encodedPath.startsWith("/functions/v1/sync/v3/blobs/")
+        val cancellableResponse = currentCoroutineContext()[CloudHttpDeadline] != null ||
+            bootstrapOrRecords || syncV3BlobPut ||
+            firstRequest.url.encodedPath == "/functions/v1/account/entitlement" ||
+            firstRequest.url.encodedPath == "/functions/v1/sync/v3/status" ||
+            firstRequest.url.encodedPath == "/functions/v1/cloud/approvals/v2/pending" ||
+            (firstRequest.url.encodedPath == "/functions/v1/cloud/snapshots/heads" &&
+                firstRequest.url.queryParameter("history") == "true")
         // Reserve/complete may verify hundreds of stored immutable blocks.
         val requestHttp = http.newBuilder().followRedirects(false).followSslRedirects(false).apply {
             if(migrationDeadline!=null)callTimeout(migrationDeadline.budget.remainingMillis(),TimeUnit.MILLISECONDS)
             else if(firstRequest.url.encodedPath.startsWith("/functions/v1/cloud/format-migrations"))callTimeout(30_000,TimeUnit.MILLISECONDS)
+            else if (bootstrapOrRecords) {
+                callTimeout(30, TimeUnit.SECONDS)
+            }
+            if (resetExecute) {
+                retryOnConnectionFailure(false)
+                authenticator(okhttp3.Authenticator.NONE)
+                proxyAuthenticator(okhttp3.Authenticator.NONE)
+                val dispatched = java.util.concurrent.atomic.AtomicBoolean()
+                addNetworkInterceptor { chain ->
+                    if (!dispatched.compareAndSet(false, true)) throw IOException("Cloud reset already sent")
+                    chain.proceed(chain.request())
+                }
+            }
             if (uploadAttempt != null) {
                 // OkHttp otherwise replays a 408 before our refresh/integrity-aware
                 // retry loop can observe it, doubling slow body attempts invisibly.
@@ -584,35 +746,69 @@ class PhoneCloudClient(
             if (firstRequest.url.encodedPath in setOf("/functions/v1/cloud/snapshots/reserve", "/functions/v1/cloud/snapshots/complete") ||
                 (firstRequest.method == "PUT" && firstRequest.url.encodedPath.startsWith("/functions/v1/cloud/uploads/"))) {
                 readTimeout(180, TimeUnit.SECONDS); writeTimeout(180, TimeUnit.SECONDS)
+            } else if (syncV3BlobPut) {
+                readTimeout(120, TimeUnit.SECONDS); writeTimeout(120, TimeUnit.SECONDS)
             }
         }.build()
         fun timedCall(request:Request)=requestHttp.newCall(request).also { call ->
             migrationDeadline?.let { call.timeout().timeout(it.budget.remainingMillis(),TimeUnit.MILLISECONDS) }
         }
-        var response = timedCall(firstRequest).execute()
-        val rejected = firstRequest.header("x-watchrss-device-authorization")?.removePrefix("Bearer ")
-        if (response.code == 403 && rejected != null && isRefreshableCloudDeviceSessionError(
+        suspend fun attempt(rejectedToken: String? = null): okhttp3.Response {
+            val send: suspend (String?) -> okhttp3.Response = { token ->
+                if (rejectedToken != null && (token.isNullOrBlank() || token == rejectedToken)) {
+                    throw CloudDeviceSessionRefreshException()
+                }
+                val call = timedCall(buildRequest(token))
+                if (cancellableResponse) call.executeBufferedCloudResponse() else call.execute()
+            }
+            return withDeviceSession(session.userId, send)
+        }
+        var response = attempt()
+        val rejected = response.request.header("x-watchrss-device-authorization")?.removePrefix("Bearer ")
+        // Logout holds the phone authorization lock and uses the existing device session.
+        if (!resetExecute && currentCoroutineContext()[CloudAuthorizationRelease.Key] == null &&
+            response.code == 403 && rejected != null && isRefreshableCloudDeviceSessionError(
                 runCatching { JSONObject(response.peekBody(4096).string()).optString("error") }.getOrDefault("")
             )) {
             response.close()
+            currentCoroutineContext().ensureActive()
             if (refreshDeviceSession(rejected, session.userId)) {
-                response = timedCall(buildRequest()).execute()
+                response = attempt(rejected)
             } else {
-                throw CloudDeviceAuthorizationException()
+                // A stale app session says nothing about the cloud epoch or root key.
+                throw CloudDeviceSessionRefreshException()
             }
         }
-        if (response.code == 403) {
+        if (!resetExecute && response.code == 403) {
             val code = runCatching { JSONObject(response.peekBody(4096).string()).optString("error") }.getOrDefault("")
-            if (code in setOf("device_session_revoked", "device_session_expired", "device_session_invalid", "device_revoked", "device_mismatch")) {
+            if (code in setOf("device_session_revoked", "device_session_expired", "device_session_invalid")) {
                 response.close()
+                // A second rotation may invalidate the token used by the bounded retry.
+                // Do not turn either an unsuccessful refresh or a stale retry into key loss.
+                throw CloudDeviceSessionRefreshException()
+            }
+            if (code in setOf("device_revoked", "device_mismatch")) {
+                response.close()
+                onDeviceAuthorizationRejected(session, requestGeneration)
                 throw CloudDeviceAuthorizationException()
             }
         }
         response.also {
+            if (returnSyncV3Errors) return@also
+            if (it.code in setOf(409, 426)) {
+                val error = runCatching { JSONObject(it.peekBody(4096).string()) }.getOrNull()
+                val nested = error?.optJSONObject("error")
+                val code = nested?.optString("code") ?: error?.optString("error").orEmpty()
+                if (error != null && cloudResetSignal(it.code, code, error.optString("detail"),
+                        nested?.optJSONObject("details")?.optJSONArray("requiredFeatures"))) {
+                    it.close()
+                    onCloudReset(session, requestGeneration, it.code == 426)
+                    throw CloudHttpException(it.code, error.toString(), serverResponse = true)
+                }
+            }
             if (it.code == 409 && runCatching { JSONObject(it.peekBody(4096).string()).optString("error") }.getOrDefault("") == "device_key_conflict") onDeviceKeyConflict(session)
             if (it.code == 409 && runCatching { JSONObject(it.peekBody(4096).string()).optString("error") }.getOrDefault("") == "library_epoch_mismatch") {
-                onEpochMismatch(session)
-                epochs.remove(scopeId(session))
+                onEpochMismatch(session, requestGeneration)
             }
             if (!it.isSuccessful) it.throwHttp()
         }
@@ -621,12 +817,21 @@ class PhoneCloudClient(
     private fun okhttp3.Response.throwHttp(): Nothing {
         val detail = body?.string().orEmpty()
         close()
-        throw CloudHttpException(code, detail.ifBlank { message })
+        throw CloudHttpException(code, detail.ifBlank { message }, serverResponse = true,
+            retryAfterSeconds = header("Retry-After")?.toLongOrNull()
+                ?: headers.getDate("Retry-After")?.let { (it.time - System.currentTimeMillis()) / 1_000 })
     }
 
-    private fun okhttp3.Response.jsonBody(): JSONObject {
+    // request() returns after headers; a delayed/chunked body can still read the socket.
+    // Pairing and account screens call this client from Main, so consume on IO as well.
+    private suspend fun okhttp3.Response.jsonBody(): JSONObject = withContext(Dispatchers.IO) {
         val text = body?.string().orEmpty()
-        return if (text.isBlank()) JSONObject() else JSONObject(text)
+        if (text.isBlank()) JSONObject() else JSONObject(text)
+    }
+
+    // Closing an unread success body can discard socket bytes to reuse the connection.
+    private suspend fun okhttp3.Response.closeOnIo() = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+        close()
     }
 
     private fun JSONObject.memberState() = CloudMemberState(
@@ -701,9 +906,27 @@ class PhoneCloudClient(
         private val JSON = "application/json; charset=utf-8".toMediaType()
 
         private fun defaultHttpClient() = OkHttpClient.Builder()
+            .dispatcher(okhttp3.Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 8
+            })
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
             .writeTimeout(45, TimeUnit.SECONDS)
+            .build()
+
+        private fun defaultDirectHttpClient() = OkHttpClient.Builder()
+            .dispatcher(okhttp3.Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 8
+            })
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .authenticator(okhttp3.Authenticator.NONE)
+            .proxyAuthenticator(okhttp3.Authenticator.NONE)
             .build()
     }
 }
@@ -711,9 +934,35 @@ class PhoneCloudClient(
 internal fun isRefreshableCloudDeviceSessionError(code: String): Boolean =
     code == "device_session_revoked" || code == "device_session_expired"
 
+/** The head error does not distinguish device rejection from account rejection. */
+internal class CloudHeadDeviceSessionRejected(val token: String?) : IOException("Account head credentials rejected")
+
+internal class CloudDeviceSessionRefreshException : IOException("设备登录状态暂时无法更新，请重试；仍失败时请在账号页重新验证。本机云密钥已保留")
+
 internal class CloudDeviceAuthorizationException : IOException("设备身份需要重新验证，请前往账号页面完成验证")
 
-internal class CloudHttpException(val status: Int, val detail: String) : IOException(if (status == 426) "请升级到最新版本以继续同步" else if (status == 409 && runCatching { JSONObject(detail).optString("error") }.getOrDefault("") == "device_key_conflict") "本机设备身份冲突，请重新登记本机" else "HTTP $status: $detail")
+internal fun serverRequiresCloudClientUpgrade(error:Throwable):Boolean =
+    error is com.lightningstudio.watchrss.phone.syncv3.SyncV3HttpError && error.status == 426 ||
+    error is com.lightningstudio.watchrss.phone.syncv2.SyncV2CloudError &&
+        (error.httpStatus == 426 || error.code == "upgrade_required") ||
+        error is CloudHttpException && error.status==426 && error.serverResponse && declaresCloudClientUpgrade(error.detail)
+
+internal fun isLegacySyncFence(error: Throwable): Boolean {
+    if (error !is CloudHttpException || error.status != 426 || !error.serverResponse) return false
+    return runCatching {
+        val response = JSONObject(error.detail).getJSONObject("error")
+        val features = response.getJSONObject("details").getJSONArray("requiredFeatures")
+        response.optString("code") == "upgrade_required" &&
+            features.length() == 1 && features.opt(0) == "sync-objects.v2"
+    }.getOrDefault(false)
+}
+
+private fun declaresCloudClientUpgrade(detail:String):Boolean = runCatching {
+    val error=JSONObject(detail).get("error")
+    (if(error is JSONObject)error.optString("code")else error)=="client_upgrade_required"
+}.getOrDefault(false)
+
+internal class CloudHttpException(val status: Int, val detail: String, val serverResponse:Boolean=false, val retryAfterSeconds: Long? = null) : IOException(if (status == 426 && serverResponse && declaresCloudClientUpgrade(detail)) "请升级到最新版本以继续同步" else if(status==426) "旧同步通道已关闭，请等待可用的 Sync v2 服务" else if (status == 409 && runCatching { JSONObject(detail).optString("error") }.getOrDefault("") == "device_key_conflict") "本机设备身份冲突，请重新登记本机" else "HTTP $status: $detail")
 
 /** A malicious/misconfigured candidate response cannot allocate beyond the advertised local run budget. */
 internal fun readMigrationBody(input:java.io.InputStream,maximumBytes:Long):ByteArray {
@@ -733,3 +982,16 @@ internal fun readMigrationBody(input:java.io.InputStream,maximumBytes:Long):Byte
 internal data class CloudR48WriteRequired(val value:Boolean)
 internal fun CloudSnapshotManifest.requiresR48Write():Boolean = objects.any{it.entryRef!=null || it.objectKeyEnvelope!=null} ||
     rawDocument?.json()?.optJSONObject("features")?.optJSONArray("incompat")?.let { a ->(0 until a.length()).any{a.getString(it)==CloudPrivateOverlay.FEATURE} }==true
+
+/** Current Sync v2 clients must not touch retired v1 business data or reset the legacy library. */
+internal fun isLegacyCloudBusinessPath(path: String): Boolean {
+    val route = path.substringAfter("/functions/v1/cloud/", "")
+    return route in setOf("records", "sync/exchange", "chunks/missing", "library/reset") ||
+        route.startsWith("records/") || route.startsWith("snapshots/") || route.startsWith("uploads/")
+}
+
+internal fun rssInventoryTime(entry: JSONObject): Long? =
+    sequenceOf("publishedAt", "discoveredAt").mapNotNull { field ->
+        val raw = entry.optString(field).takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        runCatching { java.time.Instant.parse(raw).toEpochMilli() }.getOrNull()?.takeIf { it > 0 }
+    }.firstOrNull()

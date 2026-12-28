@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -36,6 +38,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -131,8 +134,7 @@ fun CapsuleFloatingButton(
     content: @Composable RowScope.() -> Unit
 ) {
     val surfaceAlpha = if (isSystemInDarkTheme()) 0.12f else 0.5f
-    val isDark = isSystemInDarkTheme()
-    val contentColor = if (isDark) Color.White else Color.Black
+    val contentColor = MaterialTheme.colorScheme.onSurface
     Box(
         modifier = modifier
             .liquidGlassBackdrop(
@@ -143,6 +145,7 @@ fun CapsuleFloatingButton(
             .roundedClickable(
                 shape = RoundedCornerShape(percent = 50),
                 enabled = enabled,
+                role = Role.Button,
                 onClick = onClick
             )
             .padding(PaddingValues(horizontal = 20.dp, vertical = 12.dp))
@@ -213,5 +216,42 @@ fun RefreshablePageColumn(
             bottomSpacing = bottomSpacing,
             content = content
         )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RefreshablePageLazyColumn(
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+    topSpacing: Dp = 0.dp,
+    bottomSpacing: Dp = 0.dp,
+    content: LazyListScope.() -> Unit
+) {
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        modifier = Modifier.fillMaxSize()
+    ) {
+        AdaptiveWindowScope(modifier = modifier.fillMaxSize()) { windowInfo ->
+            AdaptiveContentFrame(
+                windowInfo = windowInfo,
+                mediumMaxWidth = 720.dp,
+                expandedMaxWidth = 840.dp
+            ) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = 20.dp,
+                        end = 20.dp,
+                        top = 20.dp + topSpacing,
+                        bottom = 20.dp + bottomSpacing
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    content = content
+                )
+            }
+        }
     }
 }

@@ -2,6 +2,11 @@ package com.lightningstudio.watchrss.phone.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.lightningstudio.watchrss.phone.connection.bluetooth.BluetoothOperationBudget
+import com.lightningstudio.watchrss.phone.connection.bluetooth.LibraryDisconnectLimit
+import com.lightningstudio.watchrss.phone.connection.bluetooth.LibraryNoProgressLimit
+import com.lightningstudio.watchrss.phone.connection.bluetooth.LibraryProgressHold
+import com.lightningstudio.watchrss.phone.connection.bluetooth.LibraryReconnectLimit
 import com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneBluetoothSyncProgress
 import com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneBluetoothSyncManager
 import com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneBluetoothSyncStage
@@ -11,7 +16,12 @@ import com.lightningstudio.watchrss.phone.connection.bluetooth.WatchLibraryClear
 import com.lightningstudio.watchrss.phone.connection.bluetooth.WatchLibraryClearPhase
 import com.lightningstudio.watchrss.phone.connection.bluetooth.WatchLibraryClearOperation
 import com.lightningstudio.watchrss.phone.connection.bluetooth.WatchLibraryClearException
+import com.lightningstudio.watchrss.phone.rollout.B2RolloutDecision
+import com.lightningstudio.watchrss.phone.data.telemetry.BtSyncSession
+import com.lightningstudio.watchrss.phone.data.telemetry.BtSyncStage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.EmptyCoroutineContext
 import com.lightningstudio.watchrss.phone.connection.ip.PhoneIpSyncSessionRegistry
 import com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneSyncConflictResolution
 import com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneSyncDeleteConflict
@@ -41,9 +51,13 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import com.lightningstudio.watchrss.phone.data.db.PhoneLlmTokenUsageDailyPojo
 import com.lightningstudio.watchrss.phone.data.db.PhoneLlmTokenUsageRepository
 import com.lightningstudio.watchrss.phone.data.db.PhoneLlmTokenUsageStatisticsPojo
+import com.lightningstudio.watchrss.phone.offline.OfflineDownloadEvent
+import com.lightningstudio.watchrss.phone.offline.OfflineDownloadManager
+import com.lightningstudio.watchrss.phone.offline.OfflineDownloadState
 import com.lightningstudio.watchrss.phone.tips.TipEvents
 import com.lightningstudio.watchrss.phone.tips.TipManager
 import com.lightningstudio.watchrss.phone.ui.SupportContactAlertUi
@@ -76,7 +90,10 @@ data class MainUiState(
     val txtUpdatePrompt: TxtUpdatePromptUi? = null,
     val llmTokenUsageStats: PhoneLlmTokenUsageStatisticsPojo? = null,
     val llmTokenUsageDaily: List<PhoneLlmTokenUsageDailyPojo> = emptyList(),
-    val supportAlert: SupportContactAlertUi? = null
+    val supportAlert: SupportContactAlertUi? = null,
+    val offlineDownloadStates: Map<String, OfflineDownloadState> = emptyMap(),
+    /** 资料库各列表已从数据库读到首个结果；此前空列表不代表资料库为空。 */
+    val libraryLoaded: Boolean = false
 )
 
 data class MainSyncProgressUi(
@@ -88,6 +105,16 @@ data class MainSyncProgressUi(
 )
 
 internal fun syncFailureMessage(throwable: Throwable, phase: String?): String {
+    if (throwable is LibraryReconnectLimit || throwable is LibraryDisconnectLimit || throwable is LibraryNoProgressLimit) {
+        return throwable.message.orEmpty()
+    }
+    if (throwable is com.lightningstudio.watchrss.phone.account.PhoneDeviceVerificationRequired ||
+        throwable is com.lightningstudio.watchrss.phone.account.PhoneAccountTemporarilyUnavailable) return throwable.message!!
+    if (throwable is com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneLoginRequired) return throwable.message!!
+    if (throwable is com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneAccountSyncFailed) return throwable.message!!
+    if (throwable is com.lightningstudio.watchrss.phone.connection.bluetooth.WatchAccountSyncRequired) {
+        return "手表账号同步后仍拒绝资料同步：${throwable.message}"
+    }
     val detail = generateSequence(throwable) { it.cause }
         .mapNotNull { cause -> cause.message?.trim()?.takeIf(String::isNotEmpty) }
         .firstOrNull()
@@ -179,11 +206,18 @@ class MainViewModel(
     private val llmTokenUsageRepository: PhoneLlmTokenUsageRepository,
     private val usageTelemetry: PhoneUsageTelemetry,
     private val backupService: WatchRssBackupService,
-    private val tipManager: TipManager
+    private val tipManager: TipManager,
+    private val onLocalContentChanged: () -> Unit = {},
+    private val offlineDownloadManager: OfflineDownloadManager? = null,
+    private val diagnosticLogReporter: com.lightningstudio.watchrss.phone.support.DiagnosticLogReporter? = null,
+    private val diagnosticLogCollector: com.lightningstudio.watchrss.phone.support.DiagnosticLogCollector? = null
 ) : ViewModel() {
     private var pendingLocalContentInspection: PhoneLocalContentImportInspection? = null
     private val _toastEvent = MutableSharedFlow<String>(extraBufferCapacity = 1)
     val toastEvent: SharedFlow<String> = _toastEvent.asSharedFlow()
+    private val _supportLogCodeEvent = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    /** 诊断日志在客服弹窗关闭后才上传完成：界面收到日志码后复制并提示。 */
+    val supportLogCodeEvent: SharedFlow<String> = _supportLogCodeEvent.asSharedFlow()
     private val watchBindingPrompts = WatchSyncBindingPrompts()
     val watchSyncBindingEvents: SharedFlow<WatchSyncBindingEvent> = watchBindingPrompts.events
     val watchSyncBindingPrompt: StateFlow<WatchSyncBindingEvent?> = watchBindingPrompts.prompt
@@ -192,14 +226,21 @@ class MainViewModel(
     fun openWatchPairing() = watchBindingPrompts.openWatchPairing()
 
     private val sessionState = MutableStateFlow(MainUiState())
+    private val nextSupportAlertId = java.util.concurrent.atomic.AtomicLong()
+    private var diagnosticUploadJob: Job? = null
+    private var diagnosticUploadDetail = ""
+    private var librarySyncSelection: CompletableDeferred<MainBluetoothDeviceUi?>? = null
     private var clearWatchJob: Job? = null
     private var clearWatchSelection: CompletableDeferred<PhoneBluetoothWatchDevice?>? = null
     private var clearWatchCandidates: List<PhoneBluetoothWatchDevice> = emptyList()
     private var conflictResolutionDeferred: CompletableDeferred<PhoneSyncConflictResolution>? = null
+    private val libraryProgressHold = LibraryProgressHold()
     private var smoothedSyncProgressJob: Job? = null
     private var smoothedSyncProgressTarget: MainSyncProgressUi? = null
     private var verificationTransitionJob: Job? = null
     private var verificationProgressTarget: MainSyncProgressUi? = null
+
+    private val emptyOfflineStates = MutableStateFlow<Map<String, OfflineDownloadState>>(emptyMap())
 
     val uiState: StateFlow<MainUiState> = combine(
         combine(
@@ -230,8 +271,9 @@ class MainViewModel(
         },
         llmTokenUsageRepository.observeStatistics(),
         llmTokenUsageRepository.observeDaily(),
+        offlineDownloadManager?.states ?: emptyOfflineStates,
         sessionState
-    ) { lists, llmStats, llmDaily, state ->
+    ) { lists, llmStats, llmDaily, offlineStates, state ->
         state.copy(
             rssSources = lists.rssSources,
             rssArticles = lists.rssArticles,
@@ -240,7 +282,9 @@ class MainViewModel(
             favorites = lists.favorites,
             watchLater = lists.watchLater,
             llmTokenUsageStats = llmStats,
-            llmTokenUsageDaily = llmDaily
+            llmTokenUsageDaily = llmDaily,
+            offlineDownloadStates = offlineStates,
+            libraryLoaded = true
         )
     }.stateIn(
         viewModelScope,
@@ -253,6 +297,27 @@ class MainViewModel(
             runCatching { repository.repairImportedContentSourceStates() }
             runCatching { repository.repairImportedContentTitles() }
         }
+        offlineDownloadManager?.let { manager ->
+            viewModelScope.launch {
+                manager.events.collect { event ->
+                    when (event) {
+                        is OfflineDownloadEvent.Failed -> _toastEvent.tryEmit(event.message)
+                    }
+                }
+            }
+        }
+    }
+
+    fun downloadBookOffline(bookId: String) {
+        offlineDownloadManager?.downloadBookOffline(bookId)
+    }
+
+    fun downloadSourceOffline(sourceUrl: String) {
+        offlineDownloadManager?.downloadSourceOffline(sourceUrl)
+    }
+
+    fun downloadArticleOffline(articleId: String) {
+        offlineDownloadManager?.downloadArticleOffline(articleId)
     }
 
     fun updateUrlInput(value: String) {
@@ -269,15 +334,91 @@ class MainViewModel(
     }
 
     fun dismissSupportAlert() {
-        sessionState.value = sessionState.value.copy(supportAlert = null)
+        sessionState.update { it.copy(supportAlert = null) }
+    }
+
+    /**
+     * 经用户同意后收集手机与可读取的手表诊断日志，加密上传并回填 6 位日志码。
+     * 日志码 24 小时内有效，用于人工客服定位问题。
+     *
+     * 进度回调在 IO 线程触发，切回主线程后用原子 update 写回当前显示的客服弹窗。
+     * 弹窗关闭后上传在后台继续，不撤回：完成时若有新弹窗，结果显示在新弹窗里；
+     * 没有弹窗时，成功发 [supportLogCodeEvent]（复制日志码并提示），失败发 toast。
+     */
+    fun uploadDiagnosticLogs() {
+        val alert = sessionState.value.supportAlert ?: return
+        if (diagnosticUploadJob?.isActive == true || alert.reportState == "uploaded") return
+        val collector = diagnosticLogCollector
+        val reporter = diagnosticLogReporter
+        if (collector == null || reporter == null) {
+            updateSupportAlertReport(
+                state = "failed",
+                detail = "诊断日志服务暂不可用，请稍后重试或直接联系客服。"
+            )
+            return
+        }
+        diagnosticUploadDetail = "正在收集诊断日志…"
+        updateSupportAlertReport(state = "uploading", detail = diagnosticUploadDetail)
+        diagnosticUploadJob = viewModelScope.launch {
+            try {
+                val (text, detail) = collector.collect()
+                val receipt = reporter.upload(text) { progress ->
+                    // 回调在 IO 线程：切回主线程写，与其他 sessionState 写入串行。
+                    viewModelScope.launch {
+                        if (diagnosticUploadJob?.isActive != true) return@launch
+                        diagnosticUploadDetail = progress
+                        updateSupportAlertReport(state = "uploading", detail = progress)
+                    }
+                }
+                val shown = updateSupportAlertReport(
+                    state = "uploaded",
+                    code = receipt.code,
+                    detail = "$detail 请复制日志码发给客服。"
+                )
+                if (!shown) _supportLogCodeEvent.tryEmit(receipt.code)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val shown = updateSupportAlertReport(
+                    state = "failed",
+                    detail = e.message?.takeIf { it.isNotBlank() } ?: "上传失败，请稍后重试。"
+                )
+                if (!shown) _toastEvent.tryEmit("诊断日志上传失败，请稍后重试")
+            }
+        }
+    }
+
+    /** 原子写回当前客服弹窗的诊断日志状态；没有弹窗时不写，返回 false。 */
+    private fun updateSupportAlertReport(
+        state: String,
+        code: String = "",
+        detail: String = ""
+    ): Boolean {
+        var applied = false
+        sessionState.update { current ->
+            val alert = current.supportAlert
+            applied = alert != null
+            if (alert == null) current else current.copy(
+                supportAlert = alert.copy(
+                    reportState = state,
+                    reportCode = code,
+                    reportDetail = detail
+                )
+            )
+        }
+        return applied
     }
 
     private fun showSupportAlert(title: String, message: String, errorDetails: String? = null) {
         sessionState.value = sessionState.value.copy(
             supportAlert = SupportContactAlertUi(
+                id = nextSupportAlertId.incrementAndGet(),
                 title = title,
                 message = message,
-                errorDetails = errorDetails
+                errorDetails = errorDetails,
+                // 上传仍在后台进行时，新弹窗接着显示进度与结果。
+                reportState = if (diagnosticUploadJob?.isActive == true) "uploading" else "idle",
+                reportDetail = if (diagnosticUploadJob?.isActive == true) diagnosticUploadDetail else ""
             )
         )
     }
@@ -459,6 +600,7 @@ class MainViewModel(
                 }
                 if (importedCount > 0) {
                     tipManager.recordEvent(TipEvents.RSS_SOURCE_ADDED)
+                    onLocalContentChanged()
                 }
                 val failedCount = subscriptions.size - importedCount
                 sessionState.value = sessionState.value.copy(
@@ -530,6 +672,7 @@ class MainViewModel(
             articleCount = result.articleCount
         )
         tipManager.recordEvent(TipEvents.LOCAL_CONTENT_IMPORTED)
+        onLocalContentChanged()
         sessionState.value = sessionState.value.copy(
             message = when (result.kind) {
                 LocalContentImportKind.TXT -> "已导入 TXT 到导入内容，文章 ${result.articleCount} 篇"
@@ -553,6 +696,9 @@ class MainViewModel(
                     title = result.source.title,
                     articleCount = result.articleCount
                 )
+                if (result.articleCount > 0) {
+                    onLocalContentChanged()
+                }
                 pendingLocalContentInspection = null
                 sessionState.value = sessionState.value.copy(
                     txtUpdatePrompt = null,
@@ -576,6 +722,7 @@ class MainViewModel(
                     title = result.source.title,
                     articleCount = result.articleCount
                 )
+                onLocalContentChanged()
                 pendingLocalContentInspection = null
                 sessionState.value = sessionState.value.copy(
                     txtUpdatePrompt = null,
@@ -652,6 +799,7 @@ class MainViewModel(
                     sourceCount = result.sourceCount
                 )
                 tipManager.recordEvent(TipEvents.BACKUP_IMPORTED)
+                onLocalContentChanged()
                 sessionState.value = sessionState.value.copy(
                     message = "已${action} WRSS：${result.articleCount} 篇文章，${result.sourceCount} 个 RSS 源",
                     error = null
@@ -678,6 +826,7 @@ class MainViewModel(
                     articleCount = result.articleCount
                 )
                 tipManager.recordEvent(TipEvents.RSS_SOURCE_ADDED)
+                onLocalContentChanged()
                 sessionState.value = sessionState.value.copy(
                     message = "已添加 RSS 源：${result.source.title}，导入 ${result.articleCount} 篇",
                     error = null,
@@ -719,6 +868,9 @@ class MainViewModel(
                     refreshingRssSourceUrls = state.refreshingRssSourceUrls - urls
                 )
             }
+            if (refreshedCount > 0) {
+                onLocalContentChanged()
+            }
             if (failures.isEmpty()) {
                 _toastEvent.tryEmit("已刷新 RSS 源：$refreshedCount 个")
                 sessionState.value = sessionState.value.copy(
@@ -748,6 +900,9 @@ class MainViewModel(
                     state.copy(
                         refreshingRssSourceUrls = state.refreshingRssSourceUrls - source.url
                     )
+                }
+                if (result.articleCount > 0) {
+                    onLocalContentChanged()
                 }
                 _toastEvent.tryEmit("已刷新频道：${result.source.title.ifBlank { result.source.url }}，拉取 ${result.articleCount} 篇")
             }.onFailure { throwable ->
@@ -841,6 +996,9 @@ class MainViewModel(
         viewModelScope.launch {
             runBusy("正在清空频道内容…") {
                 val deletedCount = repository.clearRssSourceContent(source.url)
+                if (deletedCount > 0) {
+                    onLocalContentChanged()
+                }
                 sessionState.value = sessionState.value.copy(
                     message = "已清空频道内容：$deletedCount 篇",
                     error = null
@@ -853,6 +1011,7 @@ class MainViewModel(
         viewModelScope.launch {
             runBusy("正在删除频道…") {
                 repository.deleteRssSource(source.url)
+                onLocalContentChanged()
                 sessionState.value = sessionState.value.copy(
                     message = "已删除频道：${source.title.ifBlank { source.url }}",
                     error = null
@@ -865,6 +1024,7 @@ class MainViewModel(
         viewModelScope.launch {
             runBusy("正在删除内容…") {
                 repository.deleteArticle(article.articleId)
+                onLocalContentChanged()
                 sessionState.value = sessionState.value.copy(
                     message = "已删除：${article.title.ifBlank { article.url }}",
                     error = null
@@ -877,6 +1037,9 @@ class MainViewModel(
         viewModelScope.launch {
             runBusy("正在清空导入内容…") {
                 val deletedCount = repository.clearImportedContent()
+                if (deletedCount > 0) {
+                    onLocalContentChanged()
+                }
                 sessionState.value = sessionState.value.copy(
                     message = "已清空导入内容：$deletedCount 篇",
                     error = null
@@ -891,47 +1054,56 @@ class MainViewModel(
     ) {
         viewModelScope.launch {
             if (sessionState.value.isBusy) return@launch
-            bluetoothSyncManager.foregroundSyncStarted()
-            try {
-            val startMessage = when (mode) {
-                LibrarySyncMode.PHONE_TO_WATCH_REPLACE -> "正在准备让手机覆盖手表"
-                LibrarySyncMode.WATCH_TO_PHONE_REPLACE -> "正在准备让手表覆盖手机"
-                LibrarySyncMode.MERGE -> if (forceFull) "正在强制全量同步，可能需要更久" else "探测手表中"
+            sessionState.value = sessionState.value.copy(isBusy = true)
+            val telemetry = try {
+                bluetoothSyncManager.beginBtSync()
+            } finally {
+                sessionState.value = sessionState.value.copy(isBusy = false)
             }
-            beginSmoothedSyncProgress(MainSyncProgressUi(phase = "探测手表中", percent = 0))
-            sessionState.value = sessionState.value.copy(
-                isBusy = true,
-                message = startMessage,
-                syncStatusMessage = startMessage,
-                syncStatusError = null,
-                error = null,
-                bluetoothDevicePrompt = null,
-                conflictPrompt = null
-            )
-            val probeTargets = runCatching {
-                bluetoothSyncManager.probeLibrarySyncTargets(::updateBluetoothProbeProgress)
-            }.getOrElse { throwable ->
-                clearSmoothedSyncProgress()
+            var active = false
+            try {
+                telemetry?.stage = BtSyncStage.ACCOUNT
+                runCatching { bluetoothSyncManager.requirePhoneLogin() }.exceptionOrNull()?.let {
+                    telemetry?.finishFailure(it)
+                    handleWatchSyncBindingFailure(it)
+                    return@launch
+                }
+                bluetoothSyncManager.foregroundSyncStarted()
+                active = true
+                telemetry?.stage = BtSyncStage.DISCOVER
+                val startMessage = when (mode) {
+                    LibrarySyncMode.PHONE_TO_WATCH_REPLACE -> "正在准备让手机覆盖手表"
+                    LibrarySyncMode.WATCH_TO_PHONE_REPLACE -> "正在准备让手表覆盖手机"
+                    LibrarySyncMode.MERGE -> if (forceFull) "正在强制全量同步，可能需要更久" else "探测手表中"
+                }
+                beginSmoothedSyncProgress(MainSyncProgressUi(phase = "探测手表中", percent = 0))
                 sessionState.value = sessionState.value.copy(
-                    isBusy = false,
-                    message = null,
-                    syncStatusMessage = null,
+                    isBusy = true,
+                    message = startMessage,
+                    syncStatusMessage = startMessage,
                     syncStatusError = null,
                     error = null,
                     bluetoothDevicePrompt = null,
                     conflictPrompt = null
                 )
-                _toastEvent.tryEmit(throwable.message ?: "操作失败")
-                showSupportAlert(
-                    title = "同步失败",
-                    message = "探测手表时出错，请检查蓝牙是否开启、手表端是否已打开应用。",
-                    errorDetails = throwable.message
-                )
-                return@launch
-            }
-            val reachableDevices = probeTargets.devices
-            when (reachableDevices.size) {
-                0 -> {
+                val features = bluetoothSyncManager.loadBleFeatureSnapshot()
+                val budget = if (features.syncOperation) BluetoothOperationBudget(android.os.SystemClock::elapsedRealtime) else null
+                val probeTargets = runCatching {
+                    withContext((telemetry ?: EmptyCoroutineContext) + features + (budget ?: EmptyCoroutineContext)) {
+                        if (budget == null) {
+                            bluetoothSyncManager.probeLibrarySyncTargets(::updateBluetoothProbeProgress, libraryMode = mode)
+                        } else {
+                            bluetoothSyncManager.discoverLibrarySyncTargets(mode, budget, onSearch = { attempt ->
+                                if (attempt > 1) {
+                                    val status = "正在重连手表（第 ${attempt} 次搜索）"
+                                    sessionState.value = sessionState.value.copy(syncStatusMessage = status)
+                                    updateSmoothedSyncProgress(MainSyncProgressUi(phase = status, percent = 0))
+                                }
+                            }, onProbe = ::updateBluetoothProbeProgress)
+                        }
+                    }
+                }.getOrElse { throwable ->
+                    telemetry?.finishFailure(throwable)
                     clearSmoothedSyncProgress()
                     sessionState.value = sessionState.value.copy(
                         isBusy = false,
@@ -939,32 +1111,52 @@ class MainViewModel(
                         syncStatusMessage = null,
                         syncStatusError = null,
                         error = null,
-                        bluetoothDevicePrompt = null
+                        bluetoothDevicePrompt = null,
+                        conflictPrompt = null
                     )
-                    _toastEvent.tryEmit("未找到已打开 WatchRSS 的已配对手表，请在手表端打开应用并保持亮屏后重试")
+                    _toastEvent.tryEmit(throwable.message ?: "操作失败")
                     showSupportAlert(
-                        title = "未找到可同步手表",
-                        message = "未找到已打开 WatchRSS 的已配对手表。请确认手表端已打开应用并保持亮屏，然后重试。",
-                        errorDetails = "未找到已打开 WatchRSS 的已配对手表"
+                        title = "同步失败",
+                        message = "探测手表时出错，请检查蓝牙是否开启、手表端是否已打开应用。",
+                        errorDetails = throwable.message
                     )
+                    return@launch
                 }
-                1 -> {
-                    val device = reachableDevices.single()
-                    sessionState.value = sessionState.value.copy(
-                        syncTransportLabel = transportLabel(device.address)
-                    )
-                    runLibrarySync(device.toUi(), probeTargets.sessionLease, forceFull, mode)
-                }
-                else -> {
-                    clearSmoothedSyncProgress()
-                    val message = "发现 ${reachableDevices.size} 块可同步手表"
-                    sessionState.value = sessionState.value.copy(
-                        isBusy = false,
-                        message = message,
-                        syncStatusMessage = message,
-                        syncStatusError = null,
-                        error = null,
-                        bluetoothDevicePrompt = MainBluetoothDevicePromptUi(
+                budget?.verifiedAddresses = probeTargets.operationCapableAddresses
+                val reachableDevices = probeTargets.devices
+                when (reachableDevices.size) {
+                    0 -> {
+                        telemetry?.finishDiscoveryFailure(probeTargets.failureCode)
+                        clearSmoothedSyncProgress()
+                        sessionState.value = sessionState.value.copy(
+                            isBusy = false,
+                            message = null,
+                            syncStatusMessage = null,
+                            syncStatusError = null,
+                            error = null,
+                            bluetoothDevicePrompt = null
+                        )
+                        _toastEvent.tryEmit("未找到已打开 WatchRSS 的已配对手表，请在手表端打开应用并保持亮屏后重试")
+                        showSupportAlert(
+                            title = "未找到可同步手表",
+                            message = "未找到已打开 WatchRSS 的已配对手表。请确认手表端已打开应用并保持亮屏，然后重试。",
+                            errorDetails = "未找到已打开 WatchRSS 的已配对手表"
+                        )
+                    }
+                    1 -> {
+                        val device = reachableDevices.single()
+                        sessionState.value = sessionState.value.copy(
+                            syncTransportLabel = transportLabel(device.address)
+                        )
+                        withContext(features + (budget?.takeIf { device.address in it.verifiedAddresses } ?: EmptyCoroutineContext)) {
+                            runLibrarySync(device.toUi(), probeTargets.sessionLease, forceFull, mode, telemetry, probeTargets.rollout)
+                        }
+                    }
+                    else -> {
+                        clearSmoothedSyncProgress()
+                        val message = "发现 ${reachableDevices.size} 块可同步手表"
+                        val selection = CompletableDeferred<MainBluetoothDeviceUi?>()
+                        val prompt = MainBluetoothDevicePromptUi(
                             devices = reachableDevices.map { it.toUi() },
                             purpose = when (mode) {
                                 LibrarySyncMode.PHONE_TO_WATCH_REPLACE -> MainBluetoothDevicePromptPurpose.PHONE_TO_WATCH_REPLACE
@@ -972,10 +1164,38 @@ class MainViewModel(
                                 LibrarySyncMode.MERGE -> if (forceFull) MainBluetoothDevicePromptPurpose.LIBRARY_FORCE_FULL else MainBluetoothDevicePromptPurpose.LIBRARY
                             }
                         )
-                    )
+                        librarySyncSelection?.complete(null)
+                        librarySyncSelection = selection
+                        sessionState.value = sessionState.value.copy(
+                            isBusy = false,
+                            message = message,
+                            syncStatusMessage = message,
+                            syncStatusError = null,
+                            error = null,
+                            bluetoothDevicePrompt = prompt
+                        )
+                        bluetoothSyncManager.foregroundSyncFinished()
+                        active = false
+                        val selected = try {
+                            sessionState.first { it.bluetoothDevicePrompt !== prompt }
+                            if (selection.isCompleted) selection.await() else null
+                        } finally {
+                            if (librarySyncSelection === selection) librarySyncSelection = null
+                        }
+                        if (selected != null) {
+                            withContext(features + (budget?.takeIf { selected.address in it.verifiedAddresses } ?: EmptyCoroutineContext)) {
+                                runLibrarySync(selected, forceFull = forceFull, mode = mode, telemetry = telemetry, rollout = probeTargets.rollout)
+                            }
+                        }
+                    }
                 }
+            } catch (failure: Throwable) {
+                telemetry?.finishFailure(failure)
+                throw failure
+            } finally {
+                if (active) bluetoothSyncManager.foregroundSyncFinished()
+                telemetry?.finishCancelledIfOpen()
             }
-            } finally {bluetoothSyncManager.foregroundSyncFinished()}
         }
     }
 
@@ -1045,10 +1265,12 @@ class MainViewModel(
                 _toastEvent.tryEmit(sessionState.value.message ?: "手表资料库已清空")
             } catch (failure: Throwable) {
                 if (failure is CancellationException) throw failure
+                if (handleWatchSyncBindingFailure(failure)) return@launch
                 val state = sessionState.value.watchLibraryClear
                 val code = (failure as? WatchLibraryClearException)?.errorCode ?: state?.errorCode
                 val hint = if (state?.remoteMayHaveChanged == true) "手表可能已清理一部分，再次清空会接着完成" else null
-                val text = listOfNotNull(watchLibraryClearFailureText(code), hint).joinToString("；")
+                val text = if (com.lightningstudio.watchrss.phone.connection.bluetooth.isTerminalAccountSyncFailure(failure)) failure.message.orEmpty()
+                    else listOfNotNull(watchLibraryClearFailureText(code), hint).joinToString("；")
                 sessionState.value = sessionState.value.copy(message = text, syncStatusMessage = text)
                 _toastEvent.tryEmit(text)
             } finally {
@@ -1161,7 +1383,11 @@ class MainViewModel(
 
     fun chooseBluetoothDeviceForSync(device: MainBluetoothDeviceUi) {
         viewModelScope.launch {
-            val purpose = sessionState.value.bluetoothDevicePrompt?.purpose
+            val purpose = sessionState.value.bluetoothDevicePrompt?.purpose ?: return@launch
+            if (purpose != MainBluetoothDevicePromptPurpose.ACCOUNT &&
+                purpose != MainBluetoothDevicePromptPurpose.CLEAR_WATCH_LIBRARY) {
+                librarySyncSelection?.complete(device)
+            }
             sessionState.value = sessionState.value.copy(
                 bluetoothDevicePrompt = null,
                 syncTransportLabel = device.transportLabel
@@ -1170,22 +1396,12 @@ class MainViewModel(
                 runAccountSync(device)
             } else if (purpose == MainBluetoothDevicePromptPurpose.CLEAR_WATCH_LIBRARY) {
                 clearWatchSelection?.complete(clearWatchCandidates.firstOrNull { it.address == device.address })
-            } else {
-                val mode = when (purpose) {
-                    MainBluetoothDevicePromptPurpose.PHONE_TO_WATCH_REPLACE -> LibrarySyncMode.PHONE_TO_WATCH_REPLACE
-                    MainBluetoothDevicePromptPurpose.WATCH_TO_PHONE_REPLACE -> LibrarySyncMode.WATCH_TO_PHONE_REPLACE
-                    else -> LibrarySyncMode.MERGE
-                }
-                runLibrarySync(
-                    device,
-                    forceFull = purpose != MainBluetoothDevicePromptPurpose.LIBRARY,
-                    mode = mode
-                )
             }
         }
     }
 
     fun dismissBluetoothDevicePrompt() {
+        librarySyncSelection?.complete(null)
         if (sessionState.value.bluetoothDevicePrompt?.purpose == MainBluetoothDevicePromptPurpose.CLEAR_WATCH_LIBRARY)
             clearWatchSelection?.complete(null)
         clearSmoothedSyncProgress()
@@ -1201,7 +1417,9 @@ class MainViewModel(
         device: MainBluetoothDeviceUi,
         reusableSession: PhoneSyncSession? = null,
         forceFull: Boolean = false,
-        mode: LibrarySyncMode = LibrarySyncMode.MERGE
+        mode: LibrarySyncMode = LibrarySyncMode.MERGE,
+        telemetry: BtSyncSession? = null,
+        rollout: B2RolloutDecision? = null
     ) {
         beginSmoothedSyncProgress(MainSyncProgressUi(phase = "建立连接中", percent = 0))
         sessionState.value = sessionState.value.copy(
@@ -1213,21 +1431,24 @@ class MainViewModel(
             bluetoothDevicePrompt = null
         )
         runCatching {
-            val result = bluetoothSyncManager.syncAll(
-                device = PhoneBluetoothWatchDevice(
-                    name = device.name,
-                    address = device.address,
-                    uuidCount = 0,
-                    remoteDeviceId = device.remoteDeviceId,
-                    bluetoothAddress = device.bluetoothAddress,
-                    supportsPersistentSession = device.supportsPersistentSession
-                ),
-                reusableSession = reusableSession,
-                forceFull = forceFull,
-                mode = mode,
-                onProgress = ::updateLibrarySyncProgress,
-                resolveDeleteConflicts = ::resolveDeleteConflicts
-            )
+            val result = withContext(telemetry ?: EmptyCoroutineContext) {
+                bluetoothSyncManager.syncAll(
+                    device = PhoneBluetoothWatchDevice(
+                        name = device.name,
+                        address = device.address,
+                        uuidCount = 0,
+                        remoteDeviceId = device.remoteDeviceId,
+                        bluetoothAddress = device.bluetoothAddress,
+                        supportsPersistentSession = device.supportsPersistentSession
+                    ),
+                    reusableSession = reusableSession,
+                    sessionRollout = rollout,
+                    forceFull = forceFull,
+                    mode = mode,
+                    onProgress = ::updateLibrarySyncProgress,
+                    resolveDeleteConflicts = ::resolveDeleteConflicts
+                )
+            }
             val stats = result.libraryStats
             val noteStats = result.noteStats
             val deviceName = result.deviceName.ifBlank { "手表" }
@@ -1296,7 +1517,10 @@ class MainViewModel(
             _toastEvent.tryEmit(error)
             showSupportAlert(
                 title = "资料库同步失败",
-                message = "同步过程中断，请确认手表保持亮屏并重试。",
+                message = if (throwable is com.lightningstudio.watchrss.phone.connection.bluetooth.WatchAccountSyncRequired ||
+                    throwable is com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneAccountSyncFailed ||
+                    throwable is com.lightningstudio.watchrss.phone.account.PhoneAccountTemporarilyUnavailable) error
+                    else "同步过程中断，请确认手表保持亮屏并重试。",
                 errorDetails = error
             )
         }
@@ -1430,6 +1654,7 @@ class MainViewModel(
                     title = article.title
                 )
                 tipManager.recordEvent(TipEvents.ARTICLE_IMPORTED)
+                onLocalContentChanged()
                 sessionState.value = sessionState.value.copy(
                     message = "已导入到独立文章：${article.title}",
                     error = null,
@@ -1448,6 +1673,7 @@ class MainViewModel(
                     PhoneSavedItemType.WATCH_LATER -> TipEvents.WATCH_LATER_TOGGLED
                 }
             )
+            onLocalContentChanged()
             val saved = when (type) {
                 PhoneSavedItemType.FAVORITE -> updated.favoriteSaved
                 PhoneSavedItemType.WATCH_LATER -> updated.watchLaterSaved
@@ -1538,7 +1764,8 @@ class MainViewModel(
     }
 
     private fun updateLibrarySyncProgress(progress: PhoneBluetoothSyncProgress) {
-        val percent = progress.percent.coerceIn(0, 100)
+        val percent = libraryProgressHold.percent(progress.stage == PhoneBluetoothSyncStage.RECONNECTING,
+            progress.percent, sessionState.value.syncProgress?.percent).coerceIn(0, 100)
         val uiProgress = MainSyncProgressUi(
             phase = if (progress.reconnectAttempt > 0) "连接中断，正在重连（第 ${progress.reconnectAttempt} 次）" else progress.stage.displayName,
             percent = percent,
@@ -1603,6 +1830,7 @@ class MainViewModel(
         } ?: "RFCOMM"
 
     private fun beginSmoothedSyncProgress(progress: MainSyncProgressUi) {
+        libraryProgressHold.reset()
         smoothedSyncProgressJob?.cancel()
         smoothedSyncProgressJob = null
         smoothedSyncProgressTarget = progress

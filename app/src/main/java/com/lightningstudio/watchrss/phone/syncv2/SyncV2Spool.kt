@@ -1,14 +1,19 @@
 package com.lightningstudio.watchrss.phone.syncv2
 
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.lightningstudio.watchrss.phone.data.storage.TransferTemporaryFiles
 import org.json.JSONObject
 
 /** Disk staging for a control round. Only keys and lengths survive across entities.
  * Values are sealed wire objects or locally encrypted rows. No cleartext enters the spool.
  * The owner closes the spool on success and failure, including before exposing an ACK. */
-internal class SyncV2Spool(db: SupportSQLiteDatabase) : AbstractMutableMap<String, ByteArray>(), AutoCloseable {
-    private val directory = try{java.nio.file.Files.createTempDirectory(
-        syncV2SpoolDirectory(db).toPath(), "syncv2-spool-").toFile()}catch(e:java.io.IOException){SyncV2Codec.fail("storage_pressure")}.also {
+internal class SyncV2Spool(db: SupportSQLiteDatabase, private val afterWrite: () -> Unit = {}) : AbstractMutableMap<String, ByteArray>(), AutoCloseable {
+    private val lease = try {
+        TransferTemporaryFiles.createSpool(syncV2SpoolDirectory(db))
+    } catch (_: java.io.IOException) {
+        SyncV2Codec.fail("storage_pressure")
+    }
+    private val directory = lease.file.also {
         it.setReadable(false,false);it.setWritable(false,false);it.setExecutable(false,false)
         it.setReadable(true,true);it.setWritable(true,true);it.setExecutable(true,true)
     }
@@ -25,6 +30,7 @@ internal class SyncV2Spool(db: SupportSQLiteDatabase) : AbstractMutableMap<Strin
         val file=paths.getOrPut(key){java.io.File(directory,(nextFile++).toString())}
         try {file.writeBytes(value)}catch(e:java.io.IOException){SyncV2Codec.fail("storage_pressure")}
         lengths[key] = value.size
+        afterWrite()
         return null
     }
     override fun remove(key: String): ByteArray? {
@@ -53,7 +59,9 @@ internal class SyncV2Spool(db: SupportSQLiteDatabase) : AbstractMutableMap<Strin
         }
     }
     fun retain(ids: Set<String>) { for (id in lengths.keys.toList()) if (id !in ids) remove(id) }
-    override fun close() { clear();directory.delete() }
+    override fun close() {
+        try { clear() } finally { lease.close() }
+    }
 }
 
 /** Lazy transformations are deliberate: map/associateBy would retain every note body. */
@@ -64,6 +72,8 @@ internal fun <A, B> List<A>.mapRows(transform: (A) -> B): List<B> = object : Abs
 internal fun List<JSONObject>.indexRows(): Map<String, JSONObject> {
     val positions = indices.associateBy { get(it).getJSONObject("meta").getString("entityKey") }
     return object : AbstractMap<String, JSONObject>() {
+        override val size get() = positions.size
+        override fun containsKey(key: String) = positions.containsKey(key)
         override val keys get() = positions.keys
         override fun get(key: String) = positions[key]?.let { this@indexRows[it] }
         override val entries get() = positions.keys.map { key -> object : Map.Entry<String, JSONObject> {
@@ -76,6 +86,8 @@ internal fun List<JSONObject>.indexRows(): Map<String, JSONObject> {
 internal fun Map<String,ByteArray>.selectObjects(predicate:(String)->Boolean):Map<String,ByteArray> {
     val selected=keys.filter(predicate).toSet()
     return object:AbstractMap<String,ByteArray>() {
+        override val size get()=selected.size
+        override fun containsKey(key:String)=key in selected
         override val keys get()=selected
         override fun get(key:String)=if(key in selected)this@selectObjects[key]else null
         override val entries get()=selected.map{key->object:Map.Entry<String,ByteArray>{
@@ -115,6 +127,8 @@ internal fun List<JSONObject>.plusRows(other:List<JSONObject>):List<JSONObject> 
 internal class SyncV2RowMap(db:SupportSQLiteDatabase,private val seal:(JSONObject)->ByteArray,
     private val open:(ByteArray)->JSONObject):AbstractMutableMap<String,JSONObject>(),AutoCloseable {
     private val bytes=SyncV2Spool(db)
+    override val size get()=bytes.size
+    override fun containsKey(key:String)=bytes.containsKey(key)
     override val keys get()=bytes.keys
     override fun get(key:String)=bytes[key]?.let(open)
     override fun put(key:String,value:JSONObject):JSONObject? {bytes[key]=seal(value);return null}
@@ -136,4 +150,33 @@ internal class SyncV2RowMap(db:SupportSQLiteDatabase,private val seal:(JSONObjec
         }
     }
     override fun close()=bytes.close()
+}
+
+
+/** Hash the canonical array without retaining plaintext rows or reopening rows during sort. */
+internal fun syncV2SnapshotHash(rows: List<JSONObject>): String {
+    val keys = rows.map { it.getJSONObject("meta").getString("entityKey") }
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    digest.update('['.code.toByte())
+    for ((index, position) in keys.indices.sortedBy { keys[it] }.withIndex()) {
+        if (index != 0) digest.update(','.code.toByte())
+        digest.update(SyncV2Codec.utf8(SyncV2LocalJson.canonical(rows[position])))
+    }
+    digest.update(']'.code.toByte())
+    return SyncV2Codec.hex(digest.digest())
+}
+
+internal fun insertSyncV2StagedRows(db: SupportSQLiteDatabase, table: String, scope: String, id: String,
+    rows: Map<String, ByteArray>) {
+    if (rows.keys.isEmpty()) return
+    require(table == "syncv2_p5_objects" || table == "syncv2_p5_rows")
+    db.compileStatement("INSERT INTO $table VALUES(?,?,?,?)").use { insert ->
+        insert.bindString(1, scope)
+        insert.bindString(2, id)
+        for ((key, bytes) in rows) {
+            insert.bindString(3, key)
+            insert.bindBlob(4, bytes)
+            insert.executeInsert()
+        }
+    }
 }

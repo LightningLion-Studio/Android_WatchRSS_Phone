@@ -301,6 +301,105 @@ class LibrarySyncPayloadTest {
     }
 
     @Test
+    fun buildArticleRequestFrames_capsMultiArticleBatchesToTargetWhileAllowingSingleOversizedArticle() {
+        val mediumArticles = (1..6).map { index ->
+            testArticle(
+                articleId = "medium-$index",
+                contentText = pseudoRandomText(seed = 100 + index, length = 80_000)
+            )
+        }
+        val oversizedArticle = testArticle(
+            articleId = "oversized-single",
+            contentText = pseudoRandomText(seed = 999, length = 750_000)
+        )
+        val allArticles = mediumArticles.take(3) + oversizedArticle + mediumArticles.drop(3)
+
+        val frames = LibrarySyncPayload.buildArticleRequestFrames(
+            deviceId = "phone",
+            articles = allArticles,
+            useBatches = true
+        )
+
+        assertTrue(frames.size >= 3)
+        var sawOversizedSingleFrame = false
+        frames.forEachIndexed { index, frame ->
+            val encodedBytes = BluetoothSyncProtocol.encodedSize(frame)
+            val articleArray = frame.getJSONArray("articles")
+            assertEquals(index, frame.getInt("batchIndex"))
+            assertEquals(frames.size, frame.getInt("batchCount"))
+            assertEquals(allArticles.size, frame.getInt("totalArticles"))
+            assertTrue("frame[$index] must not exceed MAX_FRAME_BYTES: $encodedBytes", encodedBytes <= BluetoothSyncProtocol.MAX_FRAME_BYTES)
+            if (articleArray.length() == 1 && articleArray.getJSONObject(0).getString("articleId") == oversizedArticle.articleId) {
+                sawOversizedSingleFrame = true
+                assertTrue("oversized single article should exceed 512 KiB target to exercise single-item exemption: $encodedBytes", encodedBytes > 512 * 1024)
+            } else {
+                assertTrue(
+                    "regular article batch[$index] must stay within watch-friendly target ${LibrarySyncPayload.ARTICLE_BATCH_TARGET_BYTES}, was $encodedBytes",
+                    encodedBytes <= LibrarySyncPayload.ARTICLE_BATCH_TARGET_BYTES
+                )
+            }
+        }
+        assertTrue(sawOversizedSingleFrame)
+        assertBatchWireByteHints(frames)
+
+        val combined = LibrarySyncPayload.combineArticlePayloads(frames)
+        val parsed = LibrarySyncPayload.parseArticles(combined)
+        assertEquals(allArticles.map { it.articleId }, parsed.map { it.articleId })
+    }
+
+    @Test
+    fun buildChunkedArticleRequestFrames_splitsLargeBodyRequestsAndArticlesWithinTargetLimit() {
+        val articles = (1..6).map { index ->
+            testArticle(
+                articleId = "chunked-article-$index",
+                contentText = pseudoRandomText(seed = 500 + index, length = 90_000)
+            )
+        }
+        val watchRequests = articles.map { article ->
+            val metadata = ArticleSyncBody.metadataFor(article)
+            ArticleBodyRequest(
+                articleId = article.articleId,
+                bodyHash = metadata.bodyHash,
+                chunkIndexes = metadata.chunkHashes.indices.toList()
+            )
+        }
+        val largePhoneBodyRequests = (1..4_000).map { index ->
+            ArticleBodyRequest(
+                articleId = "watch-article-${index.toString().padStart(5, '0')}",
+                bodyHash = index.toString().padStart(64, 'a'),
+                chunkIndexes = listOf(0, 1),
+                metadataOnly = false
+            )
+        }
+
+        val frames = LibrarySyncPayload.buildChunkedArticleRequestFrames(
+            deviceId = "phone",
+            articles = articles,
+            articleRequests = watchRequests,
+            bodyRequests = largePhoneBodyRequests,
+            useBatches = true
+        )
+
+        assertTrue("large bodyRequests + articles must split into multiple frames", frames.size > 3)
+        frames.forEachIndexed { index, frame ->
+            val encodedBytes = BluetoothSyncProtocol.encodedSize(frame)
+            assertEquals(index, frame.getInt("batchIndex"))
+            assertEquals(frames.size, frame.getInt("batchCount"))
+            assertTrue(
+                "chunked request frame[$index] must stay within watch-friendly target ${LibrarySyncPayload.ARTICLE_BATCH_TARGET_BYTES}, was $encodedBytes",
+                encodedBytes <= LibrarySyncPayload.ARTICLE_BATCH_TARGET_BYTES
+            )
+        }
+        assertBatchWireByteHints(frames)
+
+        val combined = LibrarySyncPayload.combineArticlePayloads(frames)
+        val parsedRequests = LibrarySyncPayload.parseBodyRequests(combined)
+        val parsedArticles = LibrarySyncPayload.parseChunkedArticles(combined)
+        assertEquals(largePhoneBodyRequests, parsedRequests)
+        assertEquals(articles.map { it.articleId }, parsedArticles.map { it.article.articleId })
+    }
+
+    @Test
     fun filterArticlesNeedingSync_usesManifestTimestampsAndHash() {
         val article = PhoneArticleEntity(
             articleId = "article-1",

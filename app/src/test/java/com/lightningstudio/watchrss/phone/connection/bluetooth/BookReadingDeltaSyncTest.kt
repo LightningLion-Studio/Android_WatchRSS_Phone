@@ -33,12 +33,15 @@ class BookReadingDeltaSyncTest {
         var seq=0L;var serial=0;val epoch="f".repeat(32)
         var failCommits=0;var loseAck=false;var omitAckEvidence=false;var ackWrites=0;var strictFailures=0
         var fromOverride:Long?=null;var remoteFromOverride:Long?=null
+        var enforceWatchBookInteractedFilter=false
         var onSummary:suspend()->Unit={};var afterAck:suspend()->Unit={};var mutate:(JSONObject)->JSONObject={it}
         private var frozen:BookReadingSummary?=null;private var outgoing=emptyList<BookReadingEntry>()
         init {initial.forEach(::merge)}
         private fun key(v:JSONObject)=v.getString("bookId") to v.getInt("chapterIndex")
         private fun merge(v:JSONObject) {
-            val k=key(v);val old=values[k];val next=BookSync.mergeReading(old?.state,v)
+            val k=key(v);val old=values[k]
+            if(enforceWatchBookInteractedFilter && old==null && !BookSync.bookInteracted(v))return
+            val next=BookSync.mergeReading(old?.state,v)
             if(old==null||BookReadingHash.leaf(old.state)!=BookReadingHash.leaf(next))values[k]=BookReadingEntry(++seq,next)
         }
         private fun summary():BookReadingSummary {
@@ -84,6 +87,8 @@ class BookReadingDeltaSyncTest {
             afterAck()
             return BluetoothSyncExchange("watch","address",q,v,acked&&!omitAckEvidence)
         }
+        fun scopedClient(s: ImportedBookStore, generation: () -> String) =
+            BookReadingDeltaSync(s, "phone", "watch", ::exchange, ::applied, rollbackWindow = generation)
         fun client(s:ImportedBookStore,onApplied:(Int)->Unit={})=BookReadingDeltaSync(s,"phone","watch",::exchange,::applied,onApplied)
     }
     @Test fun equalRootsSendOnlySummaryCommitAndPersistBothWatermarksAfterAck()=runBlocking<Unit> {
@@ -175,6 +180,98 @@ class BookReadingDeltaSyncTest {
         assertEquals("e".repeat(32),peer.requests.first().getJSONObject("knownRemote").getString("epoch"))
         assertEquals("f".repeat(32),s.readingPeer("watch")!!.remoteEpoch);assertEquals(1L,s.readingPeer("watch")!!.remoteSeq)
     }
+    @Test fun syncV3AppliedBookProgressConvergesWithB2ReadingCommitInOneRound()=runBlocking<Unit> {
+        val db=Room.inMemoryDatabaseBuilder(context,PhoneCompanionDatabase::class.java).allowMainThreadQueries().build().also{dbs+=it}
+        val s=ImportedBookStore(db,File(context.cacheDir,"delta-v3-${System.nanoTime()}"),null,"phone")
+        val book=JSONObject().put("bookId",id).put("fingerprint","a".repeat(64)).put("title","book").put("chapterCount",5)
+            .put("deletedChapters",JSONArray()).put("deletionClock",0).put("deleted",false).put("deletedAt",0).put("updatedAt",0).put("sourceDeviceId","phone")
+        db.bookDao().put(BookEntity(id,BookSync.canonical(book)))
+        s.readingSummary()
+
+        val keys=com.lightningstudio.watchrss.phone.syncv3.SyncV3Keys("11111111-2222-4333-8444-555555555555"){ByteArray(32)}
+        val model=com.lightningstudio.watchrss.phone.syncv3.SyncV3RoomModel(db,keys,"phone")
+        val hlc="0001735689600-0000-watch"
+        val starHlc="0001735689700-0000-watch"
+        val progress=JSONObject()
+            .put("bookId",id).put("currentOrdinal",2).put("currentOffsetBytes",128).put("currentProgressMicros",500_000)
+            .put("cursorHlc",hlc).put("readMaxOrdinal",1).put("readMaxHlc",hlc)
+            .put("extraRead",JSONArray()).put("unreadExceptions",JSONArray())
+            .put("starredOrdinals",JSONArray(listOf(3))).put("deletedOrdinals",JSONArray())
+            .put("ordinalStamps",JSONObject().put("3",JSONObject().put("starred",JSONObject().put("hlc",starHlc).put("v",1))))
+        model.apply(
+            com.lightningstudio.watchrss.phone.syncv3.SyncV3Entity(
+                com.lightningstudio.watchrss.phone.syncv3.SyncV3EntityKey("book_progress",id),"1",starHlc,progress
+            ),emptyMap(),emptyMap()
+        )
+
+        val watchOnly=state(index=4,clock=1_735_689_800L,source="watch")
+        val watchStarred=state(index=3,clock=0L,source="watch").put("isRead",false).put("readingProgress",0.0)
+            .put("readingPositionBytes",0L).put("readingPositionContentHash","")
+            .put("favoriteSaved",true).put("favoriteChangedAt",1_735_689_700L).put("favoriteSortOrder",1_735_689_700L).put("favoriteSourceDeviceId","watch")
+        val peer=Peer(listOf(watchOnly,watchStarred))
+
+        peer.client(s).sync()
+        assertEquals(1,peer.serial)
+        val saved=s.readingPeer("watch")!!
+        assertEquals(s.readingSummary().root,saved.root)
+        assertEquals(3L,s.readingSummary().count)
+    }
+    @Test fun legacyNonInteractedRowsSelfHealAndConvergeInOneRoundWithWatchBookInteractedFilter()=runBlocking<Unit> {
+        val name="delta-non-interacted-heal-${System.nanoTime()}"
+        val db=Room.databaseBuilder(context,PhoneCompanionDatabase::class.java,name).allowMainThreadQueries().build().also{dbs+=it}
+        val s=ImportedBookStore(db,File(context.cacheDir,"delta-heal-${System.nanoTime()}"),null,"phone")
+        val ch1=state(index=1,clock=100,source="phone")
+        val ch2=state(index=2,clock=200,source="watch")
+        s.mergeReading(ch1);s.mergeReading(ch2)
+        val clean=s.readingSummary()
+
+        // Pollute DB like version 128: triggers installed, initialized=1, no book_reading_schema_meta,
+        // and !bookInteracted rows present in imported_book_reading + book_reading_versions + book_reading_roots.
+        val sql=db.openHelper.writableDatabase
+        sql.execSQL("DROP TABLE IF EXISTS book_reading_schema_meta")
+        val ghost1=JSONObject().put("bookId",id).put("chapterIndex",3)
+            .put("isRead",false).put("readingProgress",0.0).put("readingPositionBytes",0L)
+            .put("readingPositionContentHash","").put("readingPositionChangedAt",0L).put("sourceDeviceId","phone")
+        val ghost2=JSONObject().put("bookId",id).put("chapterIndex",4)
+            .put("isRead",false).put("readingProgress",0.0).put("readingPositionBytes",0L)
+            .put("readingPositionContentHash","").put("readingPositionChangedAt",0L).put("sourceDeviceId","phone")
+            .put("favoriteSaved",false).put("favoriteChangedAt",0L).put("favoriteSortOrder",0L).put("favoriteSourceDeviceId","phone")
+        var seq=clean.seq
+        for(ghost in listOf(ghost1,ghost2)) {
+            val canon=BookSync.canonical(BookSync.mergeReading(null,ghost))
+            val leaf=BookReadingHash.leaf(JSONObject(canon))
+            seq++
+            sql.execSQL("INSERT INTO imported_book_reading(bookId,chapterIndex,stateJson) VALUES(?,?,?)",arrayOf<Any>(id,ghost.getInt("chapterIndex"),canon))
+            sql.execSQL("INSERT INTO book_reading_versions(bookId,chapterIndex,seq,hash) VALUES(?,?,?,?)",arrayOf<Any>(id,ghost.getInt("chapterIndex"),seq,leaf))
+            sql.execSQL("INSERT INTO book_reading_journal(seq,bookId,chapterIndex,stateJson) VALUES(?,?,?,?)",arrayOf<Any>(seq,id,ghost.getInt("chapterIndex"),canon))
+        }
+        val dao=db.bookReadingDao()
+        val leaves=dao.leaves(id)
+        dao.putRoot(BookReadingRootEntity(id,BookReadingHash.book(id,leaves.map{it.chapterIndex to it.hash}),leaves.size.toLong()))
+        dao.putMeta(requireNotNull(dao.meta()).copy(seq=seq,root=BookReadingHash.root(dao.roots()),count=4L,initialized=true))
+        sql.execSQL("DELETE FROM book_reading_row_dirty")
+        sql.execSQL("DELETE FROM book_reading_hash_dirty")
+        db.close()
+
+        // Case 1: Watch already has the 2 interacted rows (matches retest scenario where watch had 90 and phone had 108).
+        val upgradedDb=Room.databaseBuilder(context,PhoneCompanionDatabase::class.java,name).allowMainThreadQueries().build().also{dbs+=it}
+        val upgraded=ImportedBookStore(upgradedDb,File(context.cacheDir,"delta-heal-up-${System.nanoTime()}"),null,"phone")
+        val equalPeer=Peer(listOf(ch1,ch2)).apply { enforceWatchBookInteractedFilter=true }
+        assertEquals(0,equalPeer.client(upgraded).sync())
+        assertEquals("must converge in 1 round with equal=true (no readingDelta)",listOf("readingSummary","readingCommit"),equalPeer.requests.map{it.getString("phase")})
+        assertEquals(1,equalPeer.serial)
+        assertEquals(2L,upgraded.readingSummary().count)
+        assertEquals(clean.root,upgraded.readingSummary().root)
+        assertEquals(clean.root,upgraded.readingPeer("watch")!!.root)
+
+        // Case 2: Watch only has ch1 and filters !bookInteracted on merge; even with historical journal entries, B2 converges in 1 round.
+        val deltaPeer=Peer(listOf(ch1)).apply { enforceWatchBookInteractedFilter=true }
+        deltaPeer.client(upgraded).sync()
+        assertEquals(1,deltaPeer.serial)
+        assertEquals(clean.root,upgraded.readingPeer("watch")!!.root)
+        assertEquals(setOf(id to 1,id to 2),deltaPeer.values.keys)
+        upgradedDb.close();context.deleteDatabase(name)
+    }
     @Test fun outOfBoundsSummaryWatermarksOrLocalEpochChangeCannotCommitOldPrefix()=runBlocking<Unit> {
         for(localSide in listOf(false,true)) {
             val s=store();val peer=Peer()
@@ -218,5 +315,24 @@ class BookReadingDeltaSyncTest {
         assertTrue(BleSyncCapabilities.read(JSONObject().advertiseBleSyncV2()).bookReadingDelta)
         assertFalse(BleSyncCapabilities.read(JSONObject().put("supportsBookReadingDeltaV1","true")).bookReadingDelta)
         assertFalse(BleSyncCapabilities.read(JSONObject().advertiseBleSyncV2()).withDeclarations(JSONObject().put("supportsBookReadingDeltaV1",false)).bookReadingDelta)
+    }
+    @Test fun acknowledgedV1WindowDoesNotSaveCursorAfterSignedRollback() = runBlocking<Unit> {
+        com.lightningstudio.watchrss.phone.syncv2.SyncV2P5Fixture().use { f ->
+            f.start()
+            val s = ImportedBookStore(f.room, File(f.root, "ack-books"), null, "phone")
+            s.mergeReading(state())
+            val peer = Peer(listOf(state()))
+            peer.afterAck = {
+                assertNull(s.readingPeer("watch"))
+                f.rollbackRemote()
+                f.actions().refresh()
+                assertEquals("1", f.projection.state().body.getString("rollbackGeneration"))
+            }
+            val failure = runCatching { peer.scopedClient(s, f.projection::legacyRollbackGeneration).sync() }.exceptionOrNull()
+            assertEquals("choice_stale", failure?.message)
+            assertEquals(1, peer.ackWrites)
+            assertNull(s.readingPeer("watch"))
+            println("v1 reading cursor: generation=1, ACK=1, stale cursor absent")
+        }
     }
 }

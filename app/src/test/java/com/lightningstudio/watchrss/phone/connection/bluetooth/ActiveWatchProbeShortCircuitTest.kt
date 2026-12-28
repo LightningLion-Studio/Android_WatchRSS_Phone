@@ -130,4 +130,29 @@ class ActiveWatchProbeShortCircuitTest {
             )
         )
     }
+
+    @Test fun bothPrioritiesAreProbedBeforeSelection() {
+        assertFalse(shouldStopAfterPrioritizedWatchProbe("CACHED", setOf("ACTIVE"), "CACHED", true, true))
+        assertTrue(shouldStopAfterPrioritizedWatchProbe("ACTIVE", setOf("ACTIVE"), "CACHED", true, false))
+        assertTrue(shouldReleaseProbeSession(2))
+    }
+
+    @Test fun probeBudgetAccountsForRetryDrainManifestAndIpWait() {
+        val perDevice = 22_000L
+        for (remaining in listOf(-1L, 0L, perDevice - 1, perDevice, 2 * perDevice, 89_250L)) {
+            val capacity = PhoneBluetoothSyncClient.probeCapacity(remaining, 2_000)
+            assertEquals((remaining.coerceAtLeast(0) / perDevice).toInt(), capacity)
+        }
+        var remaining = 90_000L - 750
+        var attempts = 0
+        while (attempts < 9 && PhoneBluetoothSyncClient.probeCapacity(remaining, 2_000) > 0) {
+            attempts++
+            remaining -= 10_999
+        }
+        assertTrue(attempts in 1..8)
+        assertTrue(remaining > 0)
+    }
+
+
+
 }

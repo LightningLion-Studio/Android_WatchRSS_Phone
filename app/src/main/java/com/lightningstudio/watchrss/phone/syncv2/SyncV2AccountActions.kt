@@ -14,12 +14,14 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
     recoveryReads:SyncV2RecoveryStorage.SourceReads?=null,private val fault:(String)->Unit={},
     private val noteSegmentsRead:Boolean=BuildConfig.SYNC_OBJECTS_V2_NOTE_SEGMENTS,
     private val networkNow:()->Long=System::currentTimeMillis,
-    private val currentKeyVersion:()->Long={1}):AutoCloseable {
+    private val currentKeyVersion:()->Long={1},
+    private val onBusinessApplied: () -> Unit = {}):AutoCloseable {
     private val signing=signer
     private val signer:SyncV2Signing get()=signing?:SyncV2Codec.fail("signing_state_unavailable")
     private val db get()=projection.accountDatabase
     private val scope get()=projection.scope
     private val recovery=SyncV2RecoveryStorage(projection,identity,files,recoveryQuotaBytes,recoveryReads)
+    private val rejectedObjects = SyncV2RejectedChoiceObjects(projection, identity, networkNow)
     private val business=SyncV2PhoneApply(db)
     private val cloud=SyncV2CloudSync(client,identity,projection,approved,contentKey,now={trustedNow()?:networkNow()})
     @Volatile private var closed=false
@@ -57,6 +59,13 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         val selected=JSONArray();val proposals=JSONArray();val ids=mutableSetOf<String>();var missing=false
         for(entry in entries) {
             val intent=entry.getJSONObject("intent")
+            val guarded = intent.getJSONObject("body").optJSONObject("guarded-transfer")
+            if (guarded != null) {
+                selected.put(JSONObject().put("key", entry.getString("key"))
+                    .put("hash", entry.getString("hash")).put("guarded", guarded))
+                if (!checkGuarded(guarded, "preview.guarded")) missing = true
+                continue
+            }
             val attempt=runCatching {
                 val body=intent.getJSONObject("body");if(body.has("legacy-frame"))SyncV2Codec.fail("unsupported_feature")
                 val normalized=mutableListOf<JSONObject>()
@@ -97,11 +106,35 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
     }
     /** Read metadata, then scan R0+tail without ever replacing original business rows.
      * Repeated host windows finish a large rebuild; the return value exposes continuation. */
-    fun refresh(maxPages:Int=16,budgetMillis:Long=290000):JSONObject {
-        gate();syncFiles();val status=cloud.readCurrent();trustedNow()?.let{projection.accountContact(it)};val progress=projection.runWindow(maxPages,budgetMillis)
+    fun refresh(
+        maxPages: Int = 16,
+        budgetMillis: Long = 290_000,
+        published: SyncV2CloudSync.PublishedDelta? = null,
+        checkHead: (String, String?) -> Unit = { _, _ -> },
+        beforeApply: (String) -> Unit = {}
+    ): JSONObject {
+        gate()
+        rejectedObjects.purge()
+        require(maxPages in 1..4096 && budgetMillis in 1..290_000)
+        syncFiles()
+        val read=cloud.readCurrentResult(published, checkHead)
+        beforeApply(read.status)
+        val before=projection.state()
+        val unchanged=read.reused && projection.isUnchangedAccount(before)
+        trustedNow()?.let { projection.accountContact(it,unchanged=unchanged) }
+        // Contact can require a rebuild after the history window expires. Recheck
+        // the business/file witnesses after the network calls and before returning.
+        syncFiles()
+        val current=projection.state()
+        if(unchanged && projection.isUnchangedAccount(current)) {
+            recovery.purge(trustedNow())
+            return stateSummary(projection.state()).put("status",read.status).put("unchanged",true).put("projectionPaused",false)
+        }
+        val paused=if(!current.body.optBoolean("projectionRebuildRequired") && projection.isWindowComplete(current))false
+            else projection.runWindow(maxPages,budgetMillis).paused
         recovery.purge(trustedNow())
-        if(!progress.paused)applyObserved()
-        return state().put("status",status).put("projectionPaused",progress.paused)
+        if(!paused)applyObserved()
+        return state().put("status",read.status).put("unchanged",false).put("projectionPaused",paused)
     }
     fun poll():JSONObject {
         gate();syncFiles();val result=cloud.poll()
@@ -118,27 +151,40 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
             !ownPublished && (st.body.optBoolean("unknownEditBase") || st.revision!=st.body.optString("acknowledgedLocalRevision","0")))return false
         if(same(st.body.optJSONObject("appliedAccount"),a))return false
         if(!same(st.body.optJSONObject("metadataAccount"),a))SyncV2Codec.fail("closure_incomplete")
-        val before=projection.accountLocalRows()
-        val target=business.effective(before,cloudRows(),st.body.optJSONObject("appliedAccount")?.optString("generation")?.let{it!=a.getString("generation")}?:false)
+        val metadataIds = st.body.optJSONArray("metadataDeltaIds")
+        val applied = st.body.optJSONObject("appliedAccount")
+        val sparseIds = if (metadataIds != null && applied?.optString("oid") == st.body.optString("metadataDeltaBase")) {
+            val ids = SyncV2Wire.strings(metadataIds, 64, false).toSet() +
+                if (ownPublished) projection.publicationIds() else emptySet()
+            ids.takeIf { it.size <= 64 && projection.canApplySparse(it) }
+        } else null
+        val before=projection.accountLocalRows(sparseIds)
+        val remote = cloudRows(sparseIds).let { if (sparseIds != null && sparseIds.size <= 4) it.toList() else it }
+        val target=business.effective(withoutHeldOriginals(before,projection.heldOriginals(st)),remote,st.body.optJSONObject("appliedAccount")?.optString("generation")?.let{it!=a.getString("generation")}?:false)
         business.validate(target)
-        val endangered=endangeredBodies(before,target)
+        val held=projection.retainedOriginals(st,before,target)
+        val endangered=endangeredBodies(before,target)-held
         if(endangered.isNotEmpty()) {
             fileGuard(fileToken){projection.accountProtectPendingBodies(st.version,endangered)}
             return false
         }
         fileGuard(fileToken){ projection.accountWriter(st.version){current->
-            val rss=business.apply(before,target);fault("business-applied")
-            projection.accountApplied(current,a,target,id(),before,rss)
+            val rss=business.apply(before,target,held);fault("business-applied")
+            projection.accountApplied(current,a,target,id(),before,rss,sparseIds=sparseIds,heldOriginals=held)
             if(signing!=null)current.body.put("pendingAppliedAck",JSONObject().put("requestId",id()).put("commitOid",a.getString("oid")).put("deviceId",signer.deviceId).put("refRevision",a.getString("revision")).put("rollbackGeneration",a.getString("generation")))
         }
         }
+        onBusinessApplied()
         runCatching{flushAppliedAck()};return true
     }
     fun state():JSONObject {
-        syncFiles();val st=projection.state();return JSONObject().put("account",st.body.optJSONObject("account")?:JSONObject.NULL)
+        syncFiles()
+        return stateSummary(projection.state())
+    }
+    private fun stateSummary(st:SyncV2Projection.State):JSONObject =
+        JSONObject().put("account",st.body.optJSONObject("account")?:JSONObject.NULL)
             .put("lastSeen",st.body.optString("lastSeen","0")).put("stateVersion",st.version).put("localChangeRevision",st.revision)
             .put("pendingChoice",st.body.optJSONObject("pendingChoice")?:JSONObject.NULL).put("actionPending",!st.body.isNull("pendingAccountAction")).put("lastAction",st.body.optJSONObject("accountActionReceipt")?:JSONObject.NULL)
-    }
     /** F1/W3 status surface for the (later) UI: openable or note_unopenable with reason. */
     fun noteStatus(logicalId:String):JSONObject {
         val entity=identity.entity("note",logicalId)
@@ -166,7 +212,7 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
     data class PendingChoice(val accountOid:String,val accountRevision:String,val generation:String,val localChangeRevision:String,val canMerge:Boolean,val reason:String?,val preview:Preview)
     fun pendingChoice():PendingChoice? {
         gate();if(projection.state().body.isNull("pendingChoice"))return null
-        val p=preview();return PendingChoice(p.capture.accountOid,p.capture.accountRevision,p.capture.generation,p.capture.localChangeRevision,p.canMerge,p.reason,p)
+        val p=preview(firstLegacyOnly=true);return PendingChoice(p.capture.accountOid,p.capture.accountRevision,p.capture.generation,p.capture.localChangeRevision,p.canMerge,p.reason,p)
     }
     fun history(pageToken:String?=null):JSONObject {gate();client.capabilities();return client.history(pageToken)}
     fun keepDiscardedLocalChanges7Days():Boolean=projection.state().body.optBoolean("keepDiscardedLocalChanges7Days",true)
@@ -182,7 +228,7 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         val selectedLegacyKeys:List<String> = java.util.Collections.unmodifiableList(ArrayList(keys))
         companion object {internal fun create(c:ChoiceCapture,yes:Boolean,reason:String?,keys:List<String> = emptyList())=Preview(c,yes,reason,keys)}
     }
-    private data class Plan(val local:List<JSONObject>,val cloud:List<JSONObject>,val input:List<JSONObject>,val candidate:List<JSONObject>?,val digest:String,val ids:Set<String>,val files:JSONObject,val actual:List<JSONObject>,val actualIds:Set<String>,val legacySelected:String,val legacyProposals:String,val root:String?=null,val scopeIds:Set<String> = emptySet())
+    private data class Plan(val local:List<JSONObject>,val cloud:List<JSONObject>,val input:List<JSONObject>,val candidate:List<JSONObject>?,val digest:String,val ids:Set<String>,val files:JSONObject,val actual:List<JSONObject>,val actualIds:Set<String>,val legacySelected:String,val legacyProposals:String,val root:String?=null,val scopeIds:Set<String> = emptySet(),val heldOriginals:Set<String> = emptySet(),val restoredOriginals:Set<String> = emptySet())
     private val plans=java.util.Collections.synchronizedMap(java.util.WeakHashMap<Preview,Plan>())
     private val transientRows=mutableListOf<AutoCloseable>()
     private fun rowMap()=SyncV2RowMap(db,{projection.accountSeal("preview-row",it)},{projection.accountOpen("preview-row",it)}).also{transientRows.add(it)}
@@ -217,13 +263,23 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                 JSONObject().put("title",meta.getJSONObject("payload").optString("title",meta.getString("kind")))
                     .put("kind",if(row==null || row.optJSONObject("state")?.optJSONObject("payload")?.optBoolean("deleted")==true)"delete"else if(base==null)"add"else"edit")
             }
-            return JSONObject().put("items",JSONArray(changed.take(50))).put("more",(changed.size-50).coerceAtLeast(0)).put("count",changed.size)
+            val listed = changed.toMutableList()
+            if (local) for (link in guardedSelection(plan)) {
+                val descriptor = link.getJSONObject("descriptor")
+                listed.add(JSONObject().put("title", descriptor.optString("businessId", descriptor.getString("kind")))
+                    .put("kind", "edit"))
+            }
+            return JSONObject().put("items",JSONArray(listed.take(50))).put("more",(listed.size-50).coerceAtLeast(0)).put("count",listed.size)
         }
         return JSONObject().put("local",summary(plan.local,true)).put("cloud",summary(plan.cloud,false)).put("canMerge",preview.canMerge).put("reason",preview.reason?:JSONObject.NULL)
     }
     fun restoreRecovery(copyId:String):JSONObject {
         gate();now();syncFiles();complete()
         val delta=recoveryDelta(copyId)
+        if (recovery.restoreGuardedAsset(copyId, delta, now())) {
+            projection.runWindow()
+            return JSONObject().put("restoredEdits", 1)
+        }
         // Private file bodies require their own staged restore workflow; never claim metadata
         // restoration reconstitutes an unavailable original file or release its recovery pin.
         if(delta.getJSONArray("bodyRefs").length()!=0)SyncV2Codec.fail("unsupported_feature")
@@ -256,16 +312,19 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
     })}
     private fun release(plan:Plan) {for(rows in listOfNotNull(plan.local,plan.cloud,plan.input,plan.candidate,plan.actual).distinctBy{System.identityHashCode(it)})(rows as? AutoCloseable)?.close()}
     /** One unique planner entry, including all nonempty/unknown note conflict channels and authenticated bases. */
-    fun preview(legacyKeys:Set<String>?=null):Preview {
+    fun preview(legacyKeys:Set<String>?=null, firstLegacyOnly:Boolean=false):Preview {
         try {
         gate();syncFiles();complete()
         projection.state().body.optJSONObject("pendingAccountAction")?.takeIf{it.opt("publicationAttempted")==false}?.let(::checkActionCurrent)
         val capture=projection.accountCapture();val st=projection.state()
         projection.accountCheck(st,capture)
         val fileToken=fileCapture()
-        val selectedEntries=projection.accountLegacyEntries(legacyKeys)
+        val selectedKeys = if (firstLegacyOnly) projection.firstPendingLegacyKey()?.let(::setOf) ?: emptySet()
+            else legacyKeys
+        val selectedEntries=projection.accountLegacyEntries(selectedKeys)
         val legacyIds=selectedEntries.flatMap{entry->val intent=entry.getJSONObject("intent");intent.getJSONObject("body").keys().asSequence().filter{Regex("[0-9a-f]{64}").matches(it)}.toList()+SyncV2Wire.strings(intent.getJSONArray("removed"),1000000,false)}.toSet()
-        var scopeIds=projection.accountCatalog.differences()+projection.accountChangedIds()+legacyIds+st.body.optJSONArray("contentPendingIds").let{a->if(a==null)emptySet()else SyncV2Wire.strings(a,1000000,false).toSet()}
+        val restored = restoredOriginalIds()
+        var scopeIds=projection.accountCatalog.differences()+projection.accountChangedIds()+restored+legacyIds+st.body.optJSONArray("contentPendingIds").let{a->if(a==null)emptySet()else SyncV2Wire.strings(a,1000000,false).toSet()}
         // Public article footprints matter only for operations in the RSS domains.
         // An unrelated note/folder edit must not turn a large RSS library into a full scan.
         if(scopeIds.any{projection.accountCatalog.kindOf(it) !in setOf("note","folder","book","book-reading","asset")}) {
@@ -273,8 +332,8 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
             if(rss.isNotEmpty())scopeIds=scopeIds+rss+projection.accountCatalog.typedIds("source")
         }
         val root=st.body.optString("metadataTreeRoot").takeIf{it.isNotEmpty() && scopeIds.size<=64 && !st.body.optBoolean("unknownEditBase") && same(st.body.optJSONObject("metadataAccount"),st.body.optJSONObject("account"))}
-        val actual=projection.accountLocalRows(if(root!=null)scopeIds else null);val remote=cloudRows(if(root!=null)scopeIds else null);val legacy=legacyView(actual,remote,legacyKeys);val local=legacy.rows
-        val actualIds=projection.accountChangedIds()+st.body.optJSONArray("contentPendingIds").let{a->if(a==null)emptySet()else (0 until a.length()).map{a.getString(it)}.toSet()}+actual.asSequence().filter{it.has("p5Base")}.map{it.getJSONObject("meta").getString("entityKey")}.toSet()
+        val actual=projection.accountLocalRows(if(root!=null)scopeIds else null);val remote=cloudRows(if(root!=null)scopeIds else null);val legacy=legacyView(actual,remote,selectedKeys);val local=legacy.rows
+        val actualIds=projection.accountChangedIds()+restored+st.body.optJSONArray("contentPendingIds").let{a->if(a==null)emptySet()else (0 until a.length()).map{a.getString(it)}.toSet()}+actual.asSequence().filter{it.has("p5Base")}.map{it.getJSONObject("meta").getString("entityKey")}.toSet()
         val changed=actualIds+legacy.ids
         // Unchanged non-note entities have no operations and cannot affect the planner.
         // Include every nonempty/unknown note conflict channel in all snapshots.
@@ -283,22 +342,44 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         // the stored row back verbatim under its original metaOid/stateOid instead (never joined,
         // validated, re-sealed or dropped).
         val isolatedIds=remote.filterRows{it.has(SyncV2NoteWiring.ISOLATED_KEY)}.map{it.getJSONObject("meta").getString("entityKey")}.toSet()
-        val planningIds=(changed-isolatedIds)+(local.asSequence()+remote.asSequence()).filter{!isolatedIds.contains(it.getJSONObject("meta").getString("entityKey"))&&it.getJSONObject("meta").getString("kind")=="note"}.map{it.getJSONObject("meta").getString("entityKey")}.toSet()
+        val localBy=local.indexRows();val remoteBy=remote.indexRows();val actualBy=actual.indexRows()
+        val held=linkedSetOf<String>()
+        val bodyRepository = SyncV2BodyRepository(db, files)
+        val alreadyHeld = projection.heldOriginals(st)
+        for(entity in projection.accountOriginalCandidateIds(if(root==null)null else scopeIds) - isolatedIds) {
+            val record=localBy[entity] ?: continue
+            // Legacy proposals still require their guarded archive/recovery path.
+            if(entity in legacy.ids && !sameRecord(record,actualBy[entity]))continue
+            val failure=recovery.publicationFailure(record, remoteBy[entity]) { key ->
+                bodyRepository.prepareNoteAssetRegistration(key)
+            } ?: continue
+            if(!recovery.isMissingOriginal(failure))continue
+            held.add(entity)
+            if (entity !in alreadyHeld) logIsolation("preview.contentReady", record, failure)
+        }
+        val excluded=isolatedIds+held
+        val planningIds=(changed-excluded)+(local.asSequence()+remote.asSequence()).filter{!excluded.contains(it.getJSONObject("meta").getString("entityKey"))&&it.getJSONObject("meta").getString("kind")=="note"}.map{it.getJSONObject("meta").getString("entityKey")}.toSet()
         // Planner semantics are independent per entity. The complete channel set is still
         // checked, but base/local/cloud bodies are opened for only one entity at a time.
-        val localBy=local.indexRows();val remoteBy=remote.indexRows();val actualBy=actual.indexRows()
         val channels=if(root!=null)listOf("candidate","cloud").associateWith{projection.accountCatalog.channelRows(it)}else emptyMap()
         val inputs=rowSpool();val merged=rowSpool()
         var reason:String?=null
         var missing=st.body.optBoolean("unknownEditBase")||legacy.missingBase
         val editBase=st.body.optJSONObject("editBase")
-        val entities=(planningIds+channels.values.flatMap{it.keys})-isolatedIds
+        val entities=(planningIds+channels.values.flatMap{it.keys})-excluded
+        var incompleteCount = 0
+        var firstIncomplete: Pair<JSONObject, Exception>? = null
         for(entity in entities.sorted()) {
             // Authenticate the selector's channel even when this entity already has a
             // full row. A missing channel must not be hidden by the row fallback.
             val channelValues=channels.mapValues{(_,rows)->rows[entity]}
+            var unknownChannel=channelValues.values.any{it!=null && !it.has("noteConflicts")}
             fun plannerValue(record:JSONObject?,side:String):JSONObject? {
-                if(record!=null&&!record.has(SyncV2NoteWiring.ISOLATED_KEY))return values(listOf(record),true).optJSONObject(entity)
+                if(record!=null&&!record.has(SyncV2NoteWiring.ISOLATED_KEY)) {
+                    val value=values(listOf(record),true).optJSONObject(entity)
+                    if(record.getJSONObject("meta").getString("kind")=="note" && value?.has("noteConflicts")!=true)unknownChannel=true
+                    return value
+                }
                 return channelValues[side]
             }
             val localValue=plannerValue(localBy[entity],"candidate")
@@ -315,16 +396,26 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                     if(b==null)base.remove(entity)else {
                         val kind=localBy[entity]?.getJSONObject("meta")?.getString("kind")?:remoteBy[entity]?.getJSONObject("meta")?.getString("kind")
                         if(kind==null){missing=true;continue}
+                        if(kind=="note" && !b.has("noteConflicts"))unknownChannel=true
                         base.put(entity,copy(b).put("identity",SyncV2Business.logicalId(kind,b)))
                     }
                     val fields=if(l==null||b==null)emptyList()else (l.keys().asSequence().toSet()+b.keys().asSequence().toSet()).filter{it!="identity"&&!same(l.opt(it),b.opt(it))}.sorted()
                     val kind=when{l==null->"delete";b==null->"create";l.optJSONObject("lifecycle")?.getLong("generation")?.let{it>(b.optJSONObject("lifecycle")?.getLong("generation")?:0)}==true->"explicit-restore";else->"update"}
-                    ops.put(JSONObject().put("id",entity).put("kind",kind).put("fields",JSONArray(fields)).put("complete",l==null||localBy[entity]?.let{recovery.contentReady(it)}==true))
+                    val complete = l == null || localBy[entity]?.let { record ->
+                        val failure = recovery.publicationFailure(record, remoteBy[entity])
+                        if (failure != null) {
+                            incompleteCount++
+                            if (firstIncomplete == null) firstIncomplete = record.getJSONObject("meta") to failure
+                        }
+                        failure == null
+                    } == true
+                    ops.put(JSONObject().put("id",entity).put("kind",kind).put("fields",JSONArray(fields)).put("complete",complete))
                 }
             }
             val input=JSONObject().put("base",base).put("local",localOne).put("cloud",cloudOne).put("ops",ops)
             if(editBase!=null)input.put("noteConflictGenerations",JSONObject().put("base",editBase.getString("generation")).put("local",editBase.getString("generation")).put("cloud",capture.generation))
             inputs.append(input)
+            if(unknownChannel){missing=true;continue}
             val result=SyncV2Planner.canMerge(input)
             if(!result.getBoolean("canMerge")){if(reason==null)reason=result.getString("reason");continue}
             val tree=result.getJSONObject("tree")
@@ -334,26 +425,60 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                 merged.append(record(m.getString("kind"),m.getString("logicalId"),id,v).also{it.getJSONObject("meta").put("addedAtSource",m.getString("addedAtSource"))})
             }
         }
+        firstIncomplete?.let { (meta, error) ->
+            SyncV2ChoiceDiagnostics.warn("preview.contentReady", error, meta,
+                SyncV2RecoveryStorage.contentFailureReason(error), incompleteCount)
+        }
         channelGuard(inputs)?.let{reason=it}
         if(missing)reason="missing_base"
+        // An explicit local choice can retain an incomplete edit outside the tree.
+        // The merge option must not claim that such an edit was merged.
+        if (reason == null && held.any { it in changed }) reason = "missing_content"
         var candidate:List<JSONObject>?=null
         if(reason==null) {
             val untouched=remote.indices.filter{remote[it].getJSONObject("meta").getString("entityKey") !in planningIds}.mapRows{snapshotRow(remote[it],"target")}
             candidate=object:AbstractList<JSONObject>(){override val size get()=untouched.size+merged.size;override fun get(index:Int)=if(index<untouched.size)untouched[index]else merged[index-untouched.size]}
             try {
                 business.validate(candidate);client.capabilities().also{projection.noteSegmentsServerAnnounced=client.noteSegmentsWrite()}
-                wireIndex(candidate,currentKeyVersion(),remote,root,scopeIds,client.authors(identity,approved)).also{it.close()}
+                wireIndex(candidate,currentKeyVersion(),remote,root,scopeIds,client.authors(identity,approved), "preview.wireIndex").also{it.close()}
             }catch(e:Exception){if(e.message=="object_too_large")throw e;candidate=null;reason=when(e.message){"storage_pressure"->"storage_pressure";"closure_incomplete"->"missing_content";else->"unsupported_feature"}}
         }
         projection.accountCheck(projection.state(),capture)
         val handle=Preview.create(capture,candidate!=null,reason,(0 until legacy.selected.length()).map{legacy.selected.getJSONObject(it).getString("key")})
         val localJson=rowsJson(local);val actualJson=if(legacy.selected.length()==0)localJson else rowsJson(actual)
         val candidateJson=candidate?.let{rowsJson(it)};merged.close()
-        plans[handle]=Plan(localJson,rowsJson(remote),inputs,candidateJson,SyncV2Codec.hash(st.body),changed,fileToken,actualJson,actualIds,legacy.selected.toString(),legacy.proposals.toString(),root,scopeIds)
+        plans[handle]=Plan(localJson,rowsJson(remote),inputs,candidateJson,SyncV2Codec.hash(st.body),changed,fileToken,actualJson,actualIds,legacy.selected.toString(),legacy.proposals.toString(),root,scopeIds,held,restored)
         return handle
-        }finally{prunePreviewSpools();transientRows.forEach{it.close()};transientRows.clear()}
+        } catch (e: Exception) {
+            SyncV2ChoiceDiagnostics.warn("preview", e)
+            throw e
+        } finally{prunePreviewSpools();transientRows.forEach{it.close()};transientRows.clear()}
     }
-    private fun syncFiles(){projection.accountFilesObserved(fileCapture())}
+    private fun syncFiles() {
+        projection.accountFilesObserved(fileCapture()) { restoredOriginalIds(allowRegistration = true).isNotEmpty() }
+    }
+
+    internal fun restoredOriginalIds(allowRegistration: Boolean = false): Set<String> {
+        val held = projection.heldOriginals()
+        if (held.isEmpty()) return emptySet()
+        val remote = projection.cloudRows(held).indexRows()
+        val registrations: ((String) -> Unit)? = if (allowRegistration) {
+            val repository = SyncV2BodyRepository(db, files)
+            val validate: (String) -> Unit = { key -> repository.prepareNoteAssetRegistration(key) }
+            validate
+        } else null
+        return projection.accountLocalRows(held).filter { record ->
+            val entity = record.getJSONObject("meta").getString("entityKey")
+            val prior = remote[entity]
+            prior?.has(SyncV2NoteWiring.ISOLATED_KEY) != true &&
+                !record.getJSONObject("value").getBoolean("deleted") &&
+                recovery.publicationFailure(record, prior, registrations) == null
+        }.indexRows().keys
+    }
+    internal fun foregroundVersion():String {
+        syncFiles()
+        return projection.state().version
+    }
     private fun fileCapture():JSONObject {
         val token=com.lightningstudio.watchrss.phone.data.local.CloudExportFileWitness.captureForProjection(files)
         return JSONObject().put("notes",token.notes).put("privateFiles",token.privateFiles)
@@ -366,11 +491,15 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         val pair=SyncV2Business.split(kind,logicalId,entity,value,null)
         return JSONObject().put("meta",pair.meta).put("state",pair.state).put("value",SyncV2Business.join(kind,pair.meta,pair.state))
     }
-    private fun bodyIdentity(r:JSONObject):String {
-        val m=r.getJSONObject("meta");val v=r.optJSONObject("value")?:JSONObject()
-        return SyncV2Codec.hash(JSONObject().put("kind",m.getString("kind")).put("id",m.getString("logicalId"))
-            .put("body",when(m.getString("kind")){"article"->v.opt("contentHash");"book"->v.opt("fingerprint");"asset"->v.opt("updatedAt");else->JSONObject.NULL}))
+    private fun sameRecord(record:JSONObject,prior:JSONObject?):Boolean =
+        prior!=null && same(prior.getJSONObject("meta"),record.getJSONObject("meta")) &&
+            same(prior.getJSONObject("state"),record.getJSONObject("state"))
+
+    private fun bodyIdentity(r:JSONObject):String=SyncV2BodyIdentity.witness(r.getJSONObject("meta"))
+    private fun logIsolation(stage: String, record: JSONObject, failure: Exception) {
+        SyncV2ChoiceDiagnostics.warn(stage, failure, record.getJSONObject("meta"), SyncV2RecoveryStorage.contentFailureReason(failure))
     }
+
     private fun endangeredBodies(before:List<JSONObject>,target:List<JSONObject>):Set<String> {
         val targets=target.indexRows()
         return before.asSequence().filter { r ->
@@ -382,16 +511,28 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                 (next==null || next.getJSONObject("value").optBoolean("deleted") || bodyIdentity(r)!=bodyIdentity(next))
         }.map{it.getJSONObject("meta").getString("entityKey")}.toSet()
     }
-    private fun wireIndex(records:List<JSONObject>,version:Long,current:List<JSONObject>?=null,sparseRoot:String?=null,scopeIds:Set<String> = emptySet(),
-        authors:SyncV2Authors?=null):SyncV2Projection.WireIndex {
-        val objects=SyncV2Spool(db);val refs=mutableListOf<JSONObject>();val rows=mutableListOf<JSONObject>();val noteMetadata=mutableMapOf<String,JSONObject>();val reservations=mutableListOf<AutoCloseable>()
+    private class ChoiceWireIndex(
+        val wire: SyncV2Projection.WireIndex,
+        val spool: SyncV2Spool,
+        val rows: Map<String, JSONObject>,
+    ) : AutoCloseable by wire
+
+    private fun wireIndex(records:List<JSONObject>,version:Long,current:List<JSONObject>,sparseRoot:String?,scopeIds:Set<String>,
+        authors:SyncV2Authors, diagnosticStage: String):ChoiceWireIndex {
+        val objects = SyncV2ChoiceDiagnostics.at(diagnosticStage, reason = "spool_open_failed") { SyncV2Spool(db) }
+        val refs=mutableListOf<JSONObject>();val rows=mutableListOf<JSONObject>();val noteMetadata=mutableMapOf<String,JSONObject>();val reservations=mutableListOf<AutoCloseable>()
+        var diagnosticMeta: JSONObject? = null
         try {
-        val candidates=(current?:projection.cloudRows()).indexRows()
+        val candidates=current.indexRows()
         val currentObjects=if(sparseRoot==null)projection.cloudObjects()else emptyMap()
         val reused=mutableSetOf<String>()
+        val choiceKey by lazy(LazyThreadSafetyMode.NONE) { contentKey(version) }
+        val retry = rejectedObjects.Plan(version, signer) { choiceKey }
         fun raw(oid:String):ByteArray {reused.add(oid);return currentObjects[oid]?:projection.accountObject(oid)}
         for(r in records) {
-            val m=r.getJSONObject("meta");val entity=m.getString("entityKey");val kind=m.getString("kind");val remote=candidates[entity]
+            diagnosticMeta = null
+            val m=r.getJSONObject("meta");diagnosticMeta=m
+            val entity=m.getString("entityKey");val kind=m.getString("kind");val remote=candidates[entity]
             if(kind=="note"&&remote?.has(SyncV2NoteWiring.ISOLATED_KEY)==true) {
                 // R3: an isolated row is carried back verbatim under every choice, never re-sealed.
                 val row=remote.getJSONObject("row")
@@ -403,7 +544,7 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                 noteMetadata[entity]=JSONObject().also{out->for(key in listOf(SyncV2NoteWiring.SEGMENTS_KEY,SyncV2NoteWiring.REFS_MAPS_KEY,SyncV2NoteWiring.REVISION_KEY))if(remote.has(key))out.put(key,remote.get(key))}
                 rows.add(row);r.put("row",row).remove("wire");continue
             }
-            if(kind !in setOf("article","book","asset") && remote!=null && same(remote.getJSONObject("meta"),m) && same(remote.getJSONObject("state"),r.getJSONObject("state"))) {
+            if(remote!=null && sameRecord(r,remote)) {
                 val row=remote.getJSONObject("row")
                 if(sparseRoot==null)for(field in listOf("metaOid","stateOid")) {
                     val oid=row.getString(field);val bytes=raw(oid)
@@ -413,6 +554,9 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                 noteMetadata[entity]=JSONObject().also{out->for(key in listOf(SyncV2NoteWiring.SEGMENTS_KEY,SyncV2NoteWiring.REFS_MAPS_KEY,SyncV2NoteWiring.REVISION_KEY))if(remote.has(key))out.put(key,remote.get(key))}
                 rows.add(row);r.put("row",row).remove("wire");continue
             }
+            // The planner can select a different body from the preview input.
+            recovery.publicationFailure(r, remote)?.let { throw it }
+            if(kind=="note" && SyncV2NoteConflicts.declared(r.getJSONObject("value"))==null)SyncV2Codec.fail("merge_unavailable")
             val known=projection.accountBinding(entity)
             fun part(type:String,plain:JSONObject):String {
                 if(remote!=null && same(remote.getJSONObject(type),plain)) {
@@ -420,21 +564,19 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                     if(oid!="$type:sha256:${SyncV2Codec.hex(SyncV2Codec.sha(bytes))}")SyncV2Codec.fail("hash_mismatch")
                     objects[oid]=bytes;return oid
                 }
-                val sealed=SyncV2Envelope.seal(identity,contentKey(version),version,type,SyncV2Codec.utf8(SyncV2Codec.canonical(plain)))
-                objects[sealed.oid]=sealed.bytes
-                if(type=="state") {
-                    val signed=SyncV2Index.refs(identity,signer,sealed.oid);refs.add(signed)
-                    objects[SyncV2Codec.oid("state-refs",signed)]=SyncV2Codec.utf8(SyncV2Codec.canonical(signed))
-                }
-                return sealed.oid
+                val (oid, bytes) = retry.seal(type, SyncV2Codec.utf8(SyncV2Codec.canonical(plain)))
+                objects[oid] = bytes
+                if (type == "state") refs.add(retry.refs(oid, JSONArray(), objects))
+                return oid
             }
             val metaOid=part("meta",m)
-            val noteWire=if(kind=="note"&&authors!=null&&remote?.optJSONObject("payload")==null&&r.optJSONObject("value")!=null) {
-                SyncV2NoteWiring.seal(identity,signer,contentKey(version),version,db,scope,entity,r.getJSONObject("state"),
+            val noteWire=if(kind=="note"&&remote?.optJSONObject("payload")==null&&r.optJSONObject("value")!=null) {
+                SyncV2NoteWiring.seal(identity,signer,choiceKey,version,db,scope,entity,r.getJSONObject("state"),
                     client.noteSegmentsWrite(),authors,
                     remote?.optString(SyncV2NoteWiring.REVISION_KEY)?.takeIf{it.matches(Regex("[0-9a-f]{32}"))},
                     remote?.optJSONArray(SyncV2NoteWiring.SEGMENTS_KEY)?.let{a->(0 until a.length()).map{a.getString(it)}}?:emptyList(),
-                    remote?.optJSONObject(SyncV2NoteWiring.REFS_MAPS_KEY),SyncV2NoteWiring.outboxOwned(db,scope,entity))
+                    remote?.optJSONObject(SyncV2NoteWiring.REFS_MAPS_KEY),SyncV2NoteWiring.outboxOwned(db,scope,entity),
+                    sealState = { retry.seal("state", it) }, buildRefs = retry::refs)
             } else null
             // Account choices publish complete selected snapshots. A local budget failure
             // aborts before publication; silently omitting it would erase its Room row/queue.
@@ -448,30 +590,60 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                             .put("authorDeviceId",signer.deviceId).put("keyId",signer.keyId).put("totalBytes",SyncV2Codec.utf8(SyncV2Codec.canonical(ref)).size))}})
             }
             val cached=projection.accountWireRowFor(r)
-            val bodySources=listOfNotNull(remote,known,cached?.let{copy(r).put("row",it)}).filter{it.has("row") && bodyIdentity(it)==bodyIdentity(r)}
-            val source=bodySources.maxWithOrNull(compareBy<JSONObject>{!it.getJSONObject("row").isNull("recipeOid")}.thenBy{SyncV2Codec.d64(it.getJSONObject("row").getString("rowSequence"))})
+            val bodySources=listOfNotNull(remote,known,cached?.let{copy(r).put("row",it)}).filter{
+                it.has("row") && bodyIdentity(it)==bodyIdentity(r) &&
+                    (kind!="book" || !it.getJSONObject("row").getBoolean("deleted") && !it.getJSONObject("row").isNull("bodyRevision"))
+            }
+            val deleted=r.getJSONObject("value").optBoolean("deleted",false)
+            val source=when {
+                deleted -> remote
+                SyncV2BodyIdentity.reusable(m,remote) -> remote
+                else -> bodySources.maxWithOrNull(
+                    compareBy<JSONObject>{!it.getJSONObject("row").isNull("recipeOid")}
+                        .thenBy{SyncV2Codec.d64(it.getJSONObject("row").getString("rowSequence"))})
+            }
             val priorRows=listOfNotNull(known?.optJSONObject("row"),remote?.optJSONObject("row"),cached)
             val inherited=priorRows.maxByOrNull{SyncV2Codec.d64(it.getString("rowSequence"))}
             val addedAt=known?.optJSONObject("row")?.optLong("addedAtMillis")?:remote?.optJSONObject("row")?.optLong("addedAtMillis")?:0
-            val needsBody=kind in setOf("article","book","asset")
+            val needsBody=!deleted && kind in setOf("article","book","asset")
+            val attachmentRevision=if(needsBody && kind=="asset" && source==null) {
+                SyncV2NoteAssetNames.verifiedDigest(db,m.getString("logicalId"))?.let{SyncV2BodyCodec.revision(kind,entity,it)}
+            } else null
             val row=JSONObject().put("entityKey",entity).put("metaOid",metaOid).put("stateOid",stateOid).put("addedAtMillis",addedAt)
                 .put("rowSequence",inherited?.getString("rowSequence")?:"0").put("deleted",r.getJSONObject("value").optBoolean("deleted",false))
-                .put("bodyRevision",if(needsBody)SyncV2Codec.hex(SyncV2Codec.random(16))else JSONObject.NULL)
-                .put("promiseId",if(needsBody)id()else JSONObject.NULL).put("recipeOid",JSONObject.NULL).put("opaqueContentId",JSONObject.NULL).put("contentBytes",JSONObject.NULL).put("requiredFeatures",JSONArray())
-            if(source!=null)for(f in listOf("bodyRevision","promiseId","recipeOid","opaqueContentId","contentBytes"))row.put(f,source.getJSONObject("row").get(f))
+                .put("bodyRevision",if(needsBody)attachmentRevision?:SyncV2Codec.hex(SyncV2Codec.random(16))else JSONObject.NULL)
+                .put("promiseId",if(needsBody)attachmentRevision?:id()else JSONObject.NULL).put("recipeOid",JSONObject.NULL).put("opaqueContentId",JSONObject.NULL).put("contentBytes",JSONObject.NULL).put("requiredFeatures",JSONArray())
+            if(source!=null)SyncV2BodyIdentity.carry(row,source.getJSONObject("row"))
             val unchanged=remote?.getJSONObject("row")?.let{old->same(JSONObject(row.toString()).apply{remove("rowSequence")},JSONObject(old.toString()).apply{remove("rowSequence")})}==true
             row.put("rowSequence",if(unchanged)remote!!.getJSONObject("row").getString("rowSequence")else SyncV2Codec.next(inherited?.getString("rowSequence")?:"0"))
             rows.add(row);r.put("row",row).remove("wire")
         }
+        diagnosticMeta = null
         val readCache=mutableMapOf<String,ByteArray>() // tree pages only
-        val edit=if(sparseRoot==null)null else SyncV2Index.edit(identity.scope,sparseRoot,scopeIds.associateWith{entity->rows.firstOrNull{it.getString("entityKey")==entity}}){oid->readCache.getOrPut(oid){projection.accountObject(oid)}}
+        val rowsByEntity = buildMap { for (row in rows) putIfAbsent(row.getString("entityKey"), row) }
+        val edit=if(sparseRoot==null)null else SyncV2Index.edit(identity.scope,sparseRoot,scopeIds.associateWith{rowsByEntity[it]}){oid->readCache.getOrPut(oid){projection.accountObject(oid)}}
         val tree=edit?.tree?:SyncV2Index.build(identity.scope,rows);objects.putAll(tree.objects)
-        return SyncV2Projection.WireIndex(tree,objects,refs,if(sparseRoot==null)objects.keys.intersect(currentObjects.keys)else reused,edit?.retired?:emptySet(),noteMetadata,reservations)
-        }catch(e:Throwable){reservations.forEach{it.close()};objects.close();throw e}
+        val wire = SyncV2Projection.WireIndex(tree,objects,refs,if(sparseRoot==null)objects.keys.intersect(currentObjects.keys)else reused,edit?.retired?:emptySet(),noteMetadata,reservations)
+        retry.stage(objects, wire.reused)
+        return ChoiceWireIndex(wire, objects, if (sparseRoot == null) rowsByEntity else rowsByEntity.filterKeys { it in scopeIds })
+        } catch (e: Throwable) {
+            reservations.forEach { it.close() }
+            objects.close()
+            SyncV2ChoiceDiagnostics.warn(diagnosticStage, e, diagnosticMeta,
+                if (diagnosticMeta == null) "index_build_failed" else "wire_row_failed")
+            throw e
+        }
     }
     private data class Context(val window:JSONObject,val authors:SyncV2Authors,val own:String?,val ownRevision:String,val sequence:String)
-    private fun context(capture:ChoiceCapture):Context {
-        val caps=client.capabilities();if(caps.getJSONObject("flags").opt("historyRestore")!=true || caps.getJSONObject("flags").opt("indexWrite")!=true)throw SyncV2CloudError("feature_disabled",true,1000)
+    private fun requireActionCapabilities(kind: String) {
+        val flags = client.capabilities().getJSONObject("flags")
+        if (flags.opt("read") != true || flags.opt("indexWrite") != true ||
+            (kind == "rollback" && flags.opt("historyRestore") != true)
+        ) throw SyncV2CloudError("feature_disabled", true, 1000)
+    }
+
+    private fun context(capture:ChoiceCapture, kind: String):Context {
+        requireActionCapabilities(kind)
         val window=client.negotiate();if(window.getLong("expiresAtMillis")<=now())SyncV2Codec.fail("window_expired")
         if(!same(account(window.getJSONObject("account")),JSONObject().put("oid",capture.accountOid).put("revision",capture.accountRevision).put("generation",capture.generation)))SyncV2Codec.fail("choice_stale")
         val authors=client.authors(identity,approved);val saved=projection.state().body.optJSONArray("signingBindings")?:JSONArray()
@@ -491,23 +663,75 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         return envelope
     }
     fun choose(preview:Preview,choice:String,keyVersion:Long=1):JSONObject {
-        prepareChoice(preview,choice,keyVersion)
-        return resume()?:SyncV2Codec.fail("choice_stale")
+        SyncV2ChoiceDiagnostics.at("prepareChoice") { prepareChoice(preview,choice,keyVersion) }
+        return SyncV2ChoiceDiagnostics.at("choose.resume") { resume()?:SyncV2Codec.fail("choice_stale") }
     }
+    private fun guardedSelection(plan: Plan): List<JSONObject> {
+        val selected = JSONArray(plan.legacySelected)
+        return (0 until selected.length()).mapNotNull { selected.getJSONObject(it).optJSONObject("guarded") }
+    }
+
+    private fun checkGuarded(link: JSONObject, stage: String): Boolean {
+        val descriptor = link.getJSONObject("descriptor")
+        val kind = when (descriptor.optString("kind")) {
+            "bookState" -> "book"
+            "noteAsset" -> "asset"
+            else -> "unknown"
+        }
+        val meta = JSONObject().put("kind", kind)
+        if (kind != "unknown") meta.put("entityKey", identity.entity(kind, descriptor.getString("businessId")))
+        val reason = when (kind) {
+            "book" -> "guarded_book_not_adopted"
+            "asset" -> "asset_original_missing"
+            else -> "guarded_kind_unsupported"
+        }
+        val present = SyncV2ChoiceDiagnostics.at(stage, meta, reason) { recovery.guardedAlreadyPresent(link) }
+        if (!present) SyncV2ChoiceDiagnostics.warn(stage, SyncV2ProtocolError("closure_incomplete"), meta, reason)
+        return present
+    }
+
     private fun prepareChoice(preview:Preview,choice:String,keyVersion:Long) {
-        gate();syncFiles();val plan=plans[preview]?:SyncV2Codec.fail("choice_stale");val c=preview.capture
+        gate();rejectedObjects.purge();syncFiles();val plan=plans[preview]?:SyncV2Codec.fail("choice_stale");val c=preview.capture
         projection.accountCheck(projection.state(),c);SyncV2Codec.next(c.stateVersion);if(SyncV2Codec.hash(projection.state().body)!=plan.digest)SyncV2Codec.fail("choice_stale")
         if(choice !in setOf("cloud","local","merge"))SyncV2Codec.fail("invalid_schema")
+        val guarded = guardedSelection(plan)
+        if (choice != "cloud" && guarded.any { !checkGuarded(it, "prepareChoice.guarded") }) SyncV2Codec.fail("closure_incomplete")
         if(choice=="merge" && !preview.canMerge)throw SyncV2CloudError("merge_unavailable",details=JSONObject().put("reason",preview.reason?:"missing_base"))
         if(choice=="merge") {
             for(input in plan.input){val result=SyncV2Planner.canMerge(input);if(!result.getBoolean("canMerge"))SyncV2Codec.fail("choice_stale")}
         }
+        projection.checkLegacySelection(JSONArray(plan.legacySelected))
         fileGuard(plan.files){}
-        val context=context(c);val local=rows(plan.local);val remote=rows(plan.cloud)
-        // R3: every choice (cloud/local/merge) carries isolated rows back verbatim under their
-        // original metaOid/stateOid; a same-entity local candidate never re-seals or replaces one.
-        val isolatedRemote=remote.filterRows{it.has(SyncV2NoteWiring.ISOLATED_KEY)}
-        val isolatedEntityKeys=isolatedRemote.map{it.getJSONObject("meta").getString("entityKey")}.toSet()
+        val context=context(c, choice);val local=rows(plan.local);val remote=rows(plan.cloud)
+        val registrations = linkedMapOf<String,SyncV2BodyRepository.NoteAssetRegistration>()
+        val bodyRepository = SyncV2BodyRepository(db, files)
+        val held = plan.heldOriginals.toMutableSet()
+        if (choice == "local") {
+            val byEntity = remote.indexRows()
+            val actual = rows(plan.actual).indexRows()
+            // Recheck the selected rows before staging, including legacy proposals.
+            for (record in local) {
+                val entity = record.getJSONObject("meta").getString("entityKey")
+                if (entity in held) continue
+                val noteRegistrations = linkedMapOf<String,SyncV2BodyRepository.NoteAssetRegistration>()
+                val failure = recovery.publicationFailure(record, byEntity[entity]) { key ->
+                    if (key !in registrations) noteRegistrations.getOrPut(key) {
+                        bodyRepository.prepareNoteAssetRegistration(key)
+                    }
+                }
+                if (failure == null) {
+                    registrations.putAll(noteRegistrations)
+                } else {
+                    logIsolation("prepareChoice.contentReady", record, failure)
+                    if (!recovery.isMissingOriginal(failure) || !sameRecord(record, actual[entity])) throw failure
+                    held.add(entity)
+                }
+            }
+        }
+        val selectedPlan = plan.copy(heldOriginals = held)
+        // Reuse authenticated rows verbatim. A local-only orphan is absent from the tree.
+        val isolatedRemote=remote.filterRows{it.has(SyncV2NoteWiring.ISOLATED_KEY) || it.getJSONObject("meta").getString("entityKey") in held}
+        val isolatedEntityKeys=isolatedRemote.indexRows().keys+held
         val withoutIsolated=fun(rows:List<JSONObject>)=rows.filterRows{it.getJSONObject("meta").getString("entityKey") !in isolatedEntityKeys}
         val target=when(choice){"cloud"->remote;"local"->isolatedRemote.plusRows(withoutIsolated(local));else->isolatedRemote.plusRows(withoutIsolated(rows(plan.candidate?:SyncV2Codec.fail("choice_stale"))))}
         business.validate(target.filterRows{it.has("value")})
@@ -532,40 +756,138 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                 val proposal=proposals.getJSONObject(i);val records=proposal.getJSONArray("rows").let{a->(0 until a.length()).map{a.getJSONObject(it)}}
                 prepare(records,SyncV2Wire.strings(proposal.getJSONArray("ids"),1000000,false).toSet())
             }
+            for (link in guarded) {
+                val descriptor = link.getJSONObject("descriptor")
+                val id = descriptor.getString("businessId")
+                when (descriptor.getString("kind")) {
+                    "bookState" -> {
+                        if (!checkGuarded(link, "prepareChoice.guarded")) SyncV2Codec.fail("closure_incomplete")
+                        val entity = identity.entity("book", id)
+                        val actual = rows(plan.actual).indexRows()[entity] ?: SyncV2Codec.fail("closure_incomplete")
+                        prepare(listOf(actual), setOf(entity))
+                    }
+                    "noteAsset" -> {
+                        val entity = identity.entity("asset", id)
+                        val row = local.indexRows()[entity] ?: remote.indexRows()[entity] ?: SyncV2Codec.fail("closure_incomplete")
+                        bundles.add(recovery.prepareGuardedAsset(row, link, base, c, now()))
+                    }
+                    else -> SyncV2Codec.fail("closure_incomplete")
+                }
+            }
             recovery.checkBundles(bundles)
         }
-        if(choice=="local") {
-            val byEntity=remote.indexRows()
-            for(r in local) {
-                val prior=byEntity[r.getJSONObject("meta").getString("entityKey")]
-                if((prior==null || !same(prior.getJSONObject("meta"),r.getJSONObject("meta")) || !same(prior.getJSONObject("state"),r.getJSONObject("state"))) && !recovery.contentReady(r))SyncV2Codec.fail("closure_incomplete")
+        val captured = if (choice=="cloud") null else if (plan.actual===plan.local) local else rows(plan.actual)
+        if (registrations.isEmpty()) {
+            stageChoice(c, choice, keyVersion, context, selectedPlan, target, remote, captured, bundles)
+        } else {
+            val requestId = id()
+            fileGuard(plan.files) {
+                projection.accountStageWriter(c.stateVersion,requestId) { st, stage ->
+                    projection.accountCheck(st,c)
+                    if (!st.body.isNull("pendingAccountAction") || !st.body.isNull("pendingPublish")) SyncV2Codec.fail("choice_pending")
+                    val storageKeys = linkedSetOf<String>()
+                    for (asset in registrations.values) {
+                        storageKeys.add(bodyRepository.registerNoteAsset(asset, now(),stage))
+                        storageKeys.add(asset.storageKey)
+                    }
+                    val assets = projection.accountStagedNoteAssets(storageKeys)
+                    val assetIds = assets.indexRows().keys
+                    val expandedIds = plan.scopeIds + assetIds
+                    val full = plan.root != null && expandedIds.size > 64
+                    val actual = if (full) projection.accountLocalRows() else captured!!
+                    val cloud = if (plan.root == null) remote else cloudRows(if (full) null else expandedIds)
+                    val untouched = if (full) {
+                        val isolated = cloud.filterRows { it.has(SyncV2NoteWiring.ISOLATED_KEY) }
+                            .filterRows { it.getJSONObject("meta").getString("entityKey") !in plan.scopeIds }
+                        val excluded = expandedIds + isolated.indexRows().keys
+                        actual.filterRows { it.getJSONObject("meta").getString("entityKey") !in excluded }.plusRows(isolated)
+                    } else emptyList()
+                    val selected = untouched.plusRows(target.filterRows { it.getJSONObject("meta").getString("entityKey") !in assetIds }).plusRows(assets)
+                    val captureRows = actual.filterRows { it.getJSONObject("meta").getString("entityKey") !in assetIds }.plusRows(assets)
+                    val expanded = selectedPlan.copy(root=if (full) null else plan.root, scopeIds=expandedIds)
+                    stageChoice(c, choice, keyVersion, context, expanded, selected, cloud, captureRows, bundles, st,requestId)
+                    for (asset in registrations.values) asset.requireCurrent()
+                    projection.accountCheckOwner()
+                    storageKeys
+                }
             }
         }
-        val requestId=id();val action=JSONObject().put("id",requestId).put("kind",choice).put("capture",c.json()).put("serverTime",now()).put("fileCapture",plan.files).put("legacySelected",JSONArray(plan.legacySelected))
-        if(plan.root!=null)action.put("sparseBaseRoot",plan.root).put("sparseIds",JSONArray(plan.scopeIds.sorted()))
-        val index=if(choice=="cloud")null else wireIndex(target,keyVersion,remote,plan.root,plan.scopeIds,context.authors)
-        if(index!=null && plan.root!=null)action.put("retiredTrees",JSONArray(index.retiredTrees.sorted()))
-        val objects=SyncV2Spool(db).apply{if(index!=null)putAll(index.objects.selectObjects{it !in index.reused})}
-        try {
-        if(index==null)action.put("request",JSONObject().put("requestId",requestId).put("choiceId",requestId).put("expectedAccountRevision",c.accountRevision).put("expectedRollbackGeneration",c.generation).put("selectedLocalChangeRevision",c.localChangeRevision))
-        else publication(action,c,context,index,objects,if(choice=="local")"resolve-local"else"resolve-merge",null)
-        val captured=if(choice=="cloud")null else if(plan.actual===plan.local)local else rows(plan.actual)
-        val publishTarget=if(choice=="cloud")emptyList() else target.mapRows{r->
-            val entity=r.getJSONObject("meta").getString("entityKey")
-            val indexed=SyncV2Index.find(identity.scope,index!!.tree.root,entity){oid->index.objects[oid]?:projection.accountObject(oid)}?:SyncV2Codec.fail("closure_incomplete")
-            r.put("row",indexed)
-            index.noteMetadata[entity]?.let{metadata->for(key in metadata.keys())r.put(key,metadata.get(key))}
-            r
+        plans.remove(preview)?.let(::release);prunePreviewSpools();fault("action-staged")
+    }
+
+    private fun stageChoice(c: ChoiceCapture, choice: String, keyVersion: Long, context: Context, plan: Plan,
+        selection: List<JSONObject>, remote: List<JSONObject>, captured: List<JSONObject>?,
+        bundles: List<SyncV2RecoveryStorage.Bundle>, writerState: SyncV2Projection.State? = null, requestId: String = id()) {
+        val held = plan.heldOriginals.toMutableSet()
+        val target = if (choice != "local") selection else {
+            val prior = remote.indexRows()
+            val actual = requireNotNull(captured).indexRows()
+            val removed = linkedSetOf<String>()
+            for (record in selection) {
+                val entity = record.getJSONObject("meta").getString("entityKey")
+                if (entity in held) continue
+                val failure = recovery.publicationFailure(record, prior[entity]) ?: continue
+                logIsolation("stageChoice.contentReady", record, failure)
+                if (!recovery.isMissingOriginal(failure) || !sameRecord(record, actual[entity])) throw failure
+                held.add(entity)
+                removed.add(entity)
+            }
+            if (removed.isEmpty()) selection else selection.filterRows {
+                it.getJSONObject("meta").getString("entityKey") !in removed
+            }.plusRows(remote.filterRows { it.getJSONObject("meta").getString("entityKey") in removed })
         }
-        stage(c,action,publishTarget,objects,bundles,true,captured);plans.remove(preview)?.let(::release);prunePreviewSpools();fault("action-staged")
-        } finally {objects.close();index?.close()}
+        val action=JSONObject().put("id",requestId).put("kind",choice).put("capture",c.json()).put("serverTime",now()).put("fileCapture",plan.files).put("legacySelected",JSONArray(plan.legacySelected))
+        if (choice == "cloud") {
+            if (plan.restoredOriginals.isNotEmpty()) action.put("releasedOriginals",JSONArray(plan.restoredOriginals.sorted()))
+        } else if (held.isNotEmpty()) {
+            action.put("heldOriginals",JSONArray(held.sorted()))
+                .put("heldOriginalBaselines",projection.heldBaselines(held,remote.indexRows()))
+        }
+        if(plan.root!=null)action.put("sparseBaseRoot",plan.root).put("sparseIds",JSONArray(plan.scopeIds.sorted()))
+        if (choice == "cloud") {
+            action.put("request", JSONObject().put("requestId", requestId).put("choiceId", requestId)
+                .put("expectedAccountRevision", c.accountRevision).put("expectedRollbackGeneration", c.generation)
+                .put("selectedLocalChangeRevision", c.localChangeRevision))
+            SyncV2ChoiceDiagnostics.at("stageChoice.stage") {
+                stage(c, action, emptyList(), emptyMap(), bundles, true, captured, writerState)
+            }
+            return
+        }
+        wireIndex(target,keyVersion,remote,plan.root,plan.scopeIds,context.authors, "stageChoice.wireIndex").use { built ->
+            val index = built.wire
+            if (plan.root != null) action.put("retiredTrees", JSONArray(index.retiredTrees.sorted()))
+            SyncV2ChoiceDiagnostics.at("stageChoice.publication") {
+                publication(action, c, context, index, built.spool,
+                    if (choice == "local") "resolve-local" else "resolve-merge", null, writerState)
+            }
+            val publishTarget = target.mapRows { record ->
+                val meta = record.getJSONObject("meta")
+                val entity = meta.getString("entityKey")
+                // Rows passed to the canonical builder or sparse edit are already in memory.
+                // An untouched sparse row must still come from the authenticated tree.
+                val indexed = built.rows[entity] ?: SyncV2ChoiceDiagnostics.at("stageChoice.indexFind", meta, "index_lookup_failed") {
+                    SyncV2Index.find(identity.scope, index.tree.root, entity) { oid ->
+                        index.objects[oid] ?: projection.accountObject(oid)
+                    } ?: SyncV2Codec.fail("closure_incomplete")
+                }
+                record.put("row", indexed)
+                index.noteMetadata[entity]?.let { metadata -> for (key in metadata.keys()) record.put(key, metadata.get(key)) }
+                record
+            }
+            val commitOid = action.getJSONObject("request").getJSONObject("account").getJSONObject("body").getString("newCommitOid")
+            val objects = index.objects.selectObjects { it !in index.reused || it == commitOid }
+            SyncV2ChoiceDiagnostics.at("stageChoice.stage") {
+                stage(c, action, publishTarget, objects, bundles, true, captured, writerState)
+            }
+        }
     }
     fun rollback(capture:ChoiceCapture,targetOid:String):JSONObject {
         gate();syncFiles();complete();projection.accountCheck(projection.state(),capture,false);SyncV2Codec.next(capture.stateVersion);SyncV2Codec.commitOid(targetOid)
-        val fileToken=fileCapture();val context=context(capture)
+        val fileToken=fileCapture();val context=context(capture, "rollback")
         val requestId=id();val prepared=client.prepareHistory(JSONObject().put("requestId",requestId).put("targetCommitOid",targetOid).put("expectedAccountRevision",capture.accountRevision).put("expectedRollbackGeneration",capture.generation))
         if(prepared.getLong("expiresAtMillis")<=now())SyncV2Codec.fail("snapshot_expired")
-        val envelope=header(targetOid);val verified=projection.verifyCloud(SyncV2ControlClosure(identity,context.authors,contentKey,noteSegmentsReadGate()),envelope,{client.raw(it,context.window.getString("windowId"))},{p->client.reference(p,context.window.getString("windowId")).let{copy(it).apply{remove("version")}}})
+        val envelope=header(targetOid);val verified=projection.verifyCloud(SyncV2ControlClosure(identity,context.authors,contentKey,noteSegmentsReadGate()),envelope,{client.raw(it,context.window.getString("windowId"))},{p->client.reference(p,context.window.getString("windowId")).let{copy(it).apply{remove("version")}}},SyncV2ControlFetch.Remote({client.batch(context.window.getString("windowId"),it)}){parents->
+            client.references(parents,context.window.getString("windowId")).mapValues{(_,v)->v?.let{copy(it).apply{remove("version")}}}})
         verified.use {
         if(verified.commitOid!=targetOid || envelope.getJSONObject("body").getString("treeRoot")!=prepared.getString("treeRoot"))SyncV2Codec.fail("hash_mismatch")
         val target=verified.rows.mapRows{if(it.has(SyncV2NoteWiring.ISOLATED_KEY))copy(it)
@@ -581,8 +903,8 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         }
         return resume()?:SyncV2Codec.fail("choice_stale")
     }
-    private fun publication(action:JSONObject,c:ChoiceCapture,context:Context,index:SyncV2Projection.WireIndex,objects:MutableMap<String,ByteArray>,kind:String,target:String?) {
-        val st=projection.state();val sequence=SyncV2Codec.next(maxOf(SyncV2Codec.d64(st.body.optString("reservedDeviceSequence","0")),SyncV2Codec.d64(context.sequence)).toString())
+    private fun publication(action:JSONObject,c:ChoiceCapture,context:Context,index:SyncV2Projection.WireIndex,objects:MutableMap<String,ByteArray>,kind:String,target:String?,writerState:SyncV2Projection.State?=null) {
+        val st=writerState?:projection.state();val sequence=SyncV2Codec.next(maxOf(SyncV2Codec.d64(st.body.optString("reservedDeviceSequence","0")),SyncV2Codec.d64(context.sequence)).toString())
         val generation=if(kind=="rollback")SyncV2Codec.next(c.generation)else c.generation
         val body=JSONObject().put("version",2).put("scope",identity.scope).put("authorDeviceId",signer.deviceId).put("deviceSequence",sequence)
             .put("previousOwnCommit",context.own?:JSONObject.NULL).put("mergedParents",JSONArray(if(target!=null && target!=context.own)listOf(target)else emptyList<String>()))
@@ -594,8 +916,8 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
             .put("device",SyncV2CloudClient.refUpdate(signer,identity.scope,"refs/devices/${signer.deviceId}/index",context.own,context.ownRevision,oid,requestId,now())).put("relayGrant",JSONObject.NULL)
         action.put("request",request).put("envelope",envelope).put("sequence",sequence)
     }
-    private fun stage(c:ChoiceCapture,action:JSONObject,rows:List<JSONObject>,objects:Map<String,ByteArray>,bundles:List<SyncV2RecoveryStorage.Bundle>,pending:Boolean,capturedRows:List<JSONObject>?=null) {
-        val latest=projection.state();projection.accountCheck(latest,c,pending);SyncV2Codec.next(latest.version)
+    private fun stage(c:ChoiceCapture,action:JSONObject,rows:List<JSONObject>,objects:Map<String,ByteArray>,bundles:List<SyncV2RecoveryStorage.Bundle>,pending:Boolean,capturedRows:List<JSONObject>?=null,writerState:SyncV2Projection.State?=null) {
+        val latest=writerState?:projection.state();projection.accountCheck(latest,c,pending);SyncV2Codec.next(latest.version)
         val baseKeys=if(action.has("sparseBaseRoot"))emptySet()else db.controlQuery("SELECT entity_key FROM syncv2_p5_bindings WHERE scope=?",arrayOf(scope)).use{c->buildSet{while(c.moveToNext())add(c.getString(0))}}
         val snapshots=linkedMapOf<String,List<JSONObject>>()
         if(action.getString("kind")!="cloud") {
@@ -613,14 +935,14 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
                 val identical=if(role=="target" && value!=null && old!=null)same(snapshotRow(value,"capture"),snapshotRow(old,"capture"))else same(value,old)
                 if(!identical)prepared["$role/$entity"]=projection.accountSeal("row",if(value==null)JSONObject().put("removed",true)else JSONObject().put("record",value))
             }
-            prepared["$role/@manifest"]=projection.accountSeal("row",JSONObject().put("count",wanted.size).put("sha256",snapshotHash(input.mapRows{snapshotRow(it,role)})).put("baselineRequestId",action.getString("baselineRequestId")))
+            prepared["$role/@manifest"]=projection.accountSeal("row",JSONObject().put("count",wanted.size).put("sha256",syncV2SnapshotHash(input.mapRows{snapshotRow(it,role)})).put("baselineRequestId",action.getString("baselineRequestId")))
         }
         fault("before-action-stage")
-        fileGuard(action.getJSONObject("fileCapture")){ projection.accountWriter(c.stateVersion){st->
+        val write = { st: SyncV2Projection.State ->
             projection.accountCheck(st,c,pending);if(!st.body.isNull("pendingAccountAction") || !st.body.isNull("pendingPublish"))SyncV2Codec.fail("choice_pending")
             val id=action.getString("id");action.put("actorDeviceId",signer.deviceId).put("publicationAttempted",false)
-            for((oid,bytes)in objects)db.execSQL("INSERT INTO syncv2_p5_objects VALUES(?,?,?,?)",arrayOf(scope,id,oid,bytes))
-            for((key,value)in prepared)db.execSQL("INSERT INTO syncv2_p5_rows VALUES(?,?,?,?)",arrayOf(scope,id,key,value))
+            insertSyncV2StagedRows(db, "syncv2_p5_objects", scope, id, objects)
+            insertSyncV2StagedRows(db, "syncv2_p5_rows", scope, id, prepared)
             action.put("recoveryCount",bundles.size)
             for((index,bundle)in bundles.withIndex()) {
                 val suffix=if(index==0)""else"-$index"
@@ -633,7 +955,14 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
             }
             if(action.has("sequence"))st.body.put("reservedDeviceSequence",action.getString("sequence"))
             action.put("expectedStateVersion",SyncV2Codec.next(st.version));st.body.put("pendingAccountAction",action)
-        }}
+        }
+        if (writerState == null) fileGuard(action.getJSONObject("fileCapture")) {
+            projection.accountStageWriter(c.stateVersion,action.getString("id")) { state,_ ->
+                write(state)
+                emptySet()
+            }
+        }
+        else write(writerState)
         } finally {prepared.close()}
     }
     private fun stagedObjects(id:String):Map<String,ByteArray> {
@@ -650,15 +979,6 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         // no value is materialized, and the reuse metadata (segments, refs maps, revision) stays attached.
         for(key in listOf(SyncV2NoteWiring.ISOLATED_KEY,SyncV2NoteWiring.SEGMENTS_KEY,SyncV2NoteWiring.REFS_MAPS_KEY,SyncV2NoteWiring.REVISION_KEY))if(row.has(key))out.put(key,row.get(key))
         if(role=="target" && row.has("row"))out.put("row",row.getJSONObject("row"))
-    }
-    private fun snapshotHash(rows:List<JSONObject>):String {
-        // Hash the canonical array without allocating an additional whole-library string.
-        val digest=java.security.MessageDigest.getInstance("SHA-256");digest.update('['.code.toByte())
-        for((index,row)in rows.indices.sortedBy{rows[it].getJSONObject("meta").getString("entityKey")}.mapRows{rows[it]}.withIndex()) {
-            if(index!=0)digest.update(','.code.toByte())
-            digest.update(SyncV2Codec.utf8(SyncV2LocalJson.canonical(row)))
-        }
-        digest.update(']'.code.toByte());return SyncV2Codec.hex(digest.digest())
     }
     private fun stagedRows(id:String,role:String="target",expand:Boolean=false):List<JSONObject> {
         val entries=rowMap()
@@ -689,7 +1009,7 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
             for(row in indexed){val entity=row.getString("entityKey");result[entity]=result.getValue(entity).put("row",row)}
         }
         val rows=result.keys.sorted().mapRows{result.getValue(it)}
-        if(rows.size!=manifest.getInt("count") || snapshotHash(rows)!=manifest.getString("sha256"))SyncV2Codec.fail("hash_mismatch")
+        if(rows.size!=manifest.getInt("count") || syncV2SnapshotHash(rows)!=manifest.getString("sha256"))SyncV2Codec.fail("hash_mismatch")
         if(sparse && role=="target") {
             val objects=stagedObjects(id);val root=pending.getJSONObject("envelope").getJSONObject("body").getString("treeRoot");val cache=mutableMapOf<String,ByteArray>()
             for(record in rows){val indexed=SyncV2Index.find(identity.scope,root,record.getJSONObject("meta").getString("entityKey")){oid->objects[oid]?:cache.getOrPut(oid){runCatching{projection.accountObject(oid)}.getOrElse{client.raw(oid)}}};if(!same(indexed,record.getJSONObject("row")))SyncV2Codec.fail("hash_mismatch")}
@@ -716,40 +1036,146 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
             SyncV2RecoveryStorage.Bundle(copy,pin,objects.filterKeys{it.startsWith("local-recovery$suffix/")}.mapKeys{it.key.removePrefix("local-recovery$suffix/")})
         }
     }
-    private fun upload(objects:Map<String,ByteArray>,actionId:String) {
-        val window=client.negotiate();val windowId=window.getString("windowId")
-        for(batch in objects.entries.filter{it.key.substringBefore(':') in setOf("meta","state","tree","commit")}.sortedBy{it.key}.chunked(64)) {
-            val reservation=client.reserve(id(),batch.map{it.key to it.value.size}).getString("reservationId")
-            val have=client.verifiedHaveWant(windowId,batch.map{it.key to it.value.size},now())
-            for((oid,bytes)in batch) {
-                val present=have.getValue(oid);if(present.getString("status")=="present")continue
-                var offset=present.getInt("durableOffset")
-                val previous=transferCheckpoint(actionId,oid)
-                if(previous!=null && (previous.getInt("totalBytes")!=bytes.size || previous.getString("oid")!=oid))SyncV2Codec.fail("idempotency_conflict")
-                if(previous!=null && previous.getInt("durableOffset")-offset>65536)throw SyncV2CloudError("offset_conflict",true,details=JSONObject().put("durableOffset",offset))
-                if(offset%65536!=0 && offset!=bytes.size)SyncV2Codec.fail("invalid_schema")
-                while(offset<bytes.size) {
-                    val end=minOf(offset+65536,bytes.size);val response=client.put(oid,offset,reservation,id(),bytes.copyOfRange(offset,end))
-                    if(response.getString("oid")!=oid || response.getLong("durableOffset")!=end.toLong())SyncV2Codec.fail("invalid_schema")
-                    client.verifyReceipt(response.getJSONObject("receipt"),oid,bytes.size.toLong(),end.toLong(),now());offset=end
-                    saveTransferCheckpoint(actionId,oid,bytes.size,offset);fault("control-frame:$offset")
-                }
-                val complete=client.complete(oid,reservation,id(),bytes.size);client.verifyReceipt(complete.getJSONObject("receipt"),oid,bytes.size.toLong(),bytes.size.toLong(),now())
-                saveTransferCheckpoint(actionId,oid,bytes.size,bytes.size)
+    private class PublicationWindowChanged : Exception()
+
+    private fun upload(
+        objects: Map<String, ByteArray>,
+        actionId: String,
+        capture: ChoiceCapture,
+        publicationMayHaveBeenSent: Boolean,
+        recheckSizes: Map<String, Int>
+    ) {
+        val upload = SyncV2ControlUpload(client, capture.accountOid, capture.accountRevision,
+            capture.generation, ::now, ::id, "choice_stale", onAccountChanged = {
+                if (publicationMayHaveBeenSent) throw PublicationWindowChanged()
+                throw SyncV2CloudError("choice_stale")
+            })
+        val oids = objects.keys.filter { it.substringBefore(':') in setOf("meta", "state", "tree", "commit") }.sorted()
+        val checkpoints = transferCheckpoints(actionId)
+        val remaining = oids.filterNot { checkpoints[it]?.optBoolean("completed") == true }
+        val fullPrefixes = remaining.mapNotNull { oid ->
+            recheckSizes[oid]?.let { return@mapNotNull oid to it }
+            val previous = checkpoints[oid] ?: return@mapNotNull null
+            val total = previous.getInt("totalBytes")
+            if (previous.getInt("durableOffset") == total) oid to total else null
+        }.toMap()
+        fun uploadBatch(keys: List<String>, confirmedSizes: Map<String, Int> = emptyMap()) {
+            upload.objects(
+                keys, objects::getValue,
+                checkOffset = { oid, total, offset ->
+                    transferCheckpoint(actionId, oid)?.let { previous ->
+                        if (previous.getInt("totalBytes") != total || previous.getString("oid") != oid)
+                            SyncV2Codec.fail("idempotency_conflict")
+                        if (previous.getInt("durableOffset") - offset > 65536)
+                            throw SyncV2CloudError("offset_conflict", true, details = JSONObject().put("durableOffset", offset))
+                    }
+                },
+                checkpoint = { oid, total, offset ->
+                    saveTransferCheckpoints(actionId, listOf(TransferProgress(oid, total, offset)))
+                    fault("control-frame:$offset")
+                },
+                completed = { sizes ->
+                    saveTransferCheckpoints(actionId, sizes.map { (oid, total) -> TransferProgress(oid, total, total) },
+                        completed = true)
+                },
+                confirmedSizes = confirmedSizes
+            )
+        }
+        uploadBatch(remaining.filterNot(fullPrefixes::containsKey))
+        uploadBatch(fullPrefixes.keys.toList(), fullPrefixes)
+        val refs = objects.keys.filter { it.startsWith("state-refs:") }
+        if (refs.isNotEmpty()) {
+            val registered = registeredStateRefs(actionId)
+            // The service takes the same repository write lock for every registration.
+            for (oid in refs) {
+                if (oid in registered) continue
+                client.registerStateRef(SyncV2Wire.parse(objects.getValue(oid), 262144, true))
+                val checkpoint = projection.accountSeal("transfer", JSONObject().put("oid", oid))
+                db.execSQL("INSERT OR REPLACE INTO syncv2_p5_objects VALUES(?,?,?,?)",
+                    arrayOf(scope, actionId, "state-ref/$oid", checkpoint))
             }
         }
-        for((oid,bytes)in objects)if(oid.startsWith("state-refs:"))client.stateRefs(SyncV2Wire.parse(bytes,262144,true))
+        upload.currentWindow()
     }
+
+    private fun registeredStateRefs(actionId: String): Set<String> =
+        db.controlQuery(
+            "SELECT oid, body FROM syncv2_p5_objects WHERE scope=? AND action_id=? AND oid>=? AND oid<?",
+            arrayOf(scope, actionId, "state-ref/", "state-ref0")
+        ).use { cursor ->
+            buildSet {
+                while (cursor.moveToNext()) {
+                    val oid = cursor.getString(0).removePrefix("state-ref/")
+                    val checkpoint = projection.accountOpen("transfer", cursor.getBlob(1))
+                    if (checkpoint.getString("oid") != oid) SyncV2Codec.fail("idempotency_conflict")
+                    add(oid)
+                }
+            }
+        }
+
     /** Transport progress is a separate authenticated-byte journal. It cannot authorize
      * business apply or edit deletion, and never changes the captured account plan. */
     private fun transferCheckpoint(actionId:String,oid:String):JSONObject?=db.controlQuery("SELECT body FROM syncv2_p5_objects WHERE scope=? AND action_id=? AND oid=?",arrayOf(scope,actionId,"upload/$oid")).use{if(it.moveToFirst())projection.accountOpen("transfer",it.getBlob(0))else null}
-    private fun saveTransferCheckpoint(actionId:String,oid:String,total:Int,offset:Int) {
+    private fun transferCheckpoints(actionId: String): Map<String, JSONObject> =
+        db.controlQuery(
+            "SELECT oid, body FROM syncv2_p5_objects WHERE scope=? AND action_id=? AND oid>=? AND oid<?",
+            arrayOf(scope, actionId, "upload/", "upload0")
+        ).use { cursor ->
+            buildMap {
+                while (cursor.moveToNext()) {
+                    val oid = cursor.getString(0).removePrefix("upload/")
+                    val checkpoint = projection.accountOpen("transfer", cursor.getBlob(1))
+                    if (checkpoint.getString("oid") != oid) SyncV2Codec.fail("idempotency_conflict")
+                    put(oid, checkpoint)
+                }
+            }
+        }
+
+    private data class TransferProgress(val oid: String, val total: Int, val offset: Int)
+
+    private fun saveTransferCheckpoints(actionId: String, updates: List<TransferProgress>, completed: Boolean = false) {
         db.beginTransaction()
         try {
-            val prior=transferCheckpoint(actionId,oid)
-            if(prior==null || offset>prior.getInt("durableOffset"))db.execSQL("INSERT OR REPLACE INTO syncv2_p5_objects VALUES(?,?,?,?)",arrayOf(scope,actionId,"upload/$oid",projection.accountSeal("transfer",JSONObject().put("oid",oid).put("totalBytes",total).put("durableOffset",offset))))
+            for ((oid, total, offset) in updates) {
+                val prior = transferCheckpoint(actionId, oid)
+                if (prior != null && (prior.getString("oid") != oid || prior.getInt("totalBytes") != total)) {
+                    SyncV2Codec.fail("idempotency_conflict")
+                }
+                if (prior == null || offset > prior.getInt("durableOffset") ||
+                    (completed && !prior.optBoolean("completed"))
+                ) {
+                    val body = JSONObject().put("oid", oid).put("totalBytes", total).put("durableOffset", offset)
+                    if (completed) body.put("completed", true)
+                    db.execSQL("INSERT OR REPLACE INTO syncv2_p5_objects VALUES(?,?,?,?)",
+                        arrayOf(scope, actionId, "upload/$oid", projection.accountSeal("transfer", body)))
+                }
+            }
             db.setTransactionSuccessful()
-        } finally {db.endTransaction()}
+        } finally { db.endTransaction() }
+    }
+
+    private fun clearCompletedTransfers(actionId: String): Map<String, Int>? {
+        db.beginTransaction()
+        try {
+            rejectedObjects.clear()
+            val completed = transferCheckpoints(actionId).filterValues { it.optBoolean("completed") }
+                .mapValues { it.value.getInt("totalBytes") }
+            for (oid in completed.keys) {
+                db.execSQL("DELETE FROM syncv2_p5_objects WHERE scope=? AND action_id=? AND oid=?",
+                    arrayOf(scope, actionId, "upload/$oid"))
+            }
+            val registrations = db.compileStatement(
+                "DELETE FROM syncv2_p5_objects WHERE scope=? AND action_id=? AND oid>=? AND oid<?"
+            ).use { statement ->
+                statement.bindString(1, scope)
+                statement.bindString(2, actionId)
+                statement.bindString(3, "state-ref/")
+                statement.bindString(4, "state-ref0")
+                statement.executeUpdateDelete()
+            }
+            db.setTransactionSuccessful()
+            return completed.takeIf { it.isNotEmpty() || registrations > 0 }
+        } finally { db.endTransaction() }
     }
     /** Only an explicit durable false proves that account publication was never attempted.
      * Old journals without the marker are conservatively retained as uncertain. */
@@ -786,6 +1212,7 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         if(action.getString("actorDeviceId")!=signer.deviceId)SyncV2Codec.fail("authentication_required")
         client.capabilities();val result=client.requestResult(requestId)
         if(result.getString("status")=="succeeded") {
+            rejectedObjects.clear()
             val response=result.getJSONObject("response");val capture=ChoiceCapture.restore(action.getJSONObject("capture"))
             if(action.getString("kind")=="cloud") {
                 val confirmed=account(response.getJSONObject("confirmedAccount"));if(confirmed.getString("oid")!=capture.accountOid || confirmed.getString("revision")!=capture.accountRevision || confirmed.getString("generation")!=capture.generation)SyncV2Codec.fail("invalid_schema")
@@ -809,9 +1236,23 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
     private fun markPublicationAttempted(action:JSONObject) {
         fault("before-publication-mark");syncFiles();checkActionCurrent(action)
         if(action.opt("publicationAttempted")==false) {
-            projection.accountWriter(action.getString("expectedStateVersion")){current->
-                if(!same(current.body.optJSONObject("pendingAccountAction"),action))SyncV2Codec.fail("choice_stale")
-                action.put("publicationAttempted",true).put("expectedStateVersion",SyncV2Codec.next(current.version))
+            // Refresh signatures only before the first send. A possibly sent request
+            // remains byte-identical so the server can replay its idempotency receipt.
+            val request = copy(action.getJSONObject("request"))
+            if (action.getString("kind") != "cloud") {
+                val time = now()
+                for (name in listOf("account", "device")) {
+                    val update = request.getJSONObject(name).getJSONObject("body")
+                    if (update.getLong("expiresAtMillis") - time > 30_000) continue
+                    request.put(name, SyncV2CloudClient.refUpdate(signer, identity.scope, update.getString("ref"),
+                        if (update.isNull("expectedOid")) null else update.getString("expectedOid"),
+                        update.getString("expectedRevision"), update.getString("newCommitOid"),
+                        update.getString("requestId"), time))
+                }
+            }
+            projection.accountWriter(action.getString("expectedStateVersion")) { current ->
+                if (!same(current.body.optJSONObject("pendingAccountAction"), action)) SyncV2Codec.fail("choice_stale")
+                action.put("request",request).put("publicationAttempted",true).put("expectedStateVersion",SyncV2Codec.next(current.version))
                 current.body.put("pendingAccountAction",copy(action))
             }
         }
@@ -819,26 +1260,70 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
     }
     /** Restarts replay exact signed bytes/request IDs. A changed whole state never clears edits. */
     fun resume():JSONObject? {
-        try { return resumeStaged() } finally {transientRows.forEach{it.close()};transientRows.clear()}
+        try {
+            val result = resumeStaged()
+            runCatching { SyncV2BluetoothInbox(projection, files).collectResolved() }
+            return result
+        } finally {
+            transientRows.forEach { it.close() }
+            transientRows.clear()
+        }
     }
     private fun resumeStaged():JSONObject? {
-        gate();syncFiles();val st=projection.state();val action=st.body.optJSONObject("pendingAccountAction")?:return flushAppliedAck()
+        gate();rejectedObjects.purge();syncFiles();val st=projection.state();val action=st.body.optJSONObject("pendingAccountAction")?:return flushAppliedAck()
         if(action.getString("actorDeviceId")!=signer.deviceId || client.deviceId!=signer.deviceId)SyncV2Codec.fail("authentication_required")
         checkActionCurrent(action)
         SyncV2Codec.next(st.version)
-        val caps=client.capabilities();if(caps.getJSONObject("flags").opt("historyRestore")!=true)throw SyncV2CloudError("feature_disabled",true,1000)
-        val request=action.getJSONObject("request");val id=action.getString("id");val objects=stagedObjects(id);val kind=action.getString("kind")
+        val kind=action.getString("kind")
+        requireActionCapabilities(kind)
+        val request=action.getJSONObject("request");val id=action.getString("id");val objects=stagedObjects(id)
+        var recheckedClosure = false
         val response=try {
             if(kind=="cloud"){markPublicationAttempted(action);client.chooseCloud(request)}else {
                 val known=client.requestResult(id)
-                if(known.getString("status")=="succeeded")known.getJSONObject("response")else {upload(if(kind=="rollback")objects.selectObjects{it==request.getJSONObject("account").getJSONObject("body").getString("newCommitOid")}else objects,id);markPublicationAttempted(action);client.publish(request)}
+                if(known.getString("status")=="succeeded")known.getJSONObject("response")else {
+                    val candidates = if (kind == "rollback") {
+                        val commitOid = request.getJSONObject("account").getJSONObject("body").getString("newCommitOid")
+                        objects.selectObjects { it == commitOid }
+                    } else objects
+                    val capture = ChoiceCapture.restore(action.getJSONObject("capture"))
+                    fun uploadCandidates(recheckSizes: Map<String, Int> = emptyMap()): JSONObject? = try {
+                        SyncV2ChoiceDiagnostics.at("resume.upload") {
+                            upload(candidates, id, capture, publicationMayHaveBeenSent = action.opt("publicationAttempted") != false,
+                                recheckSizes = recheckSizes)
+                        }
+                        null
+                    } catch (_: PublicationWindowChanged) {
+                        // The earlier publish may have moved the account while this upload was resuming.
+                        // If its receipt is still unknown, replay the original request for the server to decide.
+                        client.requestResult(id).takeIf { it.getString("status") == "succeeded" }
+                            ?.getJSONObject("response")
+                    }
+                    fun publish(): JSONObject {
+                        markPublicationAttempted(action)
+                        return SyncV2ChoiceDiagnostics.at("resume.publish") {
+                            client.publish(action.getJSONObject("request"))
+                        }
+                    }
+                    try {
+                        uploadCandidates() ?: publish()
+                    } catch (error: SyncV2CloudError) {
+                        if (error.code !in setOf("object_missing", "closure_incomplete")) throw error
+                        // The server remains authoritative about reachability. Recheck completed
+                        // uploads and registrations once, retaining partial checkpoints and the signed request.
+                        recheckedClosure = true
+                        val recheckSizes = clearCompletedTransfers(id) ?: throw error
+                        uploadCandidates(recheckSizes) ?: publish()
+                    }
+                }
             }
         }catch(e:SyncV2CloudError){
             if(e.code in setOf("ref_conflict","rollback_conflict","choice_stale","snapshot_expired","lease_expired")) {
                 // A definitive server rejection invalidates this attempt, not any user data.
-                clearRejected(id,e.code)
+                clearRejected(id,e.code,retainObjects = !recheckedClosure)
             };throw e
         }
+        rejectedObjects.clear()
         fault("server-confirmed")
         val observed=account(response.getJSONObject(if(kind=="cloud")"confirmedAccount"else"account"));val capture=ChoiceCapture.restore(action.getJSONObject("capture"))
         if(kind=="cloud") {
@@ -857,7 +1342,9 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
             cloudRows(sparseIds)
         }else stagedRows(id)
         business.validate(target);val before=projection.accountLocalRows(sparseIds);val bundles=preparedRecoveries(action,objects)
-        val endangered=if(kind=="rollback")endangeredBodies(before,target)else emptySet()
+        val released=action.optJSONArray("releasedOriginals")?.let{SyncV2Wire.strings(it,1000000,false).toSet()}.orEmpty()
+        val held=projection.retainedOriginals(latest,before,target,actionHeldOriginals(action))-released
+        val endangered=if(kind=="rollback")endangeredBodies(before,target)-held else emptySet()
         val proof=if(kind=="cloud")null else {
             val authors=client.authors(identity,approved);val saved=st.body.getJSONArray("signingBindings");for(i in 0 until saved.length())authors.restorePinned(saved.getJSONObject(i))
             projection.accountProof(observed,listOf(action.getJSONObject("envelope")),{authors.header(it)},{header(it)})
@@ -872,8 +1359,9 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
             if(apply) {
                 for(bundle in bundles)recovery.commit(bundle)
                 fault("recovery-pinned")
-                val rss=business.apply(before,target);fault("business-applied")
-                projection.accountApplied(current,observed,target,id,before,rss,sparseIds=sparseIds)
+                action.optJSONObject("heldOriginalBaselines")?.let{projection.rememberHeldBaselines(current,it)}
+                val rss=business.apply(before,target,held);fault("business-applied")
+                projection.accountApplied(current,observed,target,id,before,rss,sparseIds=sparseIds,heldOriginals=held)
                 projection.accountResolveLegacy(current,action.optJSONArray("legacySelected")?:JSONArray(),kind)
                 current.body.put("pendingAppliedAck",JSONObject().put("requestId",this.id()).put("commitOid",observed.getString("oid")).put("deviceId",signer.deviceId).put("refRevision",observed.getString("revision")).put("rollbackGeneration",observed.getString("generation")))
             }
@@ -881,17 +1369,26 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
             if(kind!="cloud") {
                 if(sparseIds==null)projection.accountReplaceMetadata(current,observed,target,objects.selectObjects{it.substringBefore(':') in setOf("meta","state","tree","commit","state-refs")},response.getString("serverRevision"))
                 else SyncV2AccountSparseMetadata(projection).replace(current,observed,action.getJSONObject("envelope").getJSONObject("body").getString("treeRoot"),sparseIds,target,objects,SyncV2Wire.strings(action.getJSONArray("retiredTrees"),10000,false).toSet(),response.getString("serverRevision"))
-                if(kind in setOf("local","merge"))projection.accountStoreOwnWireRows(target,if(sparseIds==null)projection.cloudObjects()else SyncV2AccountSparseMetadata(projection).objects(target,objects),objects.keys)
+                if(kind in setOf("local","merge"))projection.accountStoreOwnWireRows(withoutHeldOriginals(target,held),if(sparseIds==null)projection.cloudObjects()else SyncV2AccountSparseMetadata(projection).objects(target,objects),objects.keys)
             }
             current.body.put("accountActionReceipt",JSONObject().put("id",id).put("kind",kind).put("account",observed)).remove("pendingAccountAction")
             clearStaged(id);fault("before-account-commit")
         }}
         fault("after-account-commit");runCatching{flushAppliedAck()};return response.put("localCommitted",true).put("appliedAckPending",!projection.state().body.isNull("pendingAppliedAck"))
     }
+    private fun actionHeldOriginals(action:JSONObject):Set<String> =
+        (action.optJSONArray("heldOriginals") ?: action.optJSONArray("heldBooks"))?.let{SyncV2Wire.strings(it,1000000,false).toSet()}.orEmpty()
+
+    private fun withoutHeldOriginals(rows:List<JSONObject>,held:Set<String>):List<JSONObject> =
+        if(held.isEmpty())rows else rows.filterRows{it.getJSONObject("meta").getString("entityKey") !in held}
+
     private fun clearStaged(id:String) {for(t in listOf("syncv2_p5_objects","syncv2_p5_rows"))db.execSQL("DELETE FROM $t WHERE scope=? AND action_id=?",arrayOf(scope,id))}
-    private fun clearRejected(id:String,code:String) {
+    private fun clearRejected(id:String,code:String,retainObjects:Boolean) {
         val st=projection.state();projection.accountWriter(st.version){current->
             if(current.body.optJSONObject("pendingAccountAction")?.optString("id")!=id)SyncV2Codec.fail("choice_stale")
+            if (retainObjects && code in setOf("choice_stale", "ref_conflict", "rollback_conflict")) {
+                rejectedObjects.replace(id)
+            }
             current.body.put("accountActionError",code).remove("pendingAccountAction");clearStaged(id)
         }
     }
@@ -907,6 +1404,7 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         if(action.opt("publicationAttempted")==false)return cancelUnsentAction(id).put("status","unknown")
         val result=client.requestResult(id);val status=result.getString("status");val kind=action.getString("kind")
         if(status=="pending")return result
+        if(status=="succeeded")rejectedObjects.clear()
         if(status!="succeeded" && kind in setOf("local","merge")) {
             val detached=cancelAction(id)
             return result.put("tailReconciliationPending",true).put("detached",detached.optBoolean("detached")).put("reason","request_outcome_unknown")
@@ -923,8 +1421,9 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         if(st.body.optBoolean("unknownEditBase") && !same(fileToken,action.getJSONObject("fileCapture")))return result.put("tailReconciliationPending",true).put("reason","missing_content")
         val target=stagedRows(id,expand=true);val captured=stagedRows(id,"capture",true);val actual=projection.accountLocalRows()
         val capturedBy=captured.indexRows();val actualBy=actual.indexRows();val targetBy=target.indexRows()
-        val isolated=target.filterRows{it.has(SyncV2NoteWiring.ISOLATED_KEY)}
-        val isolatedIds=isolated.map{it.getJSONObject("meta").getString("entityKey")}.toSet()
+        val held=projection.retainedOriginals(st,actual,target,actionHeldOriginals(action))
+        val isolated=target.filterRows{it.has(SyncV2NoteWiring.ISOLATED_KEY) || it.getJSONObject("meta").getString("entityKey") in held}
+        val isolatedIds=isolated.indexRows().keys+held
         val rebased=SyncV2RowSpool(db,{projection.accountSeal("prefix-row",it)},{projection.accountOpen("prefix-row",it)}).also{transientRows.add(it)}
         for(row in isolated)rebased.append(snapshotRow(row,"target"))
         val changed=mutableSetOf<String>();val generation=published.getString("generation")
@@ -964,11 +1463,12 @@ internal class SyncV2AccountActions(private val client:SyncV2CloudClient,private
         fileGuard(fileToken){projection.accountWriter(st.version){current->
             if(!same(current.body.optJSONObject("pendingAccountAction"),action) || current.revision!=st.revision)SyncV2Codec.fail("choice_stale")
             if(proof!=null)projection.accountAdopt(current,published,proof)
-            val rss=business.apply(actual,rebased);fault("business-applied")
-            projection.accountApplied(current,published,target,id,actual,rss,capture.localChangeRevision,virtualBaseline=true)
+            action.optJSONObject("heldOriginalBaselines")?.let{projection.rememberHeldBaselines(current,it)}
+            val rss=business.apply(actual,rebased,held);fault("business-applied")
+            projection.accountApplied(current,published,target,id,actual,rss,capture.localChangeRevision,virtualBaseline=true,heldOriginals=held)
             if(proof!=null) {
                 projection.accountReplaceMetadata(current,published,target,objects.selectObjects{it.substringBefore(':') in setOf("meta","state","tree","commit","state-refs")},response.getString("serverRevision"))
-                projection.accountStoreOwnWireRows(target,projection.cloudObjects(),objects.keys)
+                projection.accountStoreOwnWireRows(withoutHeldOriginals(target,held),projection.cloudObjects(),objects.keys)
             }
             projection.accountRetainTail(current,published,rebased,changed)
             projection.accountResolveLegacy(current,action.optJSONArray("legacySelected")?:JSONArray(),kind)

@@ -8,6 +8,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
 
+internal const val BLE_PRIVATE_STAGING_DIRECTORY = "ble-sync-staging"
+
 object BluetoothSyncProtocol {
     const val SERVICE_NAME = "WatchRSS Bluetooth Sync"
     val SERVICE_UUID: UUID = UUID.fromString("bb2f0b7d-8f2f-4a96-95b2-d2c91d58a861")
@@ -46,7 +48,10 @@ object BluetoothSyncProtocol {
     fun readFrame(
         input: InputStream,
         onBytesTransferred: ((Long) -> Unit)? = null
-    ): JSONObject {
+    ): JSONObject = readFrameDecoded(input, onBytesTransferred) { JSONObject(it.toString(Charsets.UTF_8)) }
+
+    internal fun readFrameDecoded(input: InputStream, onBytesTransferred: ((Long) -> Unit)?,
+        decode: (ByteArray) -> JSONObject): JSONObject {
         val dataInput = DataInputStream(input)
         val length = dataInput.readInt()
         onBytesTransferred?.invoke(LENGTH_PREFIX_BYTES.toLong())
@@ -59,7 +64,7 @@ object BluetoothSyncProtocol {
             offset += read
             onBytesTransferred?.invoke(read.toLong())
         }
-        return JSONObject(bytes.toString(Charsets.UTF_8))
+        return decode(bytes)
     }
 
     fun writeFrame(
@@ -67,6 +72,14 @@ object BluetoothSyncProtocol {
         payload: JSONObject,
         onBytesTransferred: ((Long) -> Unit)? = null
     ) {
+        if (payload is AuthorizedBluetoothRequest) {
+            payload.writeAuthorized { writeAuthorizedFrame(output, payload, onBytesTransferred) }
+        } else {
+            writeAuthorizedFrame(output, payload, onBytesTransferred)
+        }
+    }
+
+    private fun writeAuthorizedFrame(output: OutputStream, payload: JSONObject, onBytesTransferred: ((Long) -> Unit)?) {
         val bytes = encodeFrame(payload)
         require(bytes.size <= MAX_FRAME_BYTES) { "同步消息过大：${bytes.size}" }
         val dataOutput = DataOutputStream(output)
@@ -87,11 +100,13 @@ object BluetoothSyncProtocol {
     fun wireSize(payload: JSONObject): Long =
         encodedSize(payload).toLong() + LENGTH_PREFIX_BYTES.toLong()
 
-    fun withPersistentSessionRequest(payload: JSONObject): JSONObject =
-        JSONObject(payload.toString()).apply {
+    fun withPersistentSessionRequest(payload: JSONObject): JSONObject {
+        val copy = JSONObject(payload.toString()).apply {
             put(FIELD_REQUEST_PERSISTENT_SESSION, true)
             put(FIELD_SUPPORTS_PERSISTENT_SESSION, true)
         }
+        return if (payload is AuthorizedBluetoothRequest) payload.copyWithPayload(copy) else copy
+    }
 
     fun requestsPersistentSession(payload: JSONObject): Boolean =
         payload.optBoolean(FIELD_REQUEST_PERSISTENT_SESSION, false) &&

@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.AlarmManager
 import android.app.PendingIntent
 import android.Manifest
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
@@ -13,11 +14,17 @@ import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.decode.ImageDecoderDecoder
 import coil.decode.VideoFrameDecoder
 import com.lightningstudio.watchrss.phone.cloud.PhoneCloudSyncWorker
+import com.lightningstudio.watchrss.phone.cloud.PhoneRssRefreshWorker
+import com.lightningstudio.watchrss.phone.cloud.RecoveryWordClipboard
 import com.lightningstudio.watchrss.phone.connection.ble.WatchBleBandwidthServer
 import com.lightningstudio.watchrss.phone.connection.ip.WatchIpSyncService
 import com.lightningstudio.watchrss.phone.data.local.PhoneDeviceIdentity
@@ -28,7 +35,13 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -37,9 +50,16 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
     val supportViewModel by lazy { com.lightningstudio.watchrss.phone.support.SupportViewModel(this) }
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var lastForegroundSyncAt = 0L
+    private var startedActivities = 0
+    private val hasStartedActivity = MutableStateFlow(false)
     @Volatile private var resumedActivity: Activity? = null
     private var resumedAtMillis = 0L
+    private val recoveryClipboard = lazy {
+        RecoveryWordClipboard(getSystemService(ClipboardManager::class.java))
+    }
+    internal val recoveryWordClipboard by recoveryClipboard
     private val accountInitialization = CompletableDeferred<Unit>()
+    internal suspend fun awaitAccountInitialization() = accountInitialization.await()
     private val consentServicesStarted = AtomicBoolean(false)
     private val ipSyncService: WatchIpSyncService by lazy {
         WatchIpSyncService(this, PhoneDeviceIdentity(this).deviceId)
@@ -52,7 +72,11 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
     private val cloudApprovalPrompts by lazy {
         com.lightningstudio.watchrss.phone.cloud.CloudApprovalPrompts(
             service={container.cloudSyncService},
-            owner={container.accountRepository.session.value?.let { "${it.userId}:${it.accessToken}" }},
+            owner={
+                container.accountRepository.session.value
+                    ?.takeIf { container.accountRepository.hasUsableSession }
+                    ?.let { "${it.userId}:${it.accessToken}" }
+            },
             allowed={container.appAccessCoordinator.isAuthorized && PhonePrivacyConsentStore(this).hasRequiredConsent()}
         )
     }
@@ -68,6 +92,10 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
         super.onCreate()
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityResumed(activity: Activity) {
+                if (recoveryClipboard.isInitialized()) {
+                    recoveryWordClipboard.observeWindow(activity.window.decorView)
+                }
+                runCatching { startService(android.content.Intent(this@PhoneCompanionApplication,com.lightningstudio.watchrss.phone.diagnostics.SyncDiagnosticService::class.java)) }
                 resumedActivity = activity
                 resumedAtMillis = SystemClock.elapsedRealtime()
                 val privacyConsent = PhonePrivacyConsentStore(this@PhoneCompanionApplication)
@@ -112,9 +140,11 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
                 appScope.launch {
                     container.appAccessCoordinator.reconcile()
                     if (container.appAccessCoordinator.isAuthorized) {
+                        cloudApprovalPrompts.nudge()
                         startWatchBaseStationIfPermitted()
                         if (container.accountRepository.hasUsableSession) {
                             PhoneCloudSyncWorker.schedule(this@PhoneCompanionApplication)
+                            PhoneRssRefreshWorker.schedule(this@PhoneCompanionApplication, container.cloudSyncService.settings.networkPolicy)
                             container.startCloudChangeScheduler()
                         } else {
                             PhoneCloudSyncWorker.cancel(this@PhoneCompanionApplication)
@@ -126,7 +156,8 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
                         stopWatchBaseStation()
                         if (activity !is MainActivity && activity !is AccountActivity &&
                             activity !is DataManagementActivity && activity !is ContactDeveloperActivity &&
-                            activity !is SupportActivity
+                            activity !is SupportActivity &&
+                            activity !is com.lightningstudio.watchrss.phone.rollout.FeatureDebugActivity
                         ) {
                             activity.startActivity(
                                 Intent(activity, MainActivity::class.java)
@@ -136,6 +167,9 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
                         }
                     }
                 }
+                if (container.cloudHeadPoller.available.value && container.cloudHeadPollingEnabled() &&
+                    container.cloudSyncService.hasCloudHeadRuntime()
+                ) return
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastForegroundSyncAt < FOREGROUND_SYNC_THROTTLE_MS) return
                 lastForegroundSyncAt = now
@@ -147,7 +181,12 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
             }
 
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
-            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityStarted(activity: Activity) {
+                if (startedActivities++ == 0) {
+                    hasStartedActivity.value = true
+                    refreshClientConfig()
+                }
+            }
             override fun onActivityPaused(activity: Activity) {
                 if (resumedActivity === activity) cloudApprovalPrompts.pause()
                 supportOverlay.onPaused(activity)
@@ -158,27 +197,68 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
                 }
                 if (resumedActivity === activity) resumedActivity = null
             }
-            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) {
+                startedActivities--
+                if (startedActivities == 0) hasStartedActivity.value = false
+            }
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
             override fun onActivityDestroyed(activity: Activity) = Unit
         })
+        refreshClientConfig()
+        appScope.launch { runCatching { container.appStorageManager.cleanTransferTemporaryFiles() } }
+        appScope.launch { container.btSyncTelemetry.onAppEntry() }
         appScope.launch {
             container.accountRepository.initialize()
             accountInitialization.complete(Unit)
             if (PhonePrivacyConsentStore(this@PhoneCompanionApplication).hasRequiredConsent()) {
                 startConsentDependentServices()
+                cloudApprovalPrompts.nudge()
             }
         }
     }
 
     fun onPrivacyConsentGranted() {
+        refreshClientConfig()
         startConsentDependentServices()
+    }
+
+    private fun refreshClientConfig() {
+        appScope.launch {
+            if (PhonePrivacyConsentStore(this@PhoneCompanionApplication).hasRequiredConsent()) {
+                container.clientConfig.refreshIfStale()
+            }
+        }
     }
 
     private fun startConsentDependentServices() {
         if (!PhonePrivacyConsentStore(this).hasRequiredConsent()) return
         if (!consentServicesStarted.compareAndSet(false, true)) return
         container.oppoPushCoordinator.init()
+        startForegroundCloudPolling()
+        appScope.launch {
+            accountInitialization.await()
+            val access = container.appAccessCoordinator
+            val account = container.accountRepository
+            combine(hasStartedActivity, access.state, account.session, account.reauthenticationOwner) { started, _, session, _ ->
+                session?.userId?.takeIf { started && access.isAuthorized && account.hasUsableSession }
+            }.distinctUntilChanged().collectLatest { owner ->
+                if (owner == null || !PhonePrivacyConsentStore(this@PhoneCompanionApplication).hasRequiredConsent()) {
+                    return@collectLatest
+                }
+                try {
+                    PhoneRssRefreshWorker.fillEmpty(this@PhoneCompanionApplication, container.cloudSyncService.settings.networkPolicy)
+                    container.cloudSyncService.refreshCloudEntryEligibility(owner)
+                } catch (_: Exception) {
+                    currentCoroutineContext().ensureActive()
+                }
+            }
+        }
+        val lifecycle = ProcessLifecycleOwner.get().lifecycle
+        ProcessLifecycleOwner.get().lifecycleScope.launch {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                container.clientConfig.refreshWhileForeground(hasStartedActivity)
+            }
+        }
         appScope.launch {
             accountInitialization.await()
             container.oppoPushCoordinator.ensurePushState()
@@ -190,6 +270,27 @@ class PhoneCompanionApplication : Application(), ImageLoaderFactory {
                 container.appAccessCoordinator.isAuthorized
             ) {
                 runCatching { container.cloudSyncService.syncNow() }
+            }
+        }
+    }
+
+    private fun startForegroundCloudPolling() {
+        val processLifecycle = ProcessLifecycleOwner.get()
+        processLifecycle.lifecycleScope.launch {
+            accountInitialization.await()
+            val access = container.appAccessCoordinator
+            val account = container.accountRepository
+            val consent = PhonePrivacyConsentStore(this@PhoneCompanionApplication)
+            fun allowed() = hasStartedActivity.value && consent.hasRequiredConsent() && access.isAuthorized &&
+                account.hasUsableSession && container.cloudHeadPollingEnabled()
+            // ProcessLifecycleOwner delays ON_STOP across activity transitions.
+            val enabled = combine(hasStartedActivity, container.cloudHeadConfig, access.state, account.session) { _, _, _, _ ->
+                allowed()
+            }
+            container.clientConfig.awaitSessionConfig(waitForRefresh = false)
+            container.cloudHeadPoller.run(processLifecycle.lifecycle, enabled) {
+                if (!allowed()) return@run false
+                container.cloudSyncService.pollCloudHead(container.cloudHeadPoller, ::allowed)
             }
         }
     }

@@ -8,6 +8,7 @@ import com.lightningstudio.watchrss.phone.connection.bluetooth.ChunkedArticlePay
 import com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneSyncConflictResolution
 import com.lightningstudio.watchrss.phone.data.db.AppMetaDao
 import com.lightningstudio.watchrss.phone.data.db.AppMetaEntity
+import com.lightningstudio.watchrss.phone.data.db.ArticleUrlMapping
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleDao
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
 import com.lightningstudio.watchrss.phone.data.db.PhoneRssSourceDao
@@ -543,6 +544,34 @@ class PhoneCompanionRepositoryTest {
         assertTrue(updated.favoriteChangedAt > 0L)
         assertEquals(42L, updated.updatedAt)
         assertEquals(42L, articleDao.items.single().updatedAt)
+    }
+
+    @Test
+    fun readingAndFavoriteWritesLeaveLargeBodyUntouched() = runBlocking {
+        val dao = FakePhoneArticleDao()
+        val body = "腕上RSS📖".repeat(250_000)
+        val article = article("large", "https://example.com/large").copy(
+            contentText = body,
+            contentHtml = "<p>$body</p>",
+            contentHash = "original"
+        )
+        dao.items = listOf(article)
+        val repository = PhoneCompanionRepository(
+            FakePhoneSavedItemDao(), dao, FakePhoneRssSourceDao(), "test-phone"
+        )
+
+        repository.updateArticleReadingProgress(article.articleId, 0.5f)
+        repository.markArticleRead(article.articleId, true)
+        assertTrue(repository.toggleSaved(article, PhoneSavedItemType.FAVORITE).favoriteSaved)
+
+        val stored = dao.items.single()
+        assertEquals(body.toByteArray().size / 2L, stored.readingPositionBytes)
+        assertEquals("original", stored.readingPositionContentHash)
+        assertTrue(stored.isRead)
+        assertEquals(article.contentText, stored.contentText)
+        assertEquals(article.contentHtml, stored.contentHtml)
+        assertEquals(0, dao.fullArticleReads)
+        assertEquals(0, dao.upserts)
     }
 
     @Test
@@ -2194,6 +2223,43 @@ class PhoneCompanionRepositoryTest {
     }
 
     @Test
+    fun reorderContentChannels_changesOrderWithoutArticleBodyLoadOrFullRowWrite() = runBlocking {
+        val rss = source(url = "https://example.com/feed.xml", updatedAt = 10L)
+        val other = source(url = "https://example.com/other.xml", updatedAt = 20L)
+        val sourceDao = FakePhoneRssSourceDao().apply { sources = listOf(rss, other) }
+        val articleDao = FakePhoneArticleDao().apply {
+            items = listOf(
+                article(id = "independent-1", independentSaved = true, independentChangedAt = 5L),
+                article(id = "independent-2", independentSaved = true, independentChangedAt = 4L)
+            )
+        }
+        val before = articleDao.items.associateBy { it.articleId }
+        val repository = PhoneCompanionRepository(
+            savedItemDao = FakePhoneSavedItemDao(),
+            articleDao = articleDao,
+            rssSourceDao = sourceDao,
+            deviceId = "test-phone"
+        )
+
+        repository.reorderContentChannels(
+            sourceUrlsInDisplayOrder = listOf(other.url, rss.url),
+            independentIndex = 0
+        )
+
+        assertEquals(0, articleDao.fullLoads)
+        assertEquals(0, articleDao.upserts)
+        for (updated in articleDao.items) {
+            val old = before.getValue(updated.articleId)
+            assertTrue(updated.independentSortOrder > sourceDao.sources.maxOf { it.sortOrder })
+            assertEquals(
+                old.copy(sourceDeviceId = "test-phone", independentChangedAt = updated.independentChangedAt,
+                    independentSortOrder = updated.independentSortOrder),
+                updated
+            )
+        }
+    }
+
+    @Test
     fun reorderContentChannels_reordersPinnedSourcesWithinPinnedGroup() = runBlocking {
         val pinnedFirst = source(
             url = "https://example.com/first.xml",
@@ -2784,7 +2850,7 @@ class PhoneCompanionRepositoryTest {
 
     private class FakePhoneArticleDao : PhoneArticleDao {
         override suspend fun hasAny() = items.isNotEmpty()
-        override suspend fun getBodyMetadataById(articleId:String)=getById(articleId)?.copy(contentHtml=null,contentText="")
+        override suspend fun getBodyMetadataById(articleId:String)=items.firstOrNull { it.articleId == articleId }?.copy(contentHtml=null,contentText="")
         override suspend fun getAllBodyMetadata()=items.map { it.copy(contentHtml=null,contentText="") }
         override suspend fun getBodyMetadataBySource(rssSourceUrl:String)=getByRssSourceUrl(rssSourceUrl).map { it.copy(contentHtml=null,contentText="") }
         override fun observeBodyMetadataById(articleId:String):Flow<PhoneArticleEntity?> = emptyFlow()
@@ -2837,7 +2903,47 @@ class PhoneCompanionRepositoryTest {
 
         override fun observeWatchLater(): Flow<List<PhoneArticleEntity>> = emptyFlow()
 
+        override suspend fun contentTextMarker(articleId: String, prefix: String): String? =
+            items.firstOrNull { it.articleId == articleId }?.contentText?.takeIf { it.startsWith(prefix) }
+
+        override suspend fun contentTextByteLength(articleId: String): Long =
+            items.first { it.articleId == articleId }.contentText.toByteArray(Charsets.UTF_8).size.toLong()
+
+        override suspend fun updateReadState(articleId: String, source: String, read: Boolean, now: Long): Int {
+            val previous = items.firstOrNull { it.articleId == articleId } ?: return 0
+            items = items.map {
+                if (it !== previous) it else it.copy(
+                    sourceDeviceId = source,
+                    isRead = read,
+                    readingPositionChangedAt = maxOf(now, it.readingPositionChangedAt + 1)
+                )
+            }
+            return 1
+        }
+
+        override suspend fun updateFavoriteState(articleId: String, source: String, saved: Boolean, now: Long,
+            sortOrder: Long, deleted: Boolean, deletedAt: Long) {
+            items = items.map {
+                if (it.articleId != articleId) it else it.copy(
+                    sourceDeviceId = source, favoriteSaved = saved, favoriteChangedAt = now,
+                    favoriteSortOrder = sortOrder, deleted = deleted, deletedAt = deletedAt
+                )
+            }
+        }
+
+        override suspend fun updateWatchLaterState(articleId: String, source: String, saved: Boolean, now: Long,
+            sortOrder: Long, deleted: Boolean, deletedAt: Long) {
+            items = items.map {
+                if (it.articleId != articleId) it else it.copy(
+                    sourceDeviceId = source, watchLaterSaved = saved, watchLaterChangedAt = now,
+                    watchLaterSortOrder = sortOrder, deleted = deleted, deletedAt = deletedAt
+                )
+            }
+        }
+
+        var fullArticleReads = 0
         override suspend fun getById(articleId: String): PhoneArticleEntity? {
+            fullArticleReads++
             return items.firstOrNull { it.articleId == articleId }
         }
 
@@ -2847,9 +2953,23 @@ class PhoneCompanionRepositoryTest {
 
         override fun observeById(articleId: String): Flow<PhoneArticleEntity?> = emptyFlow()
 
-        override suspend fun getAllForSync(): List<PhoneArticleEntity> = items
+        var fullLoads = 0
+        var upserts = 0
+        override suspend fun getAllForSync(): List<PhoneArticleEntity> = items.also { fullLoads++ }
+        override suspend fun hasIndependentSaved() = items.any { it.independentSaved && !it.deleted }
+        override suspend fun updateIndependentOrder(articleId: String, sourceDeviceId: String, changedAt: Long, sortOrder: Long) {
+            items = items.map {
+                if (it.articleId != articleId) it else it.copy(sourceDeviceId = sourceDeviceId,
+                    independentChangedAt = changedAt, independentSortOrder = sortOrder, deleted = false)
+            }
+        }
 
         override suspend fun getAllIds(): List<String> = items.map { it.articleId }
+
+        override suspend fun getArticleIdsByUrls(urls: List<String>): List<ArticleUrlMapping> {
+            val wanted = urls.toHashSet()
+            return items.filter { it.url in wanted }.map { ArticleUrlMapping(it.articleId, it.url) }
+        }
 
         override suspend fun getAllMetadataForSync(): List<PhoneArticleEntity> = items
 
@@ -2917,12 +3037,75 @@ class PhoneCompanionRepositoryTest {
             }
         }
 
+        override suspend fun migrateLegacyReadingPosition(
+            articleId: String,
+            progress: Float,
+            positionBytes: Long,
+            positionContentHash: String
+        ): Int {
+            var updated = 0
+            items = items.map { article ->
+                if (article.articleId == articleId && article.readingPositionBytes <= 0L && positionBytes > 0L) {
+                    updated++
+                    article.copy(
+                        readingProgress = progress,
+                        readingPositionBytes = positionBytes,
+                        readingPositionContentHash = positionContentHash,
+                        readingPositionChangedAt = 0L,
+                        isRead = if (progress > 0f) true else article.isRead
+                    )
+                } else {
+                    article
+                }
+            }
+            return updated
+        }
+
         override suspend fun upsert(article: PhoneArticleEntity) {
+            upserts++
             items = items.filterNot { it.articleId == article.articleId } + article
         }
 
         override suspend fun upsertAll(articles: List<PhoneArticleEntity>) {
             articles.forEach { upsert(it) }
+        }
+
+        override suspend fun getRssRetentionCandidates(
+            markerPrefix: String
+        ): List<com.lightningstudio.watchrss.phone.data.db.RssRetentionCandidate> {
+            return items
+                .filter {
+                    !it.deleted &&
+                        !it.rssSourceUrl.isNullOrBlank() &&
+                        !it.independentSaved &&
+                        !it.favoriteSaved &&
+                        !it.watchLaterSaved &&
+                        !ImportedContentIds.isImportedContentUrl(it.url) &&
+                        !ImportedContentIds.isImportedContentUrl(it.rssSourceUrl)
+                }
+                .sortedWith(
+                    compareByDescending<PhoneArticleEntity> { it.updatedAt.takeIf { ts -> ts > 0L } ?: it.importedAt }
+                        .thenByDescending { it.importedAt }
+                        .thenByDescending { it.articleId }
+                )
+                .map { article ->
+                    val inlineBytes = article.articleId.toByteArray().size.toLong() +
+                        article.url.toByteArray().size +
+                        article.title.toByteArray().size +
+                        article.siteName.toByteArray().size +
+                        article.excerpt.toByteArray().size +
+                        article.contentText.toByteArray().size +
+                        (article.contentHtml?.toByteArray()?.size ?: 0) +
+                        (article.imageUrl?.toByteArray()?.size ?: 0) +
+                        article.syncChunkHashesJson.toByteArray().size +
+                        256L
+                    com.lightningstudio.watchrss.phone.data.db.RssRetentionCandidate(
+                        articleId = article.articleId,
+                        contentTextMarker = article.contentText.takeIf { it.startsWith(markerPrefix) },
+                        contentHtmlMarker = article.contentHtml?.takeIf { it.startsWith(markerPrefix) },
+                        inlineBytes = inlineBytes
+                    )
+                }
         }
 
         override suspend fun deleteByRssSourceUrl(rssSourceUrl: String) {

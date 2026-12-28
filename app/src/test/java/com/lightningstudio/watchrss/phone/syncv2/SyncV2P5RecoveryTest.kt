@@ -10,15 +10,128 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.SQLiteMode
+import org.robolectric.shadows.ShadowLog
 import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest=Config.NONE,sdk=[35])
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 class SyncV2P5RecoveryTest {
+    @Test
+    fun keepLocalRegistersAnUnregisteredAttachmentBeforeSealingASegmentedNote() = SyncV2P5Fixture().use { w ->
+        w.pending()
+        val attachment = "fixture attachment".toByteArray()
+        File(w.root, "notes/assets/legacy.png").apply {
+            parentFile!!.mkdirs()
+            writeBytes(attachment)
+        }
+        val markdown = "![fixture](assets/legacy.png)\n" + "paragraph\n".repeat(29_000)
+        w.edit(markdown)
+        w.noteSegmentsAnnounced = true
+        val client = w.f.client().also { it.noteSegmentsLocal = true }
+        SyncV2AccountActions(client, w.identity, w.projection, w.f.signer, { w.key },
+            { it == "synthetic-phone" }, w.root, true, { w.f.now }, noteSegmentsRead = true).use { actions ->
+            assertTrue(actions.choose(actions.pendingChoice()!!.preview, "local").getBoolean("localCommitted"))
+        }
+        assertEquals(markdown, w.text())
+        assertEquals(1, w.publishCalls)
+        val rows = w.projection.cloudRows()
+        assertEquals("legacy.png", rows.single { it.getJSONObject("meta").getString("kind") == "asset" }
+            .getJSONObject("meta").getString("logicalId"))
+        val note = rows.single { it.getJSONObject("meta").getString("kind") == "note" }
+        assertTrue(note.getJSONArray(SyncV2NoteWiring.SEGMENTS_KEY).length() > 0)
+        w.sql.query("SELECT sha256,byteCount FROM note_assets WHERE storageKey='legacy.png'").use {
+            assertTrue(it.moveToFirst())
+            assertEquals(SyncV2BodyCodec.hash(attachment), it.getString(0))
+            assertEquals(attachment.size, it.getInt(1))
+        }
+    }
     private fun article(id:String)=PhoneArticleEntity(id,"synthetic","https://example.invalid/$id","title","site","summary",null,"necessary original body",null,"body-hash",0,0,true,0,0,null,null,true,0,0,false,0,0,false,0)
     private fun code(expected:String,block:()->Unit){val e=runCatching(block).exceptionOrNull();assertNotNull(e);assertEquals(expected,if(e is SyncV2CloudError)e.code else e!!.message)}
     private fun addArticle(w:SyncV2P5Fixture,id:String="local-article"){runBlocking{w.room.phoneArticleDao().upsert(article(id))};w.drain()}
+    @Test
+    fun keepLocalPublishesNoteWithAnUnregisteredLegacyAttachment() = SyncV2P5Fixture().use { w ->
+        w.start()
+        val original = File(w.root, "notes/assets/legacy.png").apply {
+            parentFile!!.mkdirs()
+            writeText("legacy attachment")
+        }
+        val markdown = "Offline edit\n\n![fixture](assets/legacy.png)"
+        w.edit(markdown)
+        w.rollbackRemote()
+        w.actions().use { actions ->
+            actions.refresh()
+            w.drain()
+            val preview = actions.pendingChoice()!!.preview
+            val before = w.publishCalls
+            assertTrue(actions.choose(preview, "local").getBoolean("localCommitted"))
+            assertEquals(before + 1, w.publishCalls)
+            assertTrue(w.projection.state().body.isNull("pendingChoice"))
+        }
+        assertEquals(markdown, w.text())
+        assertEquals("legacy attachment", original.readText())
+        assertEquals(1, w.sql.query("SELECT COUNT(*) FROM note_assets").use {
+            it.moveToFirst()
+            it.getInt(0)
+        })
+    }
+    @Test
+    fun keepLocalHoldsMissingAndMismatchedNoteAttachments() {
+        for (scenario in listOf("missing", "directory", "digest-mismatch")) SyncV2P5Fixture().use { w ->
+            w.pending()
+            val markdown = "![fixture](assets/legacy.png)"
+            w.edit(markdown)
+            val path = File(w.root, "notes/assets/legacy.png")
+            if (scenario == "directory") assertTrue(path.mkdirs())
+            if (scenario == "digest-mismatch") {
+                path.parentFile!!.mkdirs()
+                path.writeText("different bytes")
+                w.sql.execSQL(
+                    "INSERT INTO note_assets VALUES('asset','note',?,'legacy.png','image/png',4,'legacy.png',0,0,0,0)",
+                    arrayOf("a".repeat(64))
+                )
+            }
+            w.drain()
+            val entity = w.identity.entity("note", "note")
+            val remote = w.projection.cloudRows(setOf(entity)).single().getJSONObject("row")
+            w.actions().use { actions ->
+                val before = w.publishCalls
+                assertTrue(scenario, actions.choose(actions.preview(), "local").getBoolean("localCommitted"))
+                assertEquals(before + 1, w.publishCalls)
+                assertNull(actions.pendingChoice())
+            }
+            assertEquals(remote.toString(), w.projection.cloudRows(setOf(entity)).single().getJSONObject("row").toString())
+            assertTrue(entity in w.projection.heldOriginals())
+            assertEquals(markdown, w.text())
+            if (scenario == "digest-mismatch") assertEquals("different bytes", path.readText())
+        }
+    }
+    @Test
+    fun keepLocalRollsBackAttachmentRegistrationIfAccountChangesDuringStaging() {
+        var current = true
+        SyncV2Lifetime { current }.use { lifetime ->
+            SyncV2P5Fixture(lifetime).use { w ->
+                w.pending()
+                File(w.root, "notes/assets/legacy.png").apply {
+                    parentFile!!.mkdirs()
+                    writeText("fixture attachment")
+                }
+                w.edit("![fixture](assets/legacy.png)")
+                w.actions(fault = { if (it == "before-action-stage") current = false }).use { actions ->
+                    code("authentication_required") { actions.choose(actions.preview(), "local") }
+                }
+                assertEquals(0, w.publishCalls)
+                for (table in listOf("note_assets", "syncv2_p5_objects", "syncv2_p5_rows")) {
+                    assertEquals(0, w.sql.query("SELECT COUNT(*) FROM $table").use { it.moveToFirst(); it.getInt(0) })
+                }
+                current = true
+                assertFalse(w.projection.state().body.isNull("pendingChoice"))
+                w.actions().use { actions ->
+                    assertTrue(actions.choose(actions.preview(), "local").getBoolean("localCommitted"))
+                }
+            }
+        }
+    }
     @Test fun originalArticleBodyIsEncryptedPinnedAndReadableAfterSourceRowIsDiscarded():Unit=SyncV2P5Fixture().use{w->
         w.pending();addArticle(w);val a=w.actions();a.choose(a.preview(),"cloud")
         assertEquals(0,w.sql.query("SELECT COUNT(*) FROM phone_articles").use{it.moveToFirst();it.getInt(0)})
@@ -54,6 +167,93 @@ class SyncV2P5RecoveryTest {
         val sync=SyncV2CloudSync(w.f.client(),w.identity,w.projection,{it=="synthetic-phone"},{w.key},now={w.f.now});sync.readCurrent();sync.publishIndex(w.f.signer,w.key,1);sync.readCurrent()
         val current=w.projection.cloudRows().single{it.getJSONObject("row").getString("entityKey")==row.getString("entityKey")}.getJSONObject("row")
         assertEquals(recipeOid,current.getString("recipeOid"));assertEquals(row.getString("bodyRevision"),current.getString("bodyRevision"))
+        // Roll back to a generation with the same uploaded body, after editing local reading
+        // state on a metadata-only copy. The choice must retain the authenticated recipe.
+        w.target = w.current.getString("commitOid")
+        w.sql.execSQL("UPDATE phone_articles SET contentText='', isRead=1, readingProgress=0.5 WHERE articleId='local-article'")
+        w.drain()
+        w.rollbackRemote()
+        a.refresh()
+        w.drain()
+        val preview = a.pendingChoice()!!.preview
+        assertTrue(a.choose(preview, "local").getBoolean("localCommitted"))
+        val selected = w.projection.cloudRows().single {
+            it.getJSONObject("row").getString("entityKey") == row.getString("entityKey")
+        }
+        assertEquals(recipeOid, selected.getJSONObject("row").getString("recipeOid"))
+        assertEquals(row.getString("bodyRevision"), selected.getJSONObject("row").getString("bodyRevision"))
+        assertTrue(selected.getJSONObject("state").getJSONObject("payload").getBoolean("isRead"))
+
+        // A recipe for the old content hash cannot authorize keeping a different local body.
+        w.sql.execSQL("UPDATE phone_articles SET contentHash='changed-hash' WHERE articleId='local-article'")
+        w.edit("another local edit")
+        w.rollbackRemote()
+        a.refresh()
+        w.drain()
+        assertTrue(a.choose(a.pendingChoice()!!.preview, "local").getBoolean("localCommitted"))
+        assertEquals(recipeOid, w.projection.cloudRows(setOf(row.getString("entityKey"))).single()
+            .getJSONObject("row").getString("recipeOid"))
+        assertEquals(setOf(row.getString("entityKey")), w.projection.heldOriginals())
+        w.sql.query("SELECT contentHash FROM phone_articles WHERE articleId='local-article'").use {
+            assertTrue(it.moveToFirst())
+            assertEquals("changed-hash", it.getString(0))
+        }
+    }
+    @Test
+    fun keepLocalCarriesCloudPromiseVerbatimAndHoldsArticleWithoutLocalBody() = SyncV2P5Fixture().use { w ->
+        w.pending()
+        addArticle(w)
+        val actions = w.actions()
+        actions.choose(actions.preview(), "local")
+        w.drain()
+        val entity = w.identity.entity("article", "local-article")
+        val row = w.projection.cloudRows().single {
+            it.getJSONObject("row").getString("entityKey") == entity
+        }.getJSONObject("row")
+        assertTrue(row.isNull("recipeOid"))
+        assertFalse(row.isNull("promiseId"))
+
+        w.target = w.current.getString("commitOid")
+        w.sql.execSQL("UPDATE phone_articles SET contentText='', isRead=1 WHERE articleId='local-article'")
+        w.drain()
+        w.rollbackRemote()
+        actions.refresh()
+        w.drain()
+        val before = w.publishCalls
+        assertTrue(actions.choose(actions.pendingChoice()!!.preview, "local").getBoolean("localCommitted"))
+        assertEquals(before + 1, w.publishCalls)
+        assertNull(actions.pendingChoice())
+        assertEquals(row.toString(), w.projection.cloudRows(setOf(entity)).single().getJSONObject("row").toString())
+        assertEquals(setOf(entity), w.projection.heldOriginals())
+        val warnings = ShadowLog.getLogsForTag(SyncV2ChoiceDiagnostics.TAG)
+        assertTrue(warnings.any {
+            it.type == android.util.Log.WARN && it.throwable == null &&
+                it.msg == "stage=preview.contentReady code=closure_incomplete kind=article " +
+                "reason=article_body_empty entityKeyPrefix=${entity.take(8)} count=1 httpStatus=- failure=protocol_error"
+        })
+    }
+    @Test
+    fun choiceDiagnosticsRedactUnexpectedCodesAndRawFields() {
+        val sensitive = "private_token"
+        val error = SyncV2CloudError(sensitive, details = JSONObject()
+            .put("missing", JSONArray().put("https://example.invalid/$sensitive")))
+        val meta = JSONObject().put("kind", sensitive).put("entityKey", sensitive)
+        SyncV2ChoiceDiagnostics.warn("ChoiceDialog.choose", error, meta)
+        val warning = ShadowLog.getLogsForTag(SyncV2ChoiceDiagnostics.TAG).last()
+        assertEquals(android.util.Log.WARN, warning.type)
+        assertNull(warning.throwable)
+        assertEquals("stage=ChoiceDialog.choose code=other kind=unknown reason=operation_failed " +
+            "entityKeyPrefix=- count=1 httpStatus=- failure=cloud_error", warning.msg)
+    }
+
+    @Test fun uploadDiagnosticsReportOnlyHttpStatusAndFixedFailureType() {
+        SyncV2ChoiceDiagnostics.warn("resume.upload", SyncV2CloudError("temporarily_unavailable",
+            details = JSONObject().put("url", "https://example.invalid/private"), httpStatus = 503))
+        SyncV2ChoiceDiagnostics.warn("resume.upload", java.net.SocketTimeoutException("private_host"))
+        val logs = ShadowLog.getLogsForTag(SyncV2ChoiceDiagnostics.TAG).takeLast(2)
+        assertTrue(logs[0].msg.endsWith("httpStatus=503 failure=cloud_error"))
+        assertTrue(logs[1].msg.endsWith("httpStatus=- failure=socket_timeout"))
+        assertTrue(logs.all { it.throwable == null && !it.msg.contains("private") })
     }
     @Test fun laterRollbackCannotSilentlyDiscardAJustPublishedPromiseBody():Unit=SyncV2P5Fixture().use{w->
         w.pending();addArticle(w);val a=w.actions();a.choose(a.preview(),"local");w.drain()

@@ -123,6 +123,8 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.input.pointer.pointerInput
@@ -131,6 +133,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -323,6 +326,12 @@ internal fun ReaderSettingsHost(
         repository.setSystemDark(isSystemDark)
     }
     val scope = rememberCoroutineScope()
+    var accountSyncFailure by remember { mutableStateOf<Throwable?>(null) }
+    if (accountSyncFailure is com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneLoginRequired) {
+        PhoneSyncLoginDialog(onDismiss = { accountSyncFailure = null }, onLogin = { openPhoneSyncReauthentication(context) { accountSyncFailure = null } })
+    } else if (accountSyncFailure is com.lightningstudio.watchrss.phone.account.PhoneDeviceVerificationRequired) {
+        PhoneDeviceVerificationPrompt(onDismiss = { accountSyncFailure = null })
+    }
     val backgroundImportPreferences = remember {
         context.getSharedPreferences(BACKGROUND_IMPORT_PREFERENCES, Context.MODE_PRIVATE)
     }
@@ -443,6 +452,7 @@ internal fun ReaderSettingsHost(
         scope.launch {
             message = "正在探测手表…"
             message = runCatching {
+                container.bluetoothSyncManager.requirePhoneLogin()
                 val targets = container.bluetoothSyncManager.probeLibrarySyncTargets()
                 val devices = targets.devices
                 require(devices.isNotEmpty()) { "未找到可同步的手表" }
@@ -461,7 +471,7 @@ internal fun ReaderSettingsHost(
                     lease?.close()
                 }
                 "预设、整个字体库和引用背景已同步"
-            }.getOrElse { it.message ?: "同步失败" }
+            }.getOrElse { accountSyncFailure = it; it.message ?: "同步失败" }
         }
     }
 
@@ -494,6 +504,7 @@ internal fun ReaderSettingsHost(
         watchPreviewStopRequested.set(false)
         watchPreviewStartJob = scope.launch {
             runCatching {
+                container.bluetoothSyncManager.requirePhoneLogin()
                 val targets = container.bluetoothSyncManager.probeLibrarySyncTargets()
                 val devices = targets.devices
                 require(devices.isNotEmpty()) { "未找到可预览的手表" }
@@ -538,7 +549,8 @@ internal fun ReaderSettingsHost(
                         }.onFailure {
                             if (it is kotlinx.coroutines.CancellationException) throw it
                             if (watchPreviewUpdates !== updates) return@preview
-                            if (it is WatchBackgroundPreparationException) {
+                            if (it is WatchBackgroundPreparationException || com.lightningstudio.watchrss.phone.connection.bluetooth.isTerminalAccountSyncFailure(it)) {
+                                accountSyncFailure = it
                                 if (!firstConnection.isCompleted) firstConnection.completeExceptionally(it)
                                 watchPreviewStatus = it.message ?: "背景预处理失败"
                                 watchPreviewEnabled = false
@@ -570,6 +582,7 @@ internal fun ReaderSettingsHost(
                 watchPreviewStatus = "正在“${deviceName.ifBlank { device.name }}”上预览"
             }.onFailure {
                 if (it is kotlinx.coroutines.CancellationException) throw it
+                accountSyncFailure = it
                 // Do not cancel this start job while reporting its own failure.
                 watchPreviewStartJob = null
                 stopWatchPreview(showStatus = false)
@@ -578,27 +591,46 @@ internal fun ReaderSettingsHost(
             watchPreviewStarting = false
         }
     }
+    fun missingBluetoothPermissions(): Array<String> = if (
+        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+    ) {
+        listOf(
+            android.Manifest.permission.BLUETOOTH_CONNECT,
+            android.Manifest.permission.BLUETOOTH_ADVERTISE
+        ).filter { permission ->
+            ContextCompat.checkSelfPermission(context, permission) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        }.toTypedArray()
+    } else {
+        emptyArray()
+    }
+    fun hasRequiredBluetoothPermissions(): Boolean = missingBluetoothPermissions().isEmpty()
     val bluetoothPermissionLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-            if (syncAfterPermission && result.values.all { it }) syncNow()
-            if (previewAfterPermission && result.values.all { it }) startWatchPreview()
+            val shouldSync = syncAfterPermission
+            val shouldPreview = previewAfterPermission
             syncAfterPermission = false
             previewAfterPermission = false
+            if (hasRequiredBluetoothPermissions()) {
+                if (shouldSync) syncNow()
+                if (shouldPreview) startWatchPreview()
+            } else if (shouldSync || shouldPreview) showBluetoothPermissionDenied(context)
         }
+    fun missingWatchPermissions(): Array<String> =
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S)
+            arrayOf(android.Manifest.permission.BLUETOOTH_CONNECT, android.Manifest.permission.BLUETOOTH_SCAN).filter {
+                ContextCompat.checkSelfPermission(context, it) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            }.toTypedArray()
+        else emptyArray()
+
     fun requestSync() {
-        val missing = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
-            ContextCompat.checkSelfPermission(
-                context,
-                android.Manifest.permission.BLUETOOTH_CONNECT
-            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            arrayOf(android.Manifest.permission.BLUETOOTH_CONNECT)
-        } else {
-            emptyArray()
-        }
+        val missing = missingWatchPermissions()
         if (missing.isEmpty()) syncNow() else {
             syncAfterPermission = true
-            bluetoothPermissionLauncher.launch(missing)
+            explainBluetoothPermissions(
+                context, missing,
+                onRequest = { bluetoothPermissionLauncher.launch(missing) },
+                onCancel = { syncAfterPermission = false; previewAfterPermission = false }
+            )
         }
     }
 
@@ -607,19 +639,14 @@ internal fun ReaderSettingsHost(
             stopWatchPreview()
             return
         }
-        val missing = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
-            ContextCompat.checkSelfPermission(
-                context,
-                android.Manifest.permission.BLUETOOTH_CONNECT
-            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            arrayOf(android.Manifest.permission.BLUETOOTH_CONNECT)
-        } else {
-            emptyArray()
-        }
+        val missing = missingWatchPermissions()
         if (missing.isEmpty()) startWatchPreview() else {
             previewAfterPermission = true
-            bluetoothPermissionLauncher.launch(missing)
+            explainBluetoothPermissions(
+                context, missing,
+                onRequest = { bluetoothPermissionLauncher.launch(missing) },
+                onCancel = { syncAfterPermission = false; previewAfterPermission = false }
+            )
         }
     }
 
@@ -1131,7 +1158,8 @@ internal fun ReaderSettingsHost(
                                 SettingsPage.APP -> "应用功能"
                                 SettingsPage.BACKGROUND_IMPORT -> "背景导入设置"
                                 SettingsPage.STORAGE -> "存储空间"
-                            }
+                            },
+                            modifier = Modifier.semantics { heading() }
                         )
                     },
                     navigationIcon = {
@@ -1357,7 +1385,11 @@ internal fun ReaderSettingsHost(
                         storageBusy = true
                         scope.launch {
                             runCatching {
-                                container.appStorageManager.clearCache()
+                                container.appStorageManager.clearCache {
+                                    if (container.accountRepository.hasUsableSession) {
+                                        container.cloudSyncService.cleanRetiredLegacyCache()
+                                    } else 0L
+                                }
                             }.onSuccess { cleared ->
                                 storageStats = container.appStorageManager.calculate()
                                 message = if (cleared > 0L) {
@@ -1367,6 +1399,24 @@ internal fun ReaderSettingsHost(
                                 }
                             }.onFailure {
                                 message = it.message ?: "缓存清理失败"
+                            }
+                            storageBusy = false
+                        }
+                    },
+                    onCompactDatabase = {
+                        storageBusy = true
+                        scope.launch {
+                            runCatching {
+                                container.compactStorageDatabase()
+                            }.onSuccess { cleared ->
+                                storageStats = container.appStorageManager.calculate()
+                                message = if (cleared > 0L) {
+                                    "已整理数据库，释放 ${formatBytes(cleared)}"
+                                } else {
+                                    "数据库已处于紧凑状态"
+                                }
+                            }.onFailure {
+                                message = it.message ?: "数据库整理失败"
                             }
                             storageBusy = false
                         }
@@ -2597,12 +2647,14 @@ private fun PresetEditor(
                 trailingContent = {
                     Switch(
                         checked = watchPreviewEnabled || watchPreviewStarting,
-                        onCheckedChange = onWatchPreviewChanged
+                        onCheckedChange = null
                     )
                 },
-                modifier = Modifier.clickable {
-                    onWatchPreviewChanged(!(watchPreviewEnabled || watchPreviewStarting))
-                }
+                modifier = Modifier.toggleable(
+                    value = watchPreviewEnabled || watchPreviewStarting,
+                    role = Role.Switch,
+                    onValueChange = onWatchPreviewChanged
+                )
             )
         }
         SectionTitle("正文")
@@ -2887,7 +2939,12 @@ private fun CategoryTypographyEntry(
                     )
                 }
             },
-            modifier = Modifier.clickable(enabled = enabled, onClick = onOpen)
+            modifier = Modifier.clickable(
+                enabled = enabled,
+                onClickLabel = "调整分类字体",
+                role = Role.Button,
+                onClick = onOpen
+            )
         )
     }
 }
@@ -3554,7 +3611,11 @@ private fun FontImportSourceDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
-                        .clickable(onClick = onSystemFont)
+                        .clickable(
+                            onClickLabel = "选择系统字体",
+                            role = Role.Button,
+                            onClick = onSystemFont
+                        )
                 )
                 ListItem(
                     headlineContent = { Text("自定义文件") },
@@ -3568,7 +3629,11 @@ private fun FontImportSourceDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
-                        .clickable(onClick = onCustomFile)
+                        .clickable(
+                            onClickLabel = "从文件导入字体",
+                            role = Role.Button,
+                            onClick = onCustomFile
+                        )
                 )
             }
         },
@@ -3627,7 +3692,11 @@ private fun FontAssetCard(
     ElevatedCard(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onDetails)
+            .clickable(
+                onClickLabel = "查看 ${font.displayName} 字体详情",
+                role = Role.Button,
+                onClick = onDetails
+            )
     ) {
         ListItem(
             headlineContent = {
@@ -3781,7 +3850,17 @@ private fun BackgroundAssetThumbnail(
         modifier = Modifier
             .fillMaxWidth()
             .aspectRatio(1f)
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(
+                        onClickLabel = "编辑视频背景",
+                        role = Role.Button,
+                        onClick = onClick
+                    )
+                } else {
+                    Modifier
+                }
+            ),
         shape = RoundedCornerShape(8.dp)
     ) {
         Box(
@@ -4056,6 +4135,7 @@ private fun StorageSettings(
     modifier: Modifier,
     onRefresh: () -> Unit,
     onClearCache: () -> Unit,
+    onCompactDatabase: () -> Unit,
     onClearWatchCopies: () -> Unit
 ) {
     SettingsColumn(modifier) {
@@ -4072,7 +4152,7 @@ private fun StorageSettings(
                     Text("已使用", style = MaterialTheme.typography.titleMedium)
                     Text(formatBytes(stats.totalBytes), style = MaterialTheme.typography.headlineMedium)
                     Text(
-                        "达到 900 MB 后，首页会提醒清理。原始照片和视频不会因清理缓存而删除。",
+                        "总占用达到 900 MB 且可清理空间达到 100 MB 时，首页会提醒清理。原始照片和视频不会因清理缓存而删除。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -4083,12 +4163,25 @@ private fun StorageSettings(
             StorageBreakdownRow("字体", stats.fontBytes)
             StorageBreakdownRow("缓存", stats.cacheBytes)
             StorageBreakdownRow("数据库", stats.databaseBytes)
-            StorageBreakdownRow("文章、备忘录和其他数据", stats.otherBytes)
+            StorageBreakdownRow("书籍文件", stats.importedBooksBytes)
+            StorageBreakdownRow("文章正文文件", stats.articleTextBytes)
+            StorageBreakdownRow("同步缓存与快照", stats.syncCacheBytes)
+            StorageBreakdownRow("备忘录和其他数据", stats.otherBytes)
             Button(
                 onClick = onClearCache,
-                enabled = !busy && stats.cacheBytes > 0L,
+                enabled = !busy && (stats.cacheBytes > 0L || stats.syncCacheBytes > 0L),
                 modifier = Modifier.fillMaxWidth()
             ) { Text("清理缓存") }
+            OutlinedButton(
+                onClick = onCompactDatabase,
+                enabled = !busy && stats.databaseBytes > 0L,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("整理数据库空间") }
+            Text(
+                "RSS 文章默认保留最近 200 MB，超出后自动清理较早缓存；收藏、稍后阅读、书籍、备忘录与独立导入文章不受影响。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             OutlinedButton(
                 onClick = onClearWatchCopies,
                 enabled = !busy && stats.watchBackgroundBytes > 0L,
@@ -4318,6 +4411,8 @@ private fun AppFeatureSettings(
             context.startActivity(DataManagementActivity.createIntent(context))
         }
         if (BuildConfig.DEBUG) {
+            SectionTitle("开发者设置")
+            com.lightningstudio.watchrss.phone.rollout.B2RolloutSettings(container)
             SettingsEntry("新手引导", "重新查看首次使用引导", Icons.Default.Edit) {
                 context.startActivity(PhoneOobeActivity.createIntent(context, replayFromStart = true))
             }
@@ -4326,7 +4421,7 @@ private fun AppFeatureSettings(
             }
             SettingsEntry("重置新手提示", "清除所有提示的显示与关闭记录", Icons.Default.Sync) {
                 container.tipManager.resetTips()
-                Toast.makeText(context, "新手提示已重置", Toast.LENGTH_SHORT).show()
+                LatestToast.show(context, "新手提示已重置")
             }
         }
         SettingsEntry("备案信息", "在关于页面查看", Icons.Default.Settings) {
@@ -4663,7 +4758,11 @@ private fun ResourceDropdownRow(
             Box(Modifier.weight(1f)) {
                 OutlinedButton(
                     onClick = { expanded = true },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics {
+                            contentDescription = "$label：$selectedName，点按选择"
+                        }
                 ) {
                     Text(
                         selectedName,
@@ -4686,7 +4785,12 @@ private fun ResourceDropdownRow(
                     }
                 }
             }
-            OutlinedButton(onClick = onImport) {
+            OutlinedButton(
+                onClick = onImport,
+                modifier = Modifier.semantics {
+                    contentDescription = importLabel
+                }
+            ) {
                 Icon(Icons.Default.Add, contentDescription = null)
                 Text(" $importLabel")
             }
@@ -4727,7 +4831,7 @@ private fun ColorField(label: String, color: Long, onColor: (Long) -> Unit) {
             Box(
                 Modifier
                     .padding(end = 10.dp)
-                    .height(40.dp)
+                    .height(48.dp)
                     .weight(0.2f)
                     .background(Color(color), RoundedCornerShape(8.dp))
                     .border(
@@ -4737,7 +4841,7 @@ private fun ColorField(label: String, color: Long, onColor: (Long) -> Unit) {
                     )
                     .clip(RoundedCornerShape(8.dp))
                     .semantics { contentDescription = "打开${label}调色盘" }
-                    .clickable {
+                    .clickable(role = Role.Button, onClickLabel = "打开${label}调色盘") {
                         if (pickerOpen) {
                             pickerOpen = false
                         } else {

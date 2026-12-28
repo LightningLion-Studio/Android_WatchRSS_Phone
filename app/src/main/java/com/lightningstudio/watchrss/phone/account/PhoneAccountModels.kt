@@ -7,11 +7,17 @@ data class PhoneAccountSession(
     val refreshToken: String,
     val expiresAtMillis: Long,
     val activationProof: String = "",
-    val updatedAtMillis: Long = System.currentTimeMillis()
+    val updatedAtMillis: Long = System.currentTimeMillis(),
+    val authenticationPaused: Boolean = false
 ) {
+    val isUsableForAuthentication: Boolean get() = !authenticationPaused && !isExpired
+
     val isExpired: Boolean
         get() = expiresAtMillis > 0L && expiresAtMillis <= System.currentTimeMillis()
 }
+
+internal fun PhoneAccountSession?.hasSameSessionCredentials(other: PhoneAccountSession?) =
+    this?.userId == other?.userId && this?.accessToken == other?.accessToken
 
 data class WatchEntitlementSnapshot(
     val plan: String = "free",

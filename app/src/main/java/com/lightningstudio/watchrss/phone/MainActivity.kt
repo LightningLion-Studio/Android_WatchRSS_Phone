@@ -40,6 +40,7 @@ import com.lightningstudio.watchrss.phone.account.RemoteEnvironment
 import com.lightningstudio.watchrss.phone.account.RemoteEnvironmentStore
 import com.lightningstudio.watchrss.phone.onboarding.OnboardingProfileBuilder
 import com.lightningstudio.watchrss.phone.onboarding.OnboardingProfileStore
+import com.lightningstudio.watchrss.phone.pairing.WatchPairingDeepLink
 import com.lightningstudio.watchrss.phone.privacy.PhonePrivacyConsentStore
 import com.lightningstudio.watchrss.phone.ui.theme.WatchRssPhoneTheme
 import kotlinx.coroutines.Job
@@ -80,7 +81,7 @@ class MainActivity : ComponentActivity() {
                 val state by coordinator.state.collectAsState()
                 val onboardingComplete = oobeComplete.value
                 LaunchedEffect(state, onboardingComplete) {
-                    if (onboardingComplete && state is AppAccessState.Authorized) {
+                    if (onboardingComplete && state is AppAccessState.Authorized && coordinator.isAuthorized) {
                         enterApplication()
                     }
                 }
@@ -102,6 +103,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         if (!(intent.data?.scheme == "watchrss" && intent.data?.host == "payment-return")) {
             pendingInbound = Intent(intent)
         }
@@ -140,6 +142,17 @@ class MainActivity : ComponentActivity() {
 
     private fun enterApplication() {
         val inbound = pendingInbound
+        val pairingDeepLink = WatchPairingDeepLink.extractRawUri(inbound)
+        if (pairingDeepLink != null) {
+            pendingInbound = null
+            startActivity(
+                WatchPairingActivity.createDeepLinkIntent(this, pairingDeepLink)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            )
+            finish()
+            overridePendingTransition(0, 0)
+            return
+        }
         val target = Intent(this, HomeActivity::class.java).apply {
             if (inbound != null) {
                 action = inbound.action
@@ -229,7 +242,7 @@ class MainActivity : ComponentActivity() {
                     PaidAccessTransparencyCard(
                         product = state.order.product,
                         modifier = Modifier.padding(top = 8.dp),
-                        compact = true
+                        compact = false
                     )
                     GateMessage(
                         title = "等待支付确认",
@@ -249,14 +262,18 @@ class MainActivity : ComponentActivity() {
                 }
                 is AppAccessState.Revoked -> GateMessage("本手机授权已撤销", state.summary.revokeReason ?: "设备名额已被较新的登录占用") { reauthenticate() }
                 is AppAccessState.ReauthenticationRequired -> GateMessage("请重新验证账号", "验证后本手机将成为最新授权设备") { reauthenticate() }
-                is AppAccessState.ValidationError -> GateMessage("授权校验失败", state.message) { lifecycleScope.launch { coordinator.reconcile() } }
+                is AppAccessState.ValidationError -> ValidationActions(state.message)
                 is AppAccessState.Authorized -> {
-                    PaidAccessActivatedCard(capacity = state.summary.capacity)
-                    Text(
-                        if (state.offline) "正在使用离线授权…" else "授权有效",
-                        modifier = Modifier.padding(top = 10.dp),
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    if (coordinator.isAuthorized) {
+                        PaidAccessActivatedCard(capacity = state.summary.capacity)
+                        Text(
+                            if (state.offline) "正在使用离线授权…" else "授权有效",
+                            modifier = Modifier.padding(top = 10.dp),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    } else {
+                        ValidationActions("需要联网完成账号验证")
+                    }
                 }
             }
             val remoteEnvironment = RemoteEnvironmentStore(this@MainActivity).active()
@@ -342,6 +359,16 @@ class MainActivity : ComponentActivity() {
         Button(onClick = action) { Text(actionLabel) }
     }
 
+    @androidx.compose.runtime.Composable
+    private fun ValidationActions(message: String) {
+        GateMessage("授权校验失败", message, actionLabel = "重试") {
+            lifecycleScope.launch { coordinator.reconcile() }
+        }
+        OutlinedButton(onClick = ::reauthenticate, modifier = Modifier.padding(top = 12.dp)) {
+            Text("重新登录")
+        }
+    }
+
     private fun openAccount() = startActivity(AccountActivity.createIntent(this, finishAfterLogin = true))
     private fun reauthenticate() {
         lifecycleScope.launch {
@@ -363,11 +390,11 @@ class MainActivity : ComponentActivity() {
                     startPaymentPolling()
                 }
                 .onFailure {
-                    Toast.makeText(
+                    LatestToast.show(
                         this@MainActivity,
                         it.message ?: "订单创建失败",
-                        Toast.LENGTH_LONG
-                    ).show()
+                        android.widget.Toast.LENGTH_LONG
+                    )
                 }
         }
     }

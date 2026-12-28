@@ -9,7 +9,7 @@ internal object SyncV2Schema {
     val domains = listOf(
         Domain("phone_articles", "article", "articleId"), Domain("phone_rss_sources", "source", "url"),
         Domain("imported_books", "book", "bookId"), Domain("imported_book_reading", "book-reading", "bookId || ':' || chapterIndex"),
-        Domain("notes", "note", "noteId"), Domain("note_folders", "folder", "folderId"), Domain("note_assets", "asset", "assetId")
+        Domain("notes", "note", "noteId"), Domain("note_folders", "folder", "folderId"), Domain("note_assets", "asset", "storageKey")
     )
     /** Remove the old P1 business triggers even when the projection gate is closed. */
     fun beforeBusinessOpen(db:SupportSQLiteDatabase) {
@@ -26,7 +26,11 @@ internal object SyncV2Schema {
         try {
             beforeBusinessOpen(db)
             if(BuildConfig.SYNC_OBJECTS_V2_LOCAL_PROJECTION)install(db)
-            else if(hasColumn(db,"syncv2_control","enabled"))db.execSQL("UPDATE syncv2_control SET enabled=0 WHERE enabled!=0")
+            else {
+                SyncV2RejectedChoiceObjects.purge(db)
+                SyncV2UnconfirmedWrite.recoverExisting(db)
+                if(hasColumn(db,"syncv2_control","enabled"))db.execSQL("UPDATE syncv2_control SET enabled=0 WHERE enabled!=0")
+            }
         } catch(_:Exception) {
             // Isolate projection setup/closing faults from the original Room business open.
             runCatching {db.execSQL("UPDATE syncv2_control SET enabled=0,failure_code='projection_setup_failed' WHERE id=1")}
@@ -46,18 +50,26 @@ internal object SyncV2Schema {
                 "CREATE TABLE IF NOT EXISTS syncv2_p5_channels(scope TEXT NOT NULL,side TEXT NOT NULL,entity_key TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,side,entity_key))",
                 "CREATE TABLE IF NOT EXISTS syncv2_p5_ref_index(scope TEXT NOT NULL,parent_oid TEXT NOT NULL,refs_oid TEXT NOT NULL,body BLOB,PRIMARY KEY(scope,parent_oid))",
                 "CREATE TABLE IF NOT EXISTS syncv2_p5_detached(scope TEXT NOT NULL,action_id TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,action_id))",
+                SyncV2RejectedChoiceObjects.schema,
+                SyncV2RejectedChoiceObjects.expiryIndex,
                 "CREATE TABLE IF NOT EXISTS syncv2_p5_objects(scope TEXT NOT NULL,action_id TEXT NOT NULL,oid TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,action_id,oid))",
                 "CREATE TABLE IF NOT EXISTS syncv2_p5_rows(scope TEXT NOT NULL,action_id TEXT NOT NULL,entity_key TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,action_id,entity_key))",
                 "CREATE TABLE IF NOT EXISTS syncv2_recovery_chunks(scope TEXT NOT NULL,copy_id TEXT NOT NULL,kind TEXT NOT NULL,ordinal INTEGER NOT NULL,bytes BLOB NOT NULL,PRIMARY KEY(scope,copy_id,kind,ordinal))",
                 "CREATE TABLE IF NOT EXISTS syncv2_recovery_copies(scope TEXT NOT NULL,copy_id TEXT NOT NULL,body BLOB NOT NULL,pin BLOB NOT NULL,PRIMARY KEY(scope,copy_id))",
                 "CREATE TABLE IF NOT EXISTS syncv2_recovery_objects(scope TEXT NOT NULL,oid TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,oid))",
                 "CREATE TABLE IF NOT EXISTS syncv2_p5_bindings(scope TEXT NOT NULL,entity_key TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,entity_key))",
+                "CREATE TABLE IF NOT EXISTS syncv2_wire_dirty(scope TEXT NOT NULL,entity_key TEXT NOT NULL,PRIMARY KEY(scope,entity_key))",
+                "CREATE TABLE IF NOT EXISTS syncv2_body_watermark(scope TEXT PRIMARY KEY NOT NULL,body BLOB NOT NULL)",
                 "CREATE TABLE IF NOT EXISTS syncv2_cloud_rows(scope TEXT NOT NULL,entity_key TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,entity_key))",
                 "CREATE TABLE IF NOT EXISTS syncv2_note_forks(scope TEXT NOT NULL,entity_key TEXT NOT NULL,fork_logical_id TEXT NOT NULL,PRIMARY KEY(scope,entity_key))",
                 "CREATE TABLE IF NOT EXISTS syncv2_note_bindings(scope TEXT NOT NULL,entity_key TEXT NOT NULL,note_revision TEXT,deleted INTEGER NOT NULL DEFAULT 0,invalidated INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(scope,entity_key))",
                 "CREATE TABLE IF NOT EXISTS syncv2_cloud_objects(scope TEXT NOT NULL,oid TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,oid))",
+                "CREATE TABLE IF NOT EXISTS syncv2_verify_cache(scope TEXT NOT NULL,key TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,key))",
                 "CREATE TABLE IF NOT EXISTS syncv2_wire_candidates(scope TEXT NOT NULL,entity_key TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,entity_key))",
                 "CREATE TABLE IF NOT EXISTS syncv2_control(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL,library_id TEXT NOT NULL,active_scope TEXT,failure_code TEXT)",
+                "CREATE TABLE IF NOT EXISTS syncv2_reset_pending(scope TEXT NOT NULL,kind TEXT NOT NULL,logical_id TEXT NOT NULL,revision_hash TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,kind,logical_id,revision_hash))",
+                "CREATE TABLE IF NOT EXISTS syncv2_reset_dependency(scope TEXT NOT NULL,kind TEXT NOT NULL,logical_id TEXT NOT NULL,PRIMARY KEY(scope,kind,logical_id))",
+                "CREATE TABLE IF NOT EXISTS syncv2_reset_migration(scope TEXT PRIMARY KEY NOT NULL,business_stamp TEXT NOT NULL)",
                 "CREATE TABLE IF NOT EXISTS syncv2_state(scope TEXT PRIMARY KEY NOT NULL,state_version TEXT NOT NULL,local_revision TEXT NOT NULL,body BLOB NOT NULL,identity BLOB NOT NULL,descriptor_pin TEXT NOT NULL,account_id TEXT NOT NULL)",
                 "CREATE TABLE IF NOT EXISTS syncv2_identity_map(library_id TEXT NOT NULL,repo_id TEXT NOT NULL,kind TEXT NOT NULL,logical_id TEXT NOT NULL,entity_key TEXT NOT NULL,mapping_version INTEGER NOT NULL CHECK(mapping_version=2),PRIMARY KEY(library_id,repo_id,kind,logical_id),UNIQUE(library_id,repo_id,entity_key))",
                 "CREATE TABLE IF NOT EXISTS syncv2_outbox(seq INTEGER PRIMARY KEY AUTOINCREMENT,scope TEXT NOT NULL,revision TEXT NOT NULL,table_name TEXT NOT NULL,logical_id TEXT NOT NULL,operation TEXT NOT NULL,base_state BLOB NOT NULL)",
@@ -65,11 +77,13 @@ internal object SyncV2Schema {
                 "CREATE TABLE IF NOT EXISTS syncv2_candidates(scope TEXT NOT NULL,entity_key TEXT NOT NULL,kind TEXT NOT NULL,logical_id TEXT NOT NULL,revision TEXT NOT NULL,meta BLOB NOT NULL,state BLOB NOT NULL,source_hash TEXT NOT NULL,PRIMARY KEY(scope,entity_key))",
                 "CREATE TABLE IF NOT EXISTS syncv2_tree_nodes(scope TEXT NOT NULL,prefix TEXT NOT NULL,body TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(scope,prefix))",
                 "CREATE TABLE IF NOT EXISTS syncv2_provenance(scope TEXT NOT NULL,entity_key TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,entity_key))",
+                "CREATE TABLE IF NOT EXISTS syncv2_book_provenance(scope TEXT NOT NULL,entity_key TEXT NOT NULL,source_hash TEXT NOT NULL,page INTEGER NOT NULL,body BLOB NOT NULL,retained INTEGER NOT NULL,PRIMARY KEY(scope,entity_key,source_hash,page))",
                 "CREATE TABLE IF NOT EXISTS syncv2_edit_base(scope TEXT NOT NULL,entity_key TEXT NOT NULL,account_base BLOB NOT NULL,meta BLOB NOT NULL,state BLOB NOT NULL,PRIMARY KEY(scope,entity_key))",
                 "CREATE TABLE IF NOT EXISTS syncv2_change_log(scope TEXT NOT NULL,revision TEXT NOT NULL,entity_key TEXT NOT NULL,PRIMARY KEY(scope,revision,entity_key))",
                 "CREATE TABLE IF NOT EXISTS syncv2_scan(scope TEXT NOT NULL,domain TEXT NOT NULL,binding TEXT NOT NULL,r0 TEXT NOT NULL,r1 TEXT,page_key TEXT NOT NULL,tail_seq INTEGER NOT NULL,complete INTEGER NOT NULL,PRIMARY KEY(scope,domain))",
                 "CREATE TABLE IF NOT EXISTS syncv2_legacy_inbox(scope TEXT NOT NULL,peer TEXT NOT NULL,version INTEGER NOT NULL,cursor TEXT NOT NULL,arrival INTEGER NOT NULL,body_hash TEXT NOT NULL,body BLOB NOT NULL,route TEXT NOT NULL,applied INTEGER NOT NULL,PRIMARY KEY(scope,peer,version,cursor),UNIQUE(scope,peer,version,arrival))"
             ).forEach(db::execSQL)
+            SyncV2RejectedChoiceObjects.purge(db)
             if(!hasColumn(db,"syncv2_p5_catalog","auth"))db.execSQL("ALTER TABLE syncv2_p5_catalog ADD COLUMN auth BLOB")
             if(!hasColumn(db,"syncv2_p5_ref_index","body"))db.execSQL("ALTER TABLE syncv2_p5_ref_index ADD COLUMN body BLOB")
             if(!hasColumn(db,"syncv2_p5_catalog","needs_choice")) {
@@ -84,6 +98,8 @@ internal object SyncV2Schema {
             if(!hasColumn(db,"syncv2_scan","business_stamp"))db.execSQL("ALTER TABLE syncv2_scan ADD COLUMN business_stamp TEXT NOT NULL DEFAULT ''")
             beforeBusinessOpen(db)
             SyncV2BusinessWitness.install(db)
+            SyncV2NoteAssetNames.install(db)
+            SyncV2UnconfirmedWrite.install(db)
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
     }

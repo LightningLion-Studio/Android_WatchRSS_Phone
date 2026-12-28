@@ -87,9 +87,11 @@ import com.lightningstudio.watchrss.phone.ui.PREDICTIVE_BACK_CANCEL_ANIMATION_MS
 import com.lightningstudio.watchrss.phone.ui.reader.ProvideReaderPreset
 import com.lightningstudio.watchrss.phone.ui.theme.WatchRssPhoneTheme
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineScope
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -98,6 +100,18 @@ private const val NOTE_PANE_TRANSITION_MS = 480
 private const val NOTE_SWITCH_FADE_MS = 220
 private const val NOTE_SWITCH_FADE_OUT_MS = 90
 private const val NEW_NOTE_CONTENT_KEY = "__new_note__"
+
+internal fun resolveEditorNote(
+    selected: NoteEntity?,
+    listPreviews: List<NoteEntity>
+): NoteEntity? {
+    val fullNote = selected ?: return null
+    val preview = listPreviews.firstOrNull { it.noteId == fullNote.noteId } ?: return fullNote
+    return fullNote.copy(
+        folderId = preview.folderId,
+        pinned = preview.pinned
+    )
+}
 
 class NotesActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -112,6 +126,7 @@ class NotesActivity : ComponentActivity() {
                         ::finish,
                         lifecycleScope,
                         container.cloudSyncService::syncNow,
+                        container::syncAfterNoteSave,
                         com.lightningstudio.watchrss.phone.cloud.rememberSyncV2UnopenableNoteIds(container.cloudSyncService)
                     )
                 }
@@ -128,6 +143,7 @@ private fun NotesScreen(
     onBack: () -> Unit,
     scope: CoroutineScope,
     syncCloud: suspend () -> Unit,
+    syncAfterNoteSave: suspend () -> Unit,
     unopenableNoteIds: Set<String> = emptySet()
 ) {
     // T-SYNCV2-UI §2.4: Sync v2 notes this phone cannot open are marked in the list
@@ -139,7 +155,7 @@ private fun NotesScreen(
     val conflicts by repository.observeConflicts().collectAsStateWithLifecycle(emptyList())
     var selected by remember { mutableStateOf<NoteEntity?>(null) }
     var creating by remember { mutableStateOf(false) }
-    var selectedConflict by remember { mutableStateOf<NoteConflictEntity?>(null) }
+    var selectedConflict by remember { mutableStateOf<com.lightningstudio.watchrss.phone.data.note.NoteConflictCapture?>(null) }
     var movingNote by remember { mutableStateOf<NoteEntity?>(null) }
     var deletingNote by remember { mutableStateOf<NoteEntity?>(null) }
     var editorFullscreen by remember { mutableStateOf(false) }
@@ -152,7 +168,18 @@ private fun NotesScreen(
     val transfer = remember(context, repository) { NoteImportExportService(context, repository) }
     val zipExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null) scope.launch {
-            context.contentResolver.openOutputStream(uri)?.use { it.write(transfer.exportZip()) }
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { output ->
+                        transfer.exportZipTo(output)
+                    } ?: error("无法写入 ZIP 文件")
+                }
+            }.onSuccess {
+                Toast.makeText(context, "已导出备忘录 ZIP", Toast.LENGTH_SHORT).show()
+            }.onFailure { throwable ->
+                if (throwable is CancellationException) throw throwable
+                Toast.makeText(context, "ZIP 导出失败：${throwable.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+            }
         }
     }
     val zipImport = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -165,9 +192,9 @@ private fun NotesScreen(
                 runCatching { syncCloud() }
                 count
             }.onSuccess { count ->
-                Toast.makeText(context, "已导入 $count 条备忘录", Toast.LENGTH_SHORT).show()
+                LatestToast.show(context, "已导入 $count 条备忘录")
             }.onFailure { throwable ->
-                Toast.makeText(context, "ZIP 导入失败：${throwable.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+                LatestToast.show(context, "ZIP 导入失败：${throwable.message ?: "未知错误"}", Toast.LENGTH_LONG)
             }
         }
     }
@@ -185,9 +212,9 @@ private fun NotesScreen(
                 runCatching { syncCloud() }
                 note
             }.onSuccess { note ->
-                Toast.makeText(context, "已导入备忘录：${note.title}", Toast.LENGTH_SHORT).show()
+                LatestToast.show(context, "已导入备忘录：${note.title}")
             }.onFailure { throwable ->
-                Toast.makeText(context, "Markdown 导入失败：${throwable.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+                LatestToast.show(context, "Markdown 导入失败：${throwable.message ?: "未知错误"}", Toast.LENGTH_LONG)
             }
         }
     }
@@ -200,9 +227,9 @@ private fun NotesScreen(
                 runCatching { syncCloud() }
                 count
             }.onSuccess { count ->
-                Toast.makeText(context, "已导入 $count 条备忘录", Toast.LENGTH_SHORT).show()
+                LatestToast.show(context, "已导入 $count 条备忘录")
             }.onFailure { throwable ->
-                Toast.makeText(context, "目录导入失败：${throwable.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+                LatestToast.show(context, "目录导入失败：${throwable.message ?: "未知错误"}", Toast.LENGTH_LONG)
             }
         }
     }
@@ -286,27 +313,28 @@ private fun NotesScreen(
             }
         }
 
-        val openNote: (NoteEntity) -> Unit = { note ->
-            if (editorOpen) {
-                selected = note
-                creating = false
-            } else {
-                fullscreenBackProgress = 0f
-                editorFullscreen = false
-                selected = note
-                creating = false
-                detailProgress = 0f
-                detailTransitioning = true
-                detailAnimationJob?.cancel()
-                detailAnimationJob = navigationScope.launch {
+        val openNote: (NoteEntity) -> Unit = { preview ->
+            detailAnimationJob?.cancel()
+            detailAnimationJob = navigationScope.launch {
+                val note = repository.note(preview.noteId) ?: return@launch
+                if (editorOpen) {
+                    selected = note
+                    creating = false
+                } else {
+                    fullscreenBackProgress = 0f
+                    editorFullscreen = false
+                    selected = note
+                    creating = false
+                    detailProgress = 0f
+                    detailTransitioning = true
                     animate(
                         initialValue = 0f,
                         targetValue = 1f,
                         animationSpec = tween(NOTE_PANE_TRANSITION_MS, easing = FastOutSlowInEasing)
                     ) { value, _ -> detailProgress = value }
                     detailTransitioning = false
-                    detailAnimationJob = null
                 }
+                detailAnimationJob = null
             }
         }
         val openNewNote: () -> Unit = {
@@ -349,7 +377,12 @@ private fun NotesScreen(
                 onMove = { movingNote = it },
                 onDelete = { deletingNote = it },
                 onNew = openNewNote,
-                onOpenConflict = { selectedConflict = conflicts.firstOrNull() },
+                onOpenConflict = {
+                    val conflict = conflicts.firstOrNull()
+                    if (conflict != null) scope.launch {
+                        selectedConflict = repository.captureConflict(conflict)
+                    }
+                },
                 onImportDirectory = { directoryImport.launch(null) },
                 onImportMarkdown = {
                     markdownImport.launch(arrayOf("text/markdown", "text/x-markdown", "text/plain", "application/octet-stream", "*/*"))
@@ -359,9 +392,9 @@ private fun NotesScreen(
             )
         }
         val editorPane: @Composable (Boolean) -> Unit = { fullscreenLayerActive ->
-            val contentKey = selected?.noteId ?: NEW_NOTE_CONTENT_KEY
             AnimatedContent(
-                targetState = contentKey,
+                targetState = selected,
+                contentKey = { it?.noteId ?: NEW_NOTE_CONTENT_KEY },
                 transitionSpec = {
                     fadeIn(
                         animationSpec = tween(
@@ -373,17 +406,13 @@ private fun NotesScreen(
                     )
                 },
                 label = "note-content-switch"
-            ) { renderedKey ->
-                val renderedNote = if (renderedKey == NEW_NOTE_CONTENT_KEY) {
-                    null
-                } else {
-                    notes.firstOrNull { it.noteId == renderedKey }
-                }
+            ) { renderedSelected ->
+                val renderedNote = resolveEditorNote(renderedSelected, notes)
                 NoteEditorPage(
                     note = renderedNote,
                     repository = repository,
                     scope = scope,
-                    syncCloud = syncCloud,
+                    syncCloud = syncAfterNoteSave,
                     showFullscreenControl = windowInfo.isMediumOrExpanded,
                     fullscreen = fullscreenLayerActive,
                     onToggleFullscreen = { editorFullscreen = !editorFullscreen },
@@ -419,14 +448,17 @@ private fun NotesScreen(
             editorPane(true)
         }
     }
-    selectedConflict?.let { conflict ->
+    selectedConflict?.let { capture ->
         NoteConflictDialog(
-            conflict = conflict,
+            conflict = capture.conflict,
+            currentMarkdown = capture.note.markdown,
             onResolve = { markdown ->
                 scope.launch {
-                    repository.resolveConflict(conflict, markdown)
-                    runCatching { syncCloud() }
-                    selectedConflict = null
+                    runCatching { repository.resolveConflict(capture, markdown) }
+                        .onSuccess { runCatching { syncCloud() }; selectedConflict = null }
+                        .onFailure {
+                            Toast.makeText(context, if (it.message == "notes_stale") "笔记已更新，请关闭冲突窗口后重新查看" else "解决冲突失败：${it.message}", Toast.LENGTH_LONG).show()
+                        }
                 }
             },
             onDismiss = { selectedConflict = null }
@@ -478,10 +510,11 @@ private fun Context.queryDisplayName(uri: android.net.Uri): String? = runCatchin
 @Composable
 private fun NoteConflictDialog(
     conflict: NoteConflictEntity,
+    currentMarkdown: String,
     onResolve: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var merged by remember(conflict.conflictId) { mutableStateOf(conflict.localMarkdown) }
+    var merged by remember(conflict.conflictId, currentMarkdown) { mutableStateOf(currentMarkdown) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("笔记同步冲突") },
@@ -490,7 +523,7 @@ private fun NoteConflictDialog(
                 Text("共同祖先", fontWeight = FontWeight.Bold)
                 Text(conflict.baseMarkdown.take(500), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("本地版本", fontWeight = FontWeight.Bold)
-                TextButton(onClick = { merged = conflict.localMarkdown }) { Text("使用本地版本") }
+                TextButton(onClick = { merged = currentMarkdown }) { Text("使用本地版本") }
                 Text("远端版本（${conflict.remoteDeviceId}）", fontWeight = FontWeight.Bold)
                 TextButton(onClick = { merged = conflict.remoteMarkdown }) { Text("使用远端版本") }
                 OutlinedTextField(merged, { merged = it }, label = { Text("合并后的 Markdown") }, modifier = Modifier.fillMaxWidth())

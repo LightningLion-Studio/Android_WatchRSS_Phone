@@ -1,6 +1,20 @@
 package com.lightningstudio.watchrss.phone.syncv2
 
+import com.lightningstudio.watchrss.phone.cloud.CLOUD_RESET_HEADER
+import com.lightningstudio.watchrss.phone.cloud.cloudResetSignal
 import com.lightningstudio.watchrss.phone.BuildConfig
+import com.lightningstudio.watchrss.phone.cloud.CloudHeadReply
+import com.lightningstudio.watchrss.phone.cloud.CloudHeadDeviceSessionRejected
+import com.lightningstudio.watchrss.phone.cloud.isRefreshableCloudDeviceSessionError
+import com.lightningstudio.watchrss.phone.network.CloudCallCancellation
+import com.lightningstudio.watchrss.phone.network.withWatchRssAppVersionHeader
+import com.lightningstudio.watchrss.phone.network.limitToDeadline
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -11,12 +25,15 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
-internal class SyncV2CloudError(val code: String, val retryable: Boolean = false, val retryAfterMillis: Long? = null, val details:JSONObject = JSONObject()) : IOException(code) {
+internal const val SYNC_V2_HAVE_WANT_MAX_OBJECTS = 512
+
+internal class SyncV2CloudError(val code: String, val retryable: Boolean = false, val retryAfterMillis: Long? = null, val details:JSONObject = JSONObject(), val httpStatus: Int? = null) : IOException(code) {
     val display: String get() = when(code) {
         "upgrade_required", "unsupported_feature" -> "云资料格式需要升级"
         "cloud_account_busy", "library_busy" -> "同步忙，请稍后重试"
         "service_key_changed" -> "云同步服务密钥变化，请更新应用"
         "budget_paused" -> "同步暂停，稍后继续"
+        "body_channel_write_disabled" -> "云端正文写入未开放，本机正文保留"
         else -> "同步暂未完成：$code"
     }
 }
@@ -29,7 +46,10 @@ internal class SyncV2CloudClient(
     private val http: OkHttpClient = OkHttpClient.Builder().retryOnConnectionFailure(false)
         .followRedirects(false).followSslRedirects(false).callTimeout(30, TimeUnit.SECONDS).build(),
     authenticatedBackend: HttpUrl? = null,
-    private val trustedTime:SyncV2TrustedTime?=null
+    private val trustedTime:SyncV2TrustedTime?=null,
+    private val onAuthenticationResponse:(String,Int,String)->Unit={_,_,_->},
+    private val cloudResetSupported: Boolean = false,
+    private val onCloudReset: (String, Boolean) -> Unit = { _, _ -> }
 ):AutoCloseable {
     @Volatile private var closed=false
     private val calls=java.util.concurrent.ConcurrentHashMap.newKeySet<okhttp3.Call>()
@@ -50,7 +70,9 @@ internal class SyncV2CloudClient(
         executionDeadline.set(if(previous==null)next else minOf(previous,next))
         try{return work()}finally{if(previous==null)executionDeadline.remove()else executionDeadline.set(previous)}
     }
-    private var capabilitiesChecked=false
+    internal fun bodyUploadContext() = executionDeadline.asContextElement() + roundCancellation.asContextElement()
+
+    @Volatile private var capabilitiesChecked=false
     private var contentWrite=false
     private val owner: List<String>
     init {
@@ -68,57 +90,163 @@ internal class SyncV2CloudClient(
     }
     val deviceId:String get()=active().deviceId
     val scope: JSONObject get() = JSONObject(active().scopeJson)
-    private fun url(path: String, query: Map<String,String> = emptyMap()): HttpUrl {
+    private fun url(path: String, query: Map<String,String> = emptyMap(), bodyChannel:Boolean=false, includeScope:Boolean=true): HttpUrl {
         if (!Regex("[a-zA-Z0-9/_.:-]+").matches(path) || path.contains("..")) SyncV2Codec.fail("invalid_schema")
-        val builder = base.newBuilder().encodedPath(base.encodedPath + path)
-        val s = JSONObject(owner[4]); for (k in listOf("repoId", "libraryEpoch", "contentGeneration")) builder.addQueryParameter(k,s.getString(k))
+        val builder = base.newBuilder().encodedPath((if(bodyChannel)"/functions/v1/cloud/bodies/v1/"else base.encodedPath) + path)
+        val s = JSONObject(owner[4]); if(includeScope)for (k in listOf("repoId", "libraryEpoch", "contentGeneration")) builder.addQueryParameter(k,s.getString(k))
         query.forEach { (k,v) -> builder.addQueryParameter(k,v) }; return builder.build()
     }
-    private fun bytes(method: String, path: String, body: ByteArray? = null, headers: Map<String,String> = emptyMap(), query: Map<String,String> = emptyMap(), raw: Boolean = false): Pair<ByteArray,Map<String,String>> {
+    private fun bytes(method: String, path: String, body: ByteArray? = null, headers: Map<String,String> = emptyMap(), query: Map<String,String> = emptyMap(), raw: Boolean = false, bodyChannel:Boolean=false,
+        beforeRequest: () -> Unit = {}): Pair<ByteArray,Map<String,String>> {
         val s = active()
         if(path!="capabilities" && !capabilitiesChecked)SyncV2Codec.fail("authentication_required")
-        val builder = Request.Builder().url(url(path,query)).header("Authorization", "Bearer ${s.bearer}")
-            .header("apikey",s.apiKey).header("x-watchrss-cloud-device-id",s.legacyDeviceId)
-            .header("x-watchrss-library-epoch",s.legacyEpoch).header("x-watchrss-content-generation",s.legacyGeneration)
-            .header("Accept",if(raw)"application/octet-stream" else "application/json")
-        s.deviceAuthorization?.let { builder.header("x-watchrss-device-authorization",it) }
+        val builder = authenticatedRequest(s, url(path, query, bodyChannel, !bodyChannel || method == "GET"), raw)
         headers.forEach { (k,v) -> builder.header(k,v) }
         val request = builder.method(method, body?.toRequestBody((if(raw || method=="PUT")"application/octet-stream" else "application/json").toMediaType())).build()
         val call=http.newCall(request)
         executionDeadline.get()?.let { deadline ->
-            val remaining=deadline-System.nanoTime()
-            if(remaining<=0)SyncV2Codec.fail("budget_paused")
-            call.timeout().timeout(minOf(TimeUnit.SECONDS.toNanos(30),remaining),TimeUnit.NANOSECONDS)
+            val now = System.nanoTime()
+            if (deadline - now <= 0) SyncV2Codec.fail("budget_paused")
+            call.limitToDeadline(minOf(deadline, now + TimeUnit.SECONDS.toNanos(30)))
         }
         calls.add(call)
         try {
-        active()
-        call.execute().use { response ->
-            if(response.code in 300..399)SyncV2Codec.fail("isolated_backend_required")
-            val limit = if(raw && response.isSuccessful) 266264 else 1048576
-            val data = response.body?.byteStream()?.use { input ->
-                val out=java.io.ByteArrayOutputStream();val block=ByteArray(8192)
-                while(true) { val n=input.read(block);if(n<0)break;if(out.size()+n>limit)SyncV2Codec.fail("object_too_large");out.write(block,0,n) };out.toByteArray()
-            } ?: SyncV2Codec.fail("invalid_encoding")
-            active() // An auth refresh may keep ownership; account/old epoch changes invalidate this round.
-            if (!response.isSuccessful) {
-                if(path=="capabilities" && response.code in setOf(404,426))throw SyncV2CloudError("upgrade_required")
-                val error = SyncV2Wire.parse(data).getJSONObject("error")
-                SyncV2Codec.exact(error,setOf("code","retryable","retryAfterMillis","details"))
-                val code=SyncV2Wire.string(error,"code")
-                if(!Regex("[a-z][a-z0-9_]{0,63}").matches(code) || error.get("retryable") !is Boolean)SyncV2Codec.fail("invalid_schema")
-                val delay=if(error.isNull("retryAfterMillis"))null else SyncV2Wire.uint(error,"retryAfterMillis",60000)
-                throw SyncV2CloudError(code,error.getBoolean("retryable"),delay,JSONObject(error.getJSONObject("details").toString()))
+            active()
+            beforeRequest()
+            return execute(call) { response ->
+                if (response.code in setOf(401, 403)) onAuthenticationResponse(s.userId, response.code, "")
+                if(response.code in 300..399)SyncV2Codec.fail("isolated_backend_required")
+                if (bodyChannel && method == "PUT" && response.code == 413) {
+                    active()
+                    throw SyncV2CloudError("object_too_large", httpStatus = response.code)
+                }
+                val limit = if (raw && !bodyChannel && response.isSuccessful) 266264 else 1048576
+                val data = response.body?.byteStream()?.use { input ->
+                    val out=java.io.ByteArrayOutputStream();val block=ByteArray(8192)
+                    while(true) { val n=input.read(block);if(n<0)break;if(out.size()+n>limit)SyncV2Codec.fail("object_too_large");out.write(block,0,n) };out.toByteArray()
+                } ?: SyncV2Codec.fail("invalid_encoding")
+                active() // An auth refresh may keep ownership; account/old epoch changes invalidate this round.
+                if (!response.isSuccessful) {
+                    onAuthenticationResponse(s.userId, response.code, String(data, Charsets.UTF_8))
+                    val error = SyncV2Wire.parse(data).getJSONObject("error")
+                    SyncV2Codec.exact(error,setOf("code","retryable","retryAfterMillis","details"))
+                    val code=SyncV2Wire.string(error,"code")
+                    if(!Regex("[a-z][a-z0-9_]{0,63}").matches(code) || error.get("retryable") !is Boolean)SyncV2Codec.fail("invalid_schema")
+                    val delay=if(error.isNull("retryAfterMillis"))null else SyncV2Wire.uint(error,"retryAfterMillis",60000)
+                    val details = JSONObject(error.getJSONObject("details").toString())
+                    if (cloudResetSignal(response.code, code, null, details.optJSONArray("requiredFeatures"))) {
+                        onCloudReset(s.userId, response.code == 426)
+                    }
+                    throw SyncV2CloudError(code,error.getBoolean("retryable"),delay?:if(bodyChannel && response.code in setOf(429,507))60000L else null,details,response.code)
+                }
+                if(raw && !bodyChannel) {
+                    if(response.code != if(headers.containsKey("Range"))206 else 200)SyncV2Codec.fail("invalid_range")
+                    if(response.header("ETag")?.removeSurrounding("\"") != path.removePrefix("objects/"))SyncV2Codec.fail("hash_mismatch")
+                    if(response.header("Content-Length")?.toLongOrNull()!=data.size.toLong())SyncV2Codec.fail("invalid_encoding")
+                }
+                data to response.headers.toMultimap().mapValues { it.value.singleOrNull() ?: "" }
             }
-            if(raw) {
-                if(response.code != if(headers.containsKey("Range"))206 else 200)SyncV2Codec.fail("invalid_range")
-                if(response.header("ETag")?.removeSurrounding("\"") != path.removePrefix("objects/"))SyncV2Codec.fail("hash_mismatch")
-                if(response.header("Content-Length")?.toLongOrNull()!=data.size.toLong())SyncV2Codec.fail("invalid_encoding")
-            }
-            return data to response.headers.toMultimap().mapValues { it.value.singleOrNull() ?: "" }
-        }
         } finally {calls.remove(call)}
     }
+    private fun authenticatedRequest(session: Session, url: HttpUrl, raw: Boolean = false) =
+        Request.Builder().url(url)
+            .withWatchRssAppVersionHeader()
+            .header("X-WatchRSS-Sync-Capability", "3")
+            .header("Authorization", "Bearer ${session.bearer}")
+            .header("apikey", session.apiKey)
+            .header("x-watchrss-cloud-device-id", session.legacyDeviceId)
+            .header("x-watchrss-library-epoch", session.legacyEpoch)
+            .header("x-watchrss-content-generation", session.legacyGeneration)
+            .apply { if (cloudResetSupported) header(CLOUD_RESET_HEADER, "1") }
+            .header("Accept", if (raw) "application/octet-stream" else "application/json")
+            .apply { session.deviceAuthorization?.let { header("x-watchrss-device-authorization", it) } }
+
+    /** The caller holds the shared device session for this probe. */
+    suspend fun accountHead(etag: String?, deviceAuthorization: String?): CloudHeadReply = runCancellable {
+        val request = authenticatedRequest(active().copy(deviceAuthorization = deviceAuthorization), url("account/head"))
+            .apply { etag?.let { header("If-None-Match", it) } }
+            .get().build()
+        val call = http.newCall(request)
+        calls.add(call)
+        try {
+            active()
+            execute(call) { response ->
+                active()
+                when (response.code) {
+                    409, 426 -> {
+                        val error = headResponseJson(response).getJSONObject("error")
+                        val code = error.getString("code")
+                        val details = error.optJSONObject("details") ?: JSONObject()
+                        if (cloudResetSignal(response.code, code, null, details.optJSONArray("requiredFeatures"))) {
+                            onCloudReset(active().userId, response.code == 426)
+                            throw SyncV2CloudError(code, details = details, httpStatus = response.code)
+                        }
+                        if (response.code == 426) throw SyncV2CloudError(code, details = details, httpStatus = 426)
+                        throw IOException("Account head HTTP ${response.code}")
+                    }
+                    304 -> CloudHeadReply.Unchanged
+                    401 -> throw CloudHeadDeviceSessionRejected(deviceAuthorization?.removePrefix("Bearer "))
+                    404, 405 -> CloudHeadReply.Unsupported
+                    400, 403 -> {
+                        val json = headResponseJson(response)
+                        val code = json.optJSONObject("error")?.optString("code") ?: json.optString("error")
+                        when {
+                            response.code == 400 && code == "invalid_schema" -> CloudHeadReply.Unsupported
+                            response.code == 403 && code == "head_poll_disabled" -> CloudHeadReply.Disabled
+                            response.code == 403 && (code == "scope_mismatch" ||
+                                code == "device_session_invalid" || isRefreshableCloudDeviceSessionError(code)) ->
+                                throw CloudHeadDeviceSessionRejected(deviceAuthorization?.removePrefix("Bearer "))
+                            else -> throw IOException("Account head HTTP ${response.code}")
+                        }
+                    }
+                    429 -> {
+                        val retry = response.header("Retry-After")?.toLongOrNull()
+                            ?.takeIf { it >= 0 }?.coerceAtMost(Long.MAX_VALUE / 1_000)?.times(1_000)
+                            ?: response.headers.getDate("Retry-After")?.let {
+                                (it.time - System.currentTimeMillis()).coerceAtLeast(0)
+                            }
+                        val pollAfter = runCatching { headResponseJson(response).pollAfterMillis() }.getOrNull()
+                        CloudHeadReply.RateLimited(listOfNotNull(retry, pollAfter).maxOrNull())
+                    }
+                    200 -> {
+                        val json = headResponseJson(response)
+                        val tag = response.header("ETag")
+                        if (tag == null || tag.length !in 3..256 || !tag.startsWith('"') ||
+                            !tag.endsWith('"') || tag.removeSurrounding("\"") != json.optString("etag").removeSurrounding("\"")
+                        ) throw IOException("Invalid account head ETag")
+                        CloudHeadReply.Head(tag, json.pollAfterMillis())
+                    }
+                    else -> throw IOException("Account head HTTP ${response.code}")
+                }
+            }
+        } finally {
+            calls.remove(call)
+        }
+    }
+
+    private fun headResponseJson(response: okhttp3.Response): JSONObject {
+        val bytes = response.peekBody(4_097).bytes()
+        if (bytes.size > 4_096) throw IOException("Account head response too large")
+        return try {
+            JSONObject(String(bytes, Charsets.UTF_8))
+        } catch (error: org.json.JSONException) {
+            throw IOException("Invalid account head response", error)
+        }
+    }
+
+    private fun JSONObject.pollAfterMillis(): Long? = optLong("pollAfterMs", 0).takeIf { it > 0 }
+
+    private fun <T> execute(call: okhttp3.Call, read: (okhttp3.Response) -> T): T {
+        val round = roundCancellation.get()
+        fun executeRound() = if (round != null) round.execute(call, read) else call.execute().use(read)
+        val worker = uploadCancellation.get()
+        return if (worker != null) worker.track(call, ::executeRound) else executeRound()
+    }
+
+    /** Same authenticated origin, ownership fence, cancellation and deadline; separate byte namespace. */
+    internal fun bodyBytes(method:String,path:String,body:ByteArray?=null,headers:Map<String,String> = emptyMap(),query:Map<String,String> = emptyMap(),raw:Boolean=false,
+        beforeRequest: () -> Unit = {}) =
+        bytes(method,path,body,headers,query,raw,bodyChannel=true,beforeRequest=beforeRequest)
     private fun get(path: String, query: Map<String,String> = emptyMap()): JSONObject = check(SyncV2Wire.parse(bytes("GET",path,query=query).first))
     private fun post(path: String, value: JSONObject): JSONObject {
         val request=JSONObject(value.toString())
@@ -140,6 +268,7 @@ internal class SyncV2CloudClient(
     fun contentWriteAllowed():Boolean=contentWrite
     fun noteSegmentsRead()=noteSegmentsLocal&&serverNoteSegments
     fun noteSegmentsWrite()=noteSegmentsRead()&&serverNoteSegmentsFlag
+    fun ensureCapabilities() { if (!capabilitiesChecked) capabilities() }
     fun capabilities() = get("capabilities").also {
         if(SyncV2Wire.uint(it,"minVersion",4294967295)>2 || SyncV2Wire.uint(it,"maxVersion",4294967295)<2)throw SyncV2CloudError("upgrade_required")
         val announced=SyncV2Wire.features(it.getJSONArray("features"))
@@ -162,7 +291,7 @@ internal class SyncV2CloudClient(
     fun haveWant(window:String,oids:List<String>)=post("objects/have-want",JSONObject().put("windowId",window).put("oids",JSONArray(oids)))
     /** Exact authenticated status is current progress. A reserve replay is only an identity receipt. */
     fun verifiedHaveWant(window:String,objects:List<Pair<String,Int>>,now:Long):Map<String,JSONObject> {
-        if(objects.size !in 1..64 || objects.map{it.first}.distinct().size!=objects.size)SyncV2Codec.fail("invalid_schema")
+        if(objects.size !in 1..SYNC_V2_HAVE_WANT_MAX_OBJECTS || objects.map{it.first}.distinct().size!=objects.size)SyncV2Codec.fail("invalid_schema")
         val sorted=objects.sortedBy{it.first}
         for((oid,total)in sorted){SyncV2Wire.oid(oid);if(total !in 1..266264)SyncV2Codec.fail("invalid_schema")}
         val response=haveWant(window,sorted.map{it.first})
@@ -199,7 +328,50 @@ internal class SyncV2CloudClient(
     }
     fun verifyReceipt(value:JSONObject,oid:String,total:Long,offset:Long,now:Long) = serviceTrust.receipt(value,scope,oid,total,offset,now)
     fun complete(oid:String,reservation:String,request:String,total:Int)=post("objects/$oid/complete",JSONObject().put("reservationId",reservation).put("requestId",request).put("totalBytes",total))
+    /** Bounded control workers share the round's deadline and also cancel sibling calls on failure. */
+    fun <T> parallelControlUpload(items: List<T>, upload: (T) -> Unit) {
+        if (items.size <= 1) {
+            items.forEach(upload)
+            return
+        }
+        val context = bodyUploadContext()
+        val workers = minOf(items.size, 8)
+        runBlocking {
+            (0 until workers).map { worker ->
+                async(Dispatchers.IO + context) {
+                    CloudCallCancellation.run { cancellation ->
+                        uploadCancellation.set(cancellation)
+                        try {
+                            for (index in worker until items.size step workers) {
+                                cancellation.checkActive()
+                                roundCancellation.get()?.checkActive()
+                                upload(items[index])
+                            }
+                        } finally {
+                            uploadCancellation.remove()
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+    }
+
     fun stateRefs(value:JSONObject):JSONObject = post("state-refs",value)
+    /** Register one state-refs object sequentially with bounded retry on transient lock/rate-limit errors. */
+    fun registerStateRef(value: JSONObject): JSONObject {
+        var backoffMillis = 250L
+        while (true) {
+            try {
+                return stateRefs(value)
+            } catch (error: SyncV2CloudError) {
+                if (!error.retryable || error.code !in setOf("temporarily_unavailable", "rate_limited") ||
+                    backoffMillis > 1000
+                ) throw error
+            }
+            Thread.sleep(backoffMillis)
+            backoffMillis *= 2
+        }
+    }
     fun recipeRefs(value:JSONObject)=post("recipe-refs",value)
     fun custody(value:JSONObject)=post("availability/custody",value)
     fun custody(pinId:String):JSONObject {SyncV2LocalProtocol.id(pinId);return get("availability/custody/$pinId")}
@@ -220,6 +392,20 @@ internal class SyncV2CloudClient(
         val type=parent.substringBefore(':');if(type !in setOf("state","recipe"))SyncV2Codec.fail("invalid_oid")
         return get("$type-refs/$parent",mapOf("windowId" to window))
     }
+    /** Mappings have no batch endpoint. A few workers read them under this round's deadline and
+     * cancellation. A missing mapping is null; the single read then reports it to the verifier. */
+    fun references(parents:List<String>,window:String):Map<String,JSONObject?> {
+        if(parents.size<2)return parents.associateWith{referenceOrNull(it,window)}
+        val context=bodyUploadContext();val workers=minOf(REFERENCE_CONCURRENCY,parents.size)
+        val out=java.util.concurrent.ConcurrentHashMap<String,JSONObject>()
+        runBlocking {
+            List(workers){worker->async(Dispatchers.IO+context) {
+                for(i in worker until parents.size step workers){ensureActive();referenceOrNull(parents[i],window)?.let{out[parents[i]]=it}}
+            }}.awaitAll()
+        }
+        return parents.associateWith{out[it]}
+    }
+    private fun referenceOrNull(parent:String,window:String)=try{reference(parent,window)}catch(e:SyncV2CloudError){if(e.code in setOf("object_missing","not_found"))null else throw e}
     fun raw(oid:String,window:String?=null):ByteArray { SyncV2Wire.oid(oid);return bytes("GET","objects/$oid",query=if(window==null)emptyMap()else mapOf("windowId" to window),raw=true).first }
     fun batch(window:String,oids:List<String>)=post("objects/batch-get",JSONObject().put("windowId",window).put("oids",JSONArray(oids)))
     fun objects(window:String,oids:List<String>):Map<String,ByteArray> {
@@ -293,6 +479,20 @@ internal class SyncV2CloudClient(
         return raw
     }
     companion object {
+        // Parallel body uploads carry this scope and the execution deadline to each worker.
+        private val uploadCancellation = ThreadLocal<CloudCallCancellation>()
+        private val roundCancellation = ThreadLocal<CloudCallCancellation>()
+        private const val REFERENCE_CONCURRENCY = 6
+
+        suspend fun <T> runCancellable(work: () -> T): T = CloudCallCancellation.run { cancellation ->
+            roundCancellation.set(cancellation)
+            try {
+                work().also { cancellation.checkActive() }
+            } finally {
+                roundCancellation.remove()
+            }
+        }
+
         fun window(v:JSONObject) {
             SyncV2Codec.unhex(SyncV2Wire.string(v,"windowId"),16);SyncV2Wire.uint(v,"expiresAtMillis")
             for(k in listOf("serverRevision","historyFloorRevision"))SyncV2Codec.d64(SyncV2Wire.string(v,k))

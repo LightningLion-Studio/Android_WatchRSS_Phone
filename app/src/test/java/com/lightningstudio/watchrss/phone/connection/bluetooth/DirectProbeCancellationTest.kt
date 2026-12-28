@@ -75,4 +75,53 @@ class DirectProbeCancellationTest {
     @Test fun timeoutClosesNeverReturningReadFrame()=blocked(false,false)
     @Test fun cancelClosesNeverReturningConnect()=blocked(true,true)
     @Test fun cancelClosesNeverReturningReadFrame()=blocked(false,true)
+
+    @Test fun unhintedSelectionProbesPairedWatchesBeforeSendingLibraryData() = runBlocking {
+        val adapter = BluetoothAdapter.getDefaultAdapter()
+        val first = adapter.getRemoteDevice("00:01:02:03:04:05")
+        val second = adapter.getRemoteDevice("10:11:12:13:14:15")
+        Shadows.shadowOf(first).setName("OPPO Watch A")
+        Shadows.shadowOf(second).setName("OPPO Watch B")
+        val devices = linkedSetOf(first, second)
+        for (both in listOf(false, true)) {
+            val opened = mutableListOf<BluetoothDevice>()
+            val sockets = devices.associateWith { candidate ->
+                val bytes = ByteArrayOutputStream()
+                BluetoothSyncProtocol.writeFrame(bytes, org.json.JSONObject().put("success", true)
+                    .put("version", if (both || candidate == second) LibrarySyncPayload.PROTOCOL_VERSION else 0).put("deviceId", candidate.address))
+                socket(BlockingIo(false).apply { inputOverride = bytes.toByteArray().inputStream() })
+            }
+            client.probeSocketFactory = { candidate -> opened.add(candidate); sockets.getValue(candidate) }
+            if (both) {
+                val failure = runCatching { client.selectBondedWatchDevice(devices, null, null) }.exceptionOrNull()
+                assertTrue(failure?.message.orEmpty().contains("选择目标手表"))
+            } else assertEquals(second, client.selectBondedWatchDevice(devices, null, null))
+            assertEquals(devices, opened.toSet())
+        }
+    }
+
+
+    @Test fun cachedAndActiveListenersBothReachTheWatchPicker() = runBlocking {
+        val manager = context.getSystemService(BluetoothManager::class.java)
+        val adapter = manager.adapter
+        Shadows.shadowOf(context).grantPermissions(android.Manifest.permission.BLUETOOTH_CONNECT, android.Manifest.permission.BLUETOOTH_SCAN)
+        Shadows.shadowOf(adapter).setEnabled(true)
+        val watches = listOf("00:10:20:30:40:50", "00:10:20:30:40:51").map { address ->
+            adapter.getRemoteDevice(address).also { Shadows.shadowOf(it).setName("OPPO Watch $address") }
+        }
+        Shadows.shadowOf(adapter).setBondedDevices(watches.toSet())
+        Shadows.shadowOf(manager).addDevice(BluetoothProfile.GATT, BluetoothProfile.STATE_CONNECTED, watches.last())
+        client.rememberOpenedPairing(watches.first().address)
+        val sockets = watches.associateWith {
+            val frame = ByteArrayOutputStream()
+            BluetoothSyncProtocol.writeFrame(frame, org.json.JSONObject().put("success", true)
+                .put("deviceId", it.address).put("version", LibrarySyncPayload.PROTOCOL_VERSION))
+            socket(BlockingIo(false).apply { inputOverride = frame.toByteArray().inputStream() })
+        }
+        client.probeSocketFactory = sockets::getValue
+        val batch = client.probeLibrarySyncDevices("phone", allowIpUpgrade = false)
+        assertEquals(watches.map { it.address }, batch.results.filter { it.reachable }.map { it.device.address })
+        assertNull(batch.sessionLease)
+    }
+
 }

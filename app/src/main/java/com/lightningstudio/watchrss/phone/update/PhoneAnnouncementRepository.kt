@@ -27,7 +27,13 @@ class PhoneAnnouncementRepository(private val context: Context) {
         .readTimeout(5, TimeUnit.SECONDS)
         .build()
 
-    suspend fun check(includeDismissed: Boolean = false): PhoneAnnouncement? = withContext(Dispatchers.IO) {
+    fun cachedLatest(): PhoneAnnouncement? = runCatching {
+        prefs.getString(helpCacheKey(), null)?.let { parse(JSONObject(it)) }
+    }.getOrNull()
+
+    private fun helpCacheKey() = "help_latest${AccountEnvironment.active(context).storageSuffix}"
+
+    suspend fun check(includeDismissed: Boolean = false, onlyNewer: Boolean = true): PhoneAnnouncement? = withContext(Dispatchers.IO) {
         val baseUrl = AccountEnvironment.active(context).backendBaseUrl
         if (baseUrl.isBlank()) return@withContext null
         runCatching {
@@ -41,7 +47,15 @@ class PhoneAnnouncementRepository(private val context: Context) {
                 if (!response.isSuccessful) return@use null
                 val body = response.body?.string() ?: return@use null
                 val announcement = parse(JSONObject(body)) ?: return@use null
-                if (compareVersions(announcement.version, BuildConfig.VERSION_NAME) <= 0) return@use null
+                prefs.edit {
+                    putString(helpCacheKey(), JSONObject().apply {
+                        put("version", announcement.version)
+                        put("changelog_md", announcement.changelogMarkdown)
+                        put("force_update", announcement.forceUpdate)
+                        put("download_url", announcement.downloadUrl)
+                    }.toString())
+                }
+                if (!visibleForVersion(announcement.version, BuildConfig.VERSION_NAME, onlyNewer)) return@use null
                 if (!includeDismissed &&
                     !announcement.forceUpdate &&
                     prefs.getString("dismissed_version", null) == announcement.version
@@ -56,11 +70,14 @@ class PhoneAnnouncementRepository(private val context: Context) {
     }
 
     companion object {
+        internal fun visibleForVersion(version: String, installed: String, onlyNewer: Boolean): Boolean =
+            !onlyNewer || compareVersions(version, installed) > 0
+
         internal fun parse(json: JSONObject): PhoneAnnouncement? {
             val version = json.optString("version").trim()
             val changelog = json.optString("changelog_md").trim()
             val url = json.optString("download_url").trim()
-            if (version.isEmpty() || changelog.isEmpty() || url.isEmpty()) return null
+            if (version.isEmpty() || version.length > 128 || changelog.isEmpty() || changelog.length > 64_000 || url.isEmpty()) return null
             return PhoneAnnouncement(version, changelog, json.optBoolean("force_update"), url)
         }
 

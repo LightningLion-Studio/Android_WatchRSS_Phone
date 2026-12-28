@@ -20,7 +20,7 @@ import org.robolectric.annotation.Config
 
 /** Real production AEAD -> HTTP pagination -> SQLite witnesses -> native repository -> old writer. */
 @RunWith(RobolectricTestRunner::class)
-@Config(manifest=Config.NONE,sdk=[35])
+@Config(application = android.app.Application::class, manifest=Config.NONE,sdk=[35])
 class ArticleProvenanceCloudIntegrationTest {
     private val context=RuntimeEnvironment.getApplication()
     private val scope=CoroutineScope(SupervisorJob()+Dispatchers.Default)

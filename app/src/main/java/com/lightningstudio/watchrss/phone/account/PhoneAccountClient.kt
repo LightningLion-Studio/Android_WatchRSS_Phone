@@ -1,16 +1,24 @@
 package com.lightningstudio.watchrss.phone.account
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import com.lightningstudio.watchrss.phone.network.CloudHttpDeadline
+import com.lightningstudio.watchrss.phone.network.executeBufferedCloudResponse
 import com.lightningstudio.watchrss.phone.network.withWatchRssAppVersionHeader
+import kotlinx.coroutines.currentCoroutineContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 class PhoneAccountClient(
@@ -19,6 +27,8 @@ class PhoneAccountClient(
     private val deviceAccessToken: () -> String? = { null },
     private val httpClient: OkHttpClient = defaultHttpClient()
 ) {
+    internal var authenticatedOwner: (String) -> String? = { null }
+    internal var onAuthenticatedFailure: (String, Throwable) -> Unit = { _, _ -> }
     suspend fun accountSafetyProfile(session:PhoneAccountSession):AccountSafetyProfile = withContext(Dispatchers.IO) {
         val request=Request.Builder().url(environment.backendBaseUrl.trimEnd('/')+"/functions/v1/account/profile")
             .header("apikey",environment.supabaseAnonKey).header("authorization","Bearer ${session.accessToken}").get().build()
@@ -319,7 +329,7 @@ class PhoneAccountClient(
         displayName: String? = null
     ): WatchDeviceToken = withContext(Dispatchers.IO) {
         requireConfigured()
-        require(!session.isExpired) { "登录已过期，请重新登录" }
+        require(session.isUsableForAuthentication) { "登录已过期，请重新登录" }
         val body = JSONObject().apply {
             put("phoneDeviceId", phoneDeviceId)
             put("watchDeviceId", watchDeviceId)
@@ -352,19 +362,27 @@ class PhoneAccountClient(
         }
     }
 
-    private fun post(path: String, body: JSONObject, bearerToken: String?): okhttp3.Response {
+    private suspend fun post(
+        path: String,
+        body: JSONObject,
+        bearerToken: String?,
+        supportsMembershipRefund: Boolean = false
+    ): okhttp3.Response {
         val request = Request.Builder()
             .url(environment.backendBaseUrl + path)
             .addHeader("apikey", environment.supabaseAnonKey)
             .addHeader("content-type", JSON_MEDIA_TYPE.toString())
             .apply {
+                if (supportsMembershipRefund) {
+                    addHeader("X-WatchRSS-Xunhu-Membership-Refund", "1")
+                }
                 if (!bearerToken.isNullOrBlank()) {
                     addHeader("authorization", "Bearer $bearerToken")
                 }
             }
             .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
-        return execute(request)
+        return executeWithCloudDeadline(request)
     }
 
     private suspend fun verifyLoginCode(
@@ -394,18 +412,25 @@ class PhoneAccountClient(
         return execute(request)
     }
 
-    private fun get(path: String, bearerToken: String?): okhttp3.Response {
+    private suspend fun get(
+        path: String,
+        bearerToken: String?,
+        supportsMembershipRefund: Boolean = false
+    ): okhttp3.Response {
         val request = Request.Builder()
             .url(environment.backendBaseUrl + path)
             .addHeader("apikey", environment.supabaseAnonKey)
             .apply {
+                if (supportsMembershipRefund) {
+                    addHeader("X-WatchRSS-Xunhu-Membership-Refund", "1")
+                }
                 if (!bearerToken.isNullOrBlank()) {
                     addHeader("authorization", "Bearer $bearerToken")
                 }
             }
             .get()
             .build()
-        return execute(request)
+        return executeWithCloudDeadline(request)
     }
 
     private fun patch(
@@ -456,11 +481,46 @@ class PhoneAccountClient(
         return execute(request)
     }
 
-    private fun execute(request: Request): okhttp3.Response {
+    private fun execute(request: Request): okhttp3.Response = execute(request) { call, onHeaders ->
+        val response = call.execute()
+        try {
+            onHeaders(response)
+            response
+        } catch (error: Throwable) {
+            response.close()
+            throw error
+        }
+    }
+
+    private suspend fun executeWithCloudDeadline(request: Request): okhttp3.Response {
+        if (currentCoroutineContext()[CloudHttpDeadline] == null) return execute(request)
+        return execute(request) { call, onHeaders -> call.executeBufferedCloudResponse(onHeaders) }
+    }
+
+    private inline fun execute(
+        request: Request,
+        send: (Call, (okhttp3.Response) -> Unit) -> okhttp3.Response
+    ): okhttp3.Response {
+        val owner = request.header("authorization")?.removePrefix("Bearer ")?.let(authenticatedOwner)
         val versionedRequest = request.newBuilder()
             .withWatchRssAppVersionHeader()
             .build()
-        return checkResponse(httpClient.newCall(versionedRequest).execute())
+        return try {
+            val response = send(httpClient.newCall(versionedRequest)) { headers ->
+                if (owner != null && headers.code in setOf(401, 403)) {
+                    onAuthenticatedFailure(owner, PhoneAccountHttpException(headers.code, ""))
+                }
+            }.withAccountResponseStatus()
+            try {
+                checkResponse(response)
+            } catch (error: Throwable) {
+                response.close()
+                throw error
+            }
+        } catch (error: Throwable) {
+            if (owner != null) onAuthenticatedFailure(owner, error)
+            throw error
+        }
     }
 
     private fun checkResponse(response: okhttp3.Response): okhttp3.Response {
@@ -468,7 +528,8 @@ class PhoneAccountClient(
             val text = response.body?.string().orEmpty()
             val error = PhoneAccountHttpException(
                 statusCode = response.code,
-                responseBody = text
+                responseBody = text,
+                retryAfterMillis = deviceSessionRetryAfterMillis(response.header("Retry-After"))
             )
             response.close()
             throw error
@@ -568,7 +629,7 @@ class PhoneAccountClient(
         claimAppAccessAtPath(session, idempotencyKey, "/functions/v1/account/app-access/trial")
     }
 
-    private fun claimAppAccessAtPath(
+    private suspend fun claimAppAccessAtPath(
         session: PhoneAccountSession,
         idempotencyKey: String,
         path: String
@@ -665,6 +726,55 @@ class PhoneAccountClient(
             ).use { it.jsonBody().optBoolean("released") }
         }
 
+    private val handoffHttpClient by lazy {
+        httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .callTimeout(WECHAT_HANDOFF_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
+    internal suspend fun createWeChatHandoff(session: PhoneAccountSession): WeChatHandoff {
+        val request = try {
+            requireConfigured()
+            Request.Builder()
+                .url(environment.backendBaseUrl.trimEnd('/') + "/functions/v1/app/wechat-handoff/issue")
+                .header("apikey", environment.supabaseAnonKey)
+                .header("authorization", "Bearer ${session.accessToken}")
+                .header("Cache-Control", "no-store")
+                .withWatchRssAppVersionHeader()
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+        } catch (_: Exception) {
+            throw WeChatHandoffUnavailable()
+        }
+
+        return suspendCancellableCoroutine { continuation ->
+            val call = handoffHttpClient.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    continuation.resumeWith(Result.failure(WeChatHandoffUnavailable()))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = try {
+                        response.use {
+                            if (!it.isSuccessful) throw WeChatHandoffUnavailable()
+                            val body = it.peekBody(4_097).bytes()
+                            if (body.size > 4_096) throw WeChatHandoffUnavailable()
+                            Result.success(parseWeChatHandoff(body.toString(Charsets.UTF_8)))
+                        }
+                    } catch (_: Exception) {
+                        Result.failure(WeChatHandoffUnavailable())
+                    }
+                    continuation.resumeWith(result)
+                }
+            })
+        }
+    }
+
     suspend fun createPaymentOrder(session: PhoneAccountSession, idempotencyKey: String): AppPaymentOrder = withContext(Dispatchers.IO) {
         post(
             path = "/functions/v1/payments/xunhupay/orders",
@@ -676,12 +786,38 @@ class PhoneAccountClient(
         ).use { it.jsonBody().toPaymentOrder() }
     }
 
+    internal suspend fun createMembershipPaymentOrder(
+        session: PhoneAccountSession,
+        productId: String,
+        idempotencyKey: String
+    ): AppPaymentOrder = withContext(Dispatchers.IO) {
+        post(
+            path = "/functions/v1/payments/xunhupay/membership-orders",
+            body = JSONObject().apply {
+                put("productId", productId)
+                put("idempotencyKey", idempotencyKey)
+            },
+            bearerToken = session.accessToken
+        ).use { it.jsonBody().toPaymentOrder() }
+    }
+
+    internal suspend fun resumeMembershipPaymentOrder(
+        session: PhoneAccountSession,
+        orderId: String
+    ): AppPaymentOrder = withContext(Dispatchers.IO) {
+        post(
+            path = "/functions/v1/payments/xunhupay/membership-orders/$orderId/resume",
+            body = JSONObject(),
+            bearerToken = session.accessToken
+        ).use { it.jsonBody().toPaymentOrder() }
+    }
+
     suspend fun paymentOrder(session: PhoneAccountSession, orderId: String): AppPaymentOrder = withContext(Dispatchers.IO) {
-        get("/functions/v1/payments/orders/$orderId", session.accessToken).use { it.jsonBody().toPaymentOrder() }
+        get("/functions/v1/payments/orders/$orderId", session.accessToken, supportsMembershipRefund = true).use { it.jsonBody().toPaymentOrder() }
     }
 
     suspend fun paymentOrders(session: PhoneAccountSession): List<AppPaymentOrder> = withContext(Dispatchers.IO) {
-        get("/functions/v1/payments/orders", session.accessToken).use { response ->
+        get("/functions/v1/payments/orders", session.accessToken, supportsMembershipRefund = true).use { response ->
             val items = response.jsonBody().optJSONArray("orders") ?: JSONArray()
             buildList {
                 for (index in 0 until items.length()) {
@@ -690,6 +826,17 @@ class PhoneAccountClient(
             }
         }
     }
+
+    suspend fun refundPaymentOrder(
+        session: PhoneAccountSession,
+        order: AppPaymentOrder,
+        verificationToken: String
+    ): AppPaymentOrder = refundPaymentOrder(
+        session,
+        order.orderId,
+        verificationToken,
+        order.refundRequestKey ?: "refund-${order.orderId}"
+    )
 
     suspend fun refundPaymentOrder(
         session: PhoneAccountSession,
@@ -703,7 +850,8 @@ class PhoneAccountClient(
                 put("verificationToken", verificationToken)
                 put("idempotencyKey", idempotencyKey)
             },
-            bearerToken = session.accessToken
+            bearerToken = session.accessToken,
+            supportsMembershipRefund = true
         ).use { it.jsonBody().toPaymentOrder() }
     }
 
@@ -729,14 +877,14 @@ class PhoneAccountClient(
         }
     }
 
-    private fun postWithDeviceToken(path: String, body: JSONObject, bearerToken: String, deviceToken: String): okhttp3.Response {
+    private suspend fun postWithDeviceToken(path: String, body: JSONObject, bearerToken: String, deviceToken: String): okhttp3.Response {
         val request = Request.Builder().url(environment.backendBaseUrl + path)
             .addHeader("apikey", environment.supabaseAnonKey)
             .addHeader("content-type", JSON_MEDIA_TYPE.toString())
             .addHeader("authorization", "Bearer $bearerToken")
             .addHeader("x-watchrss-device-authorization", "Bearer $deviceToken")
             .post(body.toString().toRequestBody(JSON_MEDIA_TYPE)).build()
-        return execute(request)
+        return executeWithCloudDeadline(request)
     }
 
     private fun parseAuthorization(json: JSONObject) = AppAuthorization(
@@ -747,7 +895,7 @@ class PhoneAccountClient(
         serverTimeMillis = json.getLong("serverTime")
     )
 
-    private fun possessionProof(
+    private suspend fun possessionProof(
         purpose: String,
         requestHash: String,
         bearerToken: String? = null,

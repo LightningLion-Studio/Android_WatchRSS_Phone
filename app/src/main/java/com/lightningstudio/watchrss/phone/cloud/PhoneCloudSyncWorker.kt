@@ -22,11 +22,16 @@ class PhoneCloudSyncWorker(
         val container = (applicationContext as PhoneCompanionApplication).container
         if (!container.accountRepository.hasUsableSession || !container.appAccessCoordinator.isAuthorized) return Result.success()
         return runCatching {
-            container.cloudSyncService.syncNow()
-            Result.success()
+            val outcome = container.cloudSyncService.syncNow().outcome
+            if (outcome?.phase == CloudSyncPhase.BLOCKED || outcome?.errorCode in setOf("sync_timeout", "budget_paused",
+                    "sync_v3_local_edits", "sync_v3_hydration", "sync_v3_receipt")) {
+                if (runAttemptCount < 3) Result.retry() else Result.failure()
+            } else {
+                Result.success()
+            }
         }.getOrElse { error ->
             if (error is CancellationException) throw error
-            if (runAttemptCount < 3 && error !is IllegalArgumentException && !(error is CloudHttpException && error.status == 426)) {
+            if (runAttemptCount < 3 && error !is IllegalArgumentException && !(error is CloudHttpException && error.status == 426) && !serverRequiresCloudClientUpgrade(error)) {
                 Result.retry()
             } else {
                 Result.failure()
@@ -63,6 +68,14 @@ class PhoneCloudSyncWorker(
             WorkManager.getInstance(context).enqueueUniqueWork("watchrss-cloud-snapshot-window",ExistingWorkPolicy.REPLACE,request)
         }
 
+        internal fun scheduleResetUpload(context: Context) {
+            val request = OneTimeWorkRequestBuilder<PhoneCloudSyncWorker>()
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                "watchrss-cloud-reset-upload", ExistingWorkPolicy.KEEP, request)
+        }
+
         fun scheduleFollowUp(context: Context) {
             val request=OneTimeWorkRequestBuilder<PhoneCloudSyncWorker>()
                 .setInitialDelay(30,TimeUnit.SECONDS)
@@ -72,6 +85,8 @@ class PhoneCloudSyncWorker(
         }
 
         fun cancel(context: Context) {
+            PhoneRssRefreshWorker.cancel(context)
+            WorkManager.getInstance(context).cancelUniqueWork("watchrss-cloud-reset-upload")
             WorkManager.getInstance(context).cancelUniqueWork("watchrss-cloud-follow-up")
             WorkManager.getInstance(context).cancelUniqueWork("watchrss-cloud-snapshot-window")
             WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)

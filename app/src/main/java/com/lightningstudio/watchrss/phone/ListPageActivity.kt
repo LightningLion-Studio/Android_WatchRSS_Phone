@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -58,6 +59,7 @@ import com.lightningstudio.watchrss.phone.data.db.PhoneRssSourceEntity
 import com.lightningstudio.watchrss.phone.data.importer.LocalFileImportTarget
 import com.lightningstudio.watchrss.phone.data.importer.classifyLocalFileImport
 import com.lightningstudio.watchrss.phone.data.note.NoteImportExportService
+import com.lightningstudio.watchrss.phone.offline.OfflineItemKey
 import com.lightningstudio.watchrss.phone.ui.DeleteConflictDialog
 import com.lightningstudio.watchrss.phone.ui.SharedImportDialog
 import com.lightningstudio.watchrss.phone.ui.SupportContactBlockingAlert
@@ -77,6 +79,7 @@ import com.lightningstudio.watchrss.phone.ui.GlassTabBar
 import com.lightningstudio.watchrss.phone.ui.MainTab
 import com.lightningstudio.watchrss.phone.ui.GlassTopBar
 import com.lightningstudio.watchrss.phone.ui.RefreshablePageColumn
+import com.lightningstudio.watchrss.phone.ui.RefreshablePageLazyColumn
 import com.lightningstudio.watchrss.phone.ui.TAB_BAR_HEIGHT
 import com.lightningstudio.watchrss.phone.ui.canDeleteArticle
 import com.lightningstudio.watchrss.phone.ui.theme.AppCard
@@ -105,13 +108,18 @@ class ListPageActivity : ComponentActivity() {
     }
 
     private val viewModel: MainViewModel by viewModels {
+        val container = (application as PhoneCompanionApplication).container
         MainViewModelFactory(
-            (application as PhoneCompanionApplication).container.repository,
-            (application as PhoneCompanionApplication).container.bluetoothSyncManager,
-            (application as PhoneCompanionApplication).container.llmTokenUsageRepository,
-            (application as PhoneCompanionApplication).container.usageTelemetry,
-            (application as PhoneCompanionApplication).container.backupService,
-            (application as PhoneCompanionApplication).container.tipManager
+            container.repository,
+            container.bluetoothSyncManager,
+            container.llmTokenUsageRepository,
+            container.usageTelemetry,
+            container.backupService,
+            container.tipManager,
+            container::requestCloudSyncAfterLocalChange,
+            container.offlineDownloadManager,
+            container.diagnosticLogReporter,
+            container.diagnosticLogCollector
         )
     }
     private val noteImportService by lazy {
@@ -148,7 +156,12 @@ class ListPageActivity : ComponentActivity() {
 
                 LaunchedEffect(Unit) {
                     viewModel.toastEvent.collect { msg ->
-                        Toast.makeText(this@ListPageActivity, msg, Toast.LENGTH_SHORT).show()
+                        LatestToast.show(this@ListPageActivity, msg)
+                    }
+                }
+                LaunchedEffect(Unit) {
+                    viewModel.supportLogCodeEvent.collect { code ->
+                        com.lightningstudio.watchrss.phone.ui.copySupportLogCode(this@ListPageActivity, code)
                     }
                 }
 
@@ -225,6 +238,9 @@ class ListPageActivity : ComponentActivity() {
                     },
                     onDismissMessage = viewModel::clearMessage,
                     onDismissSupportAlert = viewModel::dismissSupportAlert,
+                    onUploadDiagnosticLogs = viewModel::uploadDiagnosticLogs,
+                    onDownloadSourceOffline = viewModel::downloadSourceOffline,
+                    onDownloadArticleOffline = viewModel::downloadArticleOffline,
                 )
 
                 // 全局对话框（与 MainActivity 共享同一套状态）
@@ -329,7 +345,7 @@ class ListPageActivity : ComponentActivity() {
         when (classifyLocalFileImport(file.fileName, file.mimeType)) {
             LocalFileImportTarget.MARKDOWN_NOTE -> {
                 val note = noteImportService.importMarkdown(file.fileName, file.mimeType, file.bytes)
-                runCatching { (application as PhoneCompanionApplication).container.cloudSyncService.syncNow() }
+                (application as PhoneCompanionApplication).container.requestCloudSyncAfterLocalChange()
                 viewModel.showContentMessage("已导入备忘录：${note.title}")
             }
             LocalFileImportTarget.LOCAL_CONTENT -> viewModel.importLocalContent(
@@ -441,7 +457,10 @@ fun ListPageScreen(
     onImportArticle: () -> Unit,
     onImportFile: () -> Unit,
     onDismissMessage: () -> Unit,
-    onDismissSupportAlert: () -> Unit
+    onDismissSupportAlert: () -> Unit,
+    onUploadDiagnosticLogs: () -> Unit = {},
+    onDownloadSourceOffline: (String) -> Unit = {},
+    onDownloadArticleOffline: (String) -> Unit = {}
 ) {
     val currentTab = pageType.toMainTab()
 
@@ -455,11 +474,19 @@ fun ListPageScreen(
         else -> false
     }
 
-    val articles = when (pageType) {
-        PageType.SOURCE_ARTICLES -> uiState.rssArticles.filter { it.rssSourceUrl == sourceUrl }
-        PageType.INDEPENDENT -> uiState.independentArticles
-        PageType.IMPORTED -> uiState.importedContentArticles
-        else -> emptyList()
+    val articles = remember(
+        pageType,
+        sourceUrl,
+        uiState.rssArticles,
+        uiState.independentArticles,
+        uiState.importedContentArticles
+    ) {
+        when (pageType) {
+            PageType.SOURCE_ARTICLES -> uiState.rssArticles.filter { it.rssSourceUrl == sourceUrl }
+            PageType.INDEPENDENT -> uiState.independentArticles
+            PageType.IMPORTED -> uiState.importedContentArticles
+            else -> emptyList()
+        }
     }
 
     val title = when (pageType) {
@@ -504,6 +531,8 @@ fun ListPageScreen(
                         AppCard(
                             interactionModifier = Modifier.roundedClickable(
                                 shape = RoundedCornerShape(16.dp),
+                                onClickLabel = "关闭提示",
+                                role = androidx.compose.ui.semantics.Role.Button,
                                 onClick = onDismissMessage
                             )
                         ) {
@@ -518,6 +547,8 @@ fun ListPageScreen(
                         AppCard(
                             interactionModifier = Modifier.roundedClickable(
                                 shape = RoundedCornerShape(16.dp),
+                                onClickLabel = "关闭提示",
+                                role = androidx.compose.ui.semantics.Role.Button,
                                 onClick = onDismissMessage
                             )
                         ) {
@@ -531,7 +562,8 @@ fun ListPageScreen(
                     }
                     if (uiState.error != null || uiState.message?.contains("失败") == true) {
                         SupportContactInlineFooter(
-                            hint = "操作遇到问题？联系客服并提供上方提示"
+                            hint = "操作遇到问题？联系客服并提供上方提示",
+                            topic = com.lightningstudio.watchrss.phone.help.HelpTopic.IMPORT
                         )
                     }
                 }
@@ -543,6 +575,10 @@ fun ListPageScreen(
                     title = alert.title,
                     message = alert.message,
                     errorDetails = alert.errorDetails,
+                    reportState = alert.reportState,
+                    reportCode = alert.reportCode,
+                    reportDetail = alert.reportDetail,
+                    onUploadDiagnosticLogs = onUploadDiagnosticLogs,
                     onDismiss = onDismissSupportAlert
                 )
             }
@@ -564,12 +600,14 @@ fun ListPageScreen(
                             onOpenSource = onOpenSource,
                             onMoveToTop = onMoveRssSourceToTop,
                             onTogglePinned = onToggleRssSourcePinned,
-                            onDelete = onDeleteRssSource
+                            onDelete = onDeleteRssSource,
+                            offlineDownloadStates = uiState.offlineDownloadStates,
+                            onDownloadSourceOffline = onDownloadSourceOffline
                         )
                     }
                 }
                 else -> {
-                    RefreshablePageColumn(
+                    RefreshablePageLazyColumn(
                         isRefreshing = isRefreshing,
                         onRefresh = {
                             if (pageType == PageType.SOURCE_ARTICLES && source != null) {
@@ -580,18 +618,25 @@ fun ListPageScreen(
                         bottomSpacing = TAB_BAR_HEIGHT
                     ) {
                         if (articles.isEmpty()) {
-                            if (isRefreshing) {
-                                SkeletonLoadingScreen()
-                            } else {
-                                Text(
-                                    text = emptyText,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.padding(16.dp)
-                                )
+                            item(key = "empty_or_loading") {
+                                if (isRefreshing) {
+                                    Box(modifier = Modifier.fillParentMaxSize()) {
+                                        SkeletonLoadingScreen()
+                                    }
+                                } else {
+                                    Text(
+                                        text = emptyText,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(16.dp)
+                                    )
+                                }
                             }
                         } else {
-                            articles.forEach { article ->
+                            items(
+                                items = articles,
+                                key = { it.articleId }
+                            ) { article ->
                                 ArticleRow(
                                     article = article,
                                     onOpenArticle = onOpenArticle,
@@ -599,7 +644,9 @@ fun ListPageScreen(
                                     onToggleFavorite = onToggleFavorite,
                                     onToggleWatchLater = onToggleWatchLater,
                                     onDeleteArticle = onDeleteArticle,
-                                    canDeleteArticle = canDeleteArticle(article)
+                                    canDeleteArticle = canDeleteArticle(article),
+                                    offlineState = uiState.offlineDownloadStates[OfflineItemKey.article(article.articleId)],
+                                    onDownloadOffline = { onDownloadArticleOffline(article.articleId) }
                                 )
                             }
                         }

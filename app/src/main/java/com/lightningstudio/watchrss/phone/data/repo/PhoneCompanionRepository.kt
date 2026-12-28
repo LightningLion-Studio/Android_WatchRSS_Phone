@@ -2,7 +2,11 @@ package com.lightningstudio.watchrss.phone.data.repo
 
 import com.lightningstudio.watchrss.phone.data.book.BodyAuthority
 import com.lightningstudio.watchrss.phone.data.local.isArticleContentMarker
+import com.lightningstudio.watchrss.phone.data.local.hasReadableArticleBody
 import com.lightningstudio.watchrss.phone.cloud.compactCloudExcerpt
+import com.lightningstudio.watchrss.phone.connection.bluetooth.B2FileHashes
+import com.lightningstudio.watchrss.phone.connection.bluetooth.binaryFileHashes
+import com.lightningstudio.watchrss.phone.connection.bluetooth.b2.B2Exception
 import com.lightningstudio.watchrss.phone.connection.bluetooth.ArticleSyncBody
 import com.lightningstudio.watchrss.phone.connection.bluetooth.ArticleBodyMetadata
 import com.lightningstudio.watchrss.phone.connection.bluetooth.ArticleBodyRequest
@@ -13,6 +17,7 @@ import com.lightningstudio.watchrss.phone.connection.bluetooth.ChunkedArticlePay
 import com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneSyncConflictPlan
 import com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneSyncConflictResolution
 import com.lightningstudio.watchrss.phone.connection.bluetooth.PhoneSyncDeleteConflict
+import com.lightningstudio.watchrss.phone.data.db.B2ArticleDao
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleDao
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
 import com.lightningstudio.watchrss.phone.data.db.PhoneRssSourceDao
@@ -27,6 +32,7 @@ import com.lightningstudio.watchrss.phone.data.db.AppMetaEntity
 import com.lightningstudio.watchrss.phone.data.db.SyncPeerStateDao
 import com.lightningstudio.watchrss.phone.data.db.SyncPeerStateEntity
 import com.lightningstudio.watchrss.phone.data.importer.ImportedLocalContent
+import com.lightningstudio.watchrss.phone.data.importer.ImportedRssItem
 import com.lightningstudio.watchrss.phone.data.importer.ImportedRssSource
 import com.lightningstudio.watchrss.phone.data.importer.LocalContentImportKind
 import com.lightningstudio.watchrss.phone.data.importer.LocalContentImporter
@@ -35,6 +41,7 @@ import com.lightningstudio.watchrss.phone.data.importer.RssSourceImporter
 import com.lightningstudio.watchrss.phone.data.importer.WebArticleImporter
 import com.lightningstudio.watchrss.phone.data.local.ARTICLE_TEXT_CHUNK_BYTES
 import com.lightningstudio.watchrss.phone.data.local.ArticleContentStore
+import com.lightningstudio.watchrss.phone.data.local.FileArticleContentStore
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
 import com.lightningstudio.watchrss.phone.data.model.PhoneSavedItemType
 import com.lightningstudio.watchrss.phone.data.model.canRecoverSavedRssBodyFrom
@@ -45,9 +52,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -154,6 +161,10 @@ private object NoopAppMetaDao : AppMetaDao {
     override suspend fun getAll(): List<AppMetaEntity> = emptyList()
     override suspend fun deleteAll() = Unit
 }
+
+private const val LOCAL_BODY = "local-body"
+private const val REMOTE_BODY = "remote-body"
+private class MissingBinaryArticleFile : Exception()
 
 private const val CONTENT_CHANNEL_SORT_STEP = 10_000L
 private const val KEY_FIRST_USE_AT = "first_use_at"
@@ -264,18 +275,39 @@ class PhoneCompanionRepository(
         )
     }
 
-    fun observeArticle(articleId: String): Flow<PhoneArticleEntity?> {
-        return articleDao.observeById(articleId).map { article ->
-            withContext(Dispatchers.IO) {
+    fun observeArticle(articleId: String): Flow<PhoneArticleEntity?> = flow {
+        var cachedKey: Triple<String, String, String?>? = null
+        var cachedBody: Pair<String, String?>? = null
+        articleDao.observeById(articleId).collect { article ->
+            val resolved = withContext(Dispatchers.IO) {
                 article?.let { entity ->
                     val migrated = entity.migrateLegacyReadingPositionIfNeeded()
                     if (migrated.isFileBackedImportedText()) {
+                        cachedKey = null
+                        cachedBody = null
                         migrated
                     } else {
-                        migrated.hydrateExternalText()
+                        val key = Triple(migrated.contentHash, migrated.contentText, migrated.contentHtml)
+                        val body = if (cachedKey == key && cachedBody != null) {
+                            cachedBody!!
+                        } else {
+                            val hydrated = migrated.hydrateExternalText()
+                            val loaded = hydrated.contentText to hydrated.contentHtml
+                            if (loaded.first.isNotBlank() || !loaded.second.isNullOrBlank()) {
+                                cachedKey = key
+                                cachedBody = loaded
+                            }
+                            loaded
+                        }
+                        migrated.copy(contentText = body.first, contentHtml = body.second)
                     }
+                } ?: run {
+                    cachedKey = null
+                    cachedBody = null
+                    null
                 }
             }
+            emit(resolved)
         }
     }
 
@@ -289,6 +321,12 @@ class PhoneCompanionRepository(
                 migrated.hydrateExternalText()
             }
         }
+
+    internal suspend fun getArticleForReading(articleId: String): PhoneArticleEntity? = withContext(Dispatchers.IO) {
+        val article = getArticle(articleId) ?: return@withContext null
+        if (!article.deleted && books?.restoreChapterBodyForReading(articleId) == true) getArticle(articleId)
+        else article
+    }
 
     suspend fun compactCloudExcerpts(checkOwner: () -> Unit): Int = withContext(Dispatchers.IO) {
         var changed = 0
@@ -409,13 +447,155 @@ class PhoneCompanionRepository(
         store.prune(retainedMarkers)
     }
 
+    /**
+     * Keep only the newest [maxBytes] of ordinary RSS articles locally.
+     * Favorites, watch-later, independent saved articles, imported content, book chapters,
+     * and provenance-protected records are never evicted.
+     */
+    suspend fun pruneRssArticlesToByteLimit(
+        maxBytes: Long = DEFAULT_RSS_ARTICLE_RETENTION_BYTES
+    ): Int = withContext(Dispatchers.IO) {
+        require(maxBytes >= 0L) { "RSS 保留空间上限不能为负数" }
+        val candidates = articleDao.getRssRetentionCandidates()
+        if (candidates.isEmpty()) return@withContext 0
+        var retainedBytes = 0L
+        var exceeded = false
+        val evictIds = mutableListOf<String>()
+        candidates.forEach { candidate ->
+            if (exceeded) {
+                evictIds += candidate.articleId
+                return@forEach
+            }
+            val externalBytes = buildSet {
+                candidate.contentTextMarker?.let(::add)
+                candidate.contentHtmlMarker?.let(::add)
+            }.sumOf { marker ->
+                articleContentStore?.textChunkHandle(marker)?.byteLength ?: 0L
+            }
+            val entryBytes = (candidate.inlineBytes + externalBytes).coerceAtLeast(1L)
+            if (retainedBytes + entryBytes <= maxBytes) {
+                retainedBytes += entryBytes
+            } else {
+                exceeded = true
+                evictIds += candidate.articleId
+            }
+        }
+        if (evictIds.isEmpty()) return@withContext 0
+        evictIds.chunked(RSS_RETENTION_DELETE_BATCH_SIZE).forEach { batch ->
+            articleDao.deleteByIds(batch)
+        }
+        pruneUnreferencedArticleContent()
+        evictIds.size
+    }
+
+    internal suspend fun hasReadableImportedArticleBody(articleId: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val row = articleDao.getById(articleId) ?: return@withContext false
+            hasReadableArticleBody(row.url, row.contentText, row.contentHtml, articleContentStore)
+        }
+
+    internal suspend fun hasReadableLocalArticleBody(articleId: String): Boolean =
+        hasReadableImportedArticleBody(articleId)
+
+    internal suspend fun bookIdForArticle(articleId: String): String? = withContext(Dispatchers.IO) {
+        val row = articleDao.getBodyMetadataById(articleId)
+        books?.bookForArticle(articleId, row?.url)?.bookId
+    }
+
+    internal suspend fun saveOfflineArticleBody(
+        articleId: String,
+        contentText: String,
+        contentHtml: String?,
+        excerpt: String? = null,
+        siteName: String? = null,
+        imageUrl: String? = null,
+        contentHash: String? = null,
+        checkOwner: () -> Unit = {}
+    ): Boolean = withContext(Dispatchers.IO) {
+        checkOwner()
+        val existing = articleDao.getById(articleId) ?: return@withContext false
+        if (existing.deleted) return@withContext false
+        val normalizedText = contentText.trim()
+        val normalizedHtml = contentHtml?.takeIf { it.isNotBlank() }
+        if (normalizedText.isBlank() && normalizedHtml.isNullOrBlank()) return@withContext false
+        val nextExcerpt = existing.excerpt.ifBlank {
+            excerpt?.takeIf { it.isNotBlank() } ?: normalizedText.take(280)
+        }
+        val nextHash = contentHash?.takeIf { it.isNotBlank() }
+            ?: existing.contentHash.ifBlank {
+                com.lightningstudio.watchrss.phone.cloud.CloudSnapshotCodec.sha256(
+                    (normalizedHtml ?: normalizedText).toByteArray(Charsets.UTF_8)
+                )
+            }
+        val updated = existing.copy(
+            siteName = existing.siteName.ifBlank { siteName.orEmpty() },
+            excerpt = nextExcerpt,
+            contentText = normalizedText,
+            contentHtml = normalizedHtml,
+            imageUrl = existing.imageUrl ?: imageUrl,
+            contentHash = nextHash,
+            syncBodyHash = "",
+            syncBodyByteCount = 0L,
+            syncChunkSize = 0,
+            syncChunkHashesJson = "",
+            syncMetadataHash = ""
+        ).externalizeLargeLocalContent()
+        checkOwner()
+        articleDao.upsert(updated)
+        true
+    }
+
+    private val placeholderRepairs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** A web body saved as a WAF waiting page is refetched once per process when opened. */
+    internal suspend fun repairPlaceholderWebBody(article: PhoneArticleEntity): Boolean {
+        if (article.deleted || isArticleContentMarker(article.contentText)) return false
+        val text = article.contentText.ifBlank { article.contentHtml?.let { Jsoup.parse(it).text() }.orEmpty() }
+        if (!com.lightningstudio.watchrss.phone.data.importer.WafPlaceholder.matches(text)) return false
+        if (!placeholderRepairs.add(article.articleId)) return false
+        return try {
+            downloadWebArticleBodyOffline(article.articleId)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            placeholderRepairs.remove(article.articleId)
+            throw error
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    internal suspend fun downloadWebArticleBodyOffline(
+        articleId: String,
+        checkOwner: () -> Unit = {}
+    ): Boolean = withContext(Dispatchers.IO) {
+        checkOwner()
+        val existing = articleDao.getBodyMetadataById(articleId) ?: return@withContext false
+        if (existing.deleted) return@withContext false
+        val url = existing.url.trim()
+        if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
+            return@withContext false
+        }
+        if (ImportedContentIds.isImportedContentUrl(url)) return@withContext false
+        val imported = webArticleImporter(url)
+        saveOfflineArticleBody(
+            articleId = articleId,
+            contentText = imported.contentText,
+            contentHtml = imported.contentHtml,
+            excerpt = imported.excerpt,
+            siteName = imported.siteName,
+            imageUrl = imported.imageUrl,
+            contentHash = imported.contentHash,
+            checkOwner = checkOwner
+        )
+    }
+
     suspend fun getImportedTextReader(articleId: String): PhoneImportedTextReader? =
         withContext(Dispatchers.IO) {
             val store = articleContentStore ?: return@withContext null
             val article = articleDao.getById(articleId) ?: return@withContext null
             if (!article.isFileBackedImportedText(store)) return@withContext null
             val marker = article.contentText.takeIf(store::isMarker) ?: return@withContext null
-            val handle = store.textChunkHandle(marker, ARTICLE_TEXT_CHUNK_BYTES) ?: return@withContext null
+            val handle = store.textChunkHandle(marker, ARTICLE_TEXT_CHUNK_BYTES)
+                ?.takeIf { it.byteLength > 0 } ?: return@withContext null
             PhoneImportedTextReader(
                 marker = handle.marker,
                 byteLength = handle.byteLength,
@@ -430,32 +610,26 @@ class PhoneCompanionRepository(
 
     suspend fun markArticleRead(articleId: String, read: Boolean) = withContext(Dispatchers.IO) {
         articleProvenance?.guardEdit(articleId,JSONObject().put("operation","reading").put("isRead",read))
-        val article = articleDao.getById(articleId) ?: return@withContext
-        val at = maxOf(System.currentTimeMillis(), article.readingPositionChangedAt + 1)
-        articleDao.upsert(article.copy(sourceDeviceId = deviceId, isRead = read, readingPositionChangedAt = at))
+        val at = articleDao.setReadState(articleId, deviceId, read, System.currentTimeMillis()) ?: return@withContext
         recordArticleChange(articleId, "readingState", at)
     }
 
     suspend fun updateArticleReadingProgress(articleId: String, progress: Float) = withContext(Dispatchers.IO) {
-        if(articleProvenance?.stageReadingProgress(articleId,progress.coerceIn(0f,1f).toDouble())==true)return@withContext
-        val article = articleDao.getById(articleId) ?: return@withContext
         val clamped = progress.coerceIn(0f, 1f)
-        val byteLength = article.hydrateExternalText().contentText
-            .toByteArray(Charsets.UTF_8)
-            .size
-            .toLong()
-        val positionBytes = (byteLength.toDouble() * clamped.toDouble())
-            .roundToLong()
-            .coerceIn(0L, byteLength)
-        val changedAt = System.currentTimeMillis()
-        articleDao.updateReadingProgress(
-            articleId = articleId,
-            progress = clamped,
-            positionBytes = positionBytes,
-            positionContentHash = article.contentHash,
-            positionChangedAt = changedAt
-        )
-        recordArticleChange(articleId, "readingProgress", changedAt)
+        if (articleProvenance?.stageReadingProgress(articleId, clamped.toDouble()) == true) return@withContext
+        val at = articleDao.saveReadingPosition(articleId, clamped, System.currentTimeMillis()) { metadata ->
+            val storedLength = articleDao.contentTextByteLength(articleId)
+            // A marker fits within 160 bytes. Inline text never needs decoding to measure its length.
+            val byteLength = if (articleContentStore != null && storedLength in 1L..160L) {
+                val marker = articleDao.contentTextMarker(articleId)
+                if (marker != null && articleContentStore.isMarker(marker)) {
+                    articleContentStore.textChunkHandle(marker)?.byteLength
+                        ?: metadata.excerpt.toByteArray(Charsets.UTF_8).size.toLong()
+                } else storedLength
+            } else storedLength
+            (byteLength.toDouble() * clamped).roundToLong().coerceIn(0L, byteLength)
+        } ?: return@withContext
+        recordArticleChange(articleId, "readingProgress", at)
     }
 
     suspend fun importWebArticle(input: String): PhoneArticleEntity =
@@ -708,25 +882,8 @@ class PhoneCompanionRepository(
     suspend fun toggleSaved(article: PhoneArticleEntity, type: PhoneSavedItemType): PhoneArticleEntity =
         withContext(Dispatchers.IO) {
             articleProvenance?.guardEdit(article.articleId,JSONObject().put("operation","toggleSaved").put("type",type.name))
-            val current = articleDao.getById(article.articleId) ?: article
             val now = System.currentTimeMillis()
-            val updated = when (type) {
-                PhoneSavedItemType.FAVORITE -> current.copy(
-                    favoriteSaved = !current.favoriteSaved,
-                    favoriteChangedAt = now,
-                    favoriteSortOrder = if (!current.favoriteSaved) now else current.favoriteSortOrder,
-                    sourceDeviceId = deviceId,
-                    deleted = false
-                )
-                PhoneSavedItemType.WATCH_LATER -> current.copy(
-                    watchLaterSaved = !current.watchLaterSaved,
-                    watchLaterChangedAt = now,
-                    watchLaterSortOrder = if (!current.watchLaterSaved) now else current.watchLaterSortOrder,
-                    sourceDeviceId = deviceId,
-                    deleted = false
-                )
-            }.markDeletedIfEmpty(now)
-            articleDao.upsert(updated)
+            val updated = articleDao.toggleSavedState(article, deviceId, type == PhoneSavedItemType.FAVORITE, now)
             recordArticleChange(updated.articleId, "sourceState", now)
             updated
         }
@@ -777,7 +934,7 @@ class PhoneCompanionRepository(
         if (independentIndex != null && requestedSources.any { it.isPinned }) return
         val now = System.currentTimeMillis()
         val hasIndependentArticles = independentIndex != null &&
-            articleDao.getAllForSync().any { it.independentSaved && !it.deleted }
+            articleDao.hasIndependentSaved()
         val itemCount = orderedUrls.size + if (hasIndependentArticles) 1 else 0
         if (itemCount < 2) return
         val normalizedIndependentIndex = if (hasIndependentArticles) {
@@ -811,7 +968,8 @@ class PhoneCompanionRepository(
     }
 
     private suspend fun reorderIndependentArticles(rowSortOrder: Long, changedAt: Long) {
-        val articles = articleDao.getAllForSync()
+        // The order needs metadata only. Do not load each article body.
+        val articles = articleDao.getAllMetadataForSync()
             .filter { it.independentSaved && !it.deleted }
             .sortedWith(
                 compareByDescending<PhoneArticleEntity> { it.independentSortOrder }
@@ -829,7 +987,9 @@ class PhoneCompanionRepository(
                 deleted = false
             )
             if (updated != article) {
-                articleDao.upsert(updated)
+                articleDao.updateIndependentOrder(
+                    updated.articleId, updated.sourceDeviceId, updated.independentChangedAt, updated.independentSortOrder
+                )
                 recordArticleChange(updated.articleId, "sourceState", articleChangedAt)
             }
         }
@@ -898,9 +1058,17 @@ class PhoneCompanionRepository(
     suspend fun deleteRssSource(sourceUrl: String) = withContext(Dispatchers.IO) {
         articleDao.getByRssSourceUrl(sourceUrl).forEach { articleProvenance?.guardEdit(it.articleId,JSONObject().put("operation","deleteSource").put("url",sourceUrl)) }
         books?.ensureRegistered()
-        val source = rssSourceDao.getByUrl(sourceUrl) ?: return@withContext
         val now = System.currentTimeMillis()
-        if (ImportedContentIds.isImportedContentUrl(sourceUrl)) {
+        val isBookSource = ImportedContentIds.isImportedContentUrl(sourceUrl) ||
+            sourceUrl.startsWith("watchrss://book/")
+        val source = rssSourceDao.getByUrl(sourceUrl)
+        if (source == null) {
+            if (isBookSource) {
+                books?.markDeletedBySourceUrl(sourceUrl, now)
+            }
+            return@withContext
+        }
+        if (isBookSource) {
             articleDao.getByRssSourceUrl(sourceUrl)
                 .filterNot { it.deleted }
                 .forEachIndexed { index, article ->
@@ -918,6 +1086,9 @@ class PhoneCompanionRepository(
             )
         rssSourceDao.upsert(deletedSource)
         recordRssSourceChange(deletedSource.url, "delete", now)
+        if (isBookSource) {
+            books?.markDeletedBySourceUrl(sourceUrl, now)
+        }
     }
 
     suspend fun deleteArticle(articleId: String) = withContext(Dispatchers.IO) {
@@ -929,7 +1100,13 @@ class PhoneCompanionRepository(
         val deleted = current.markDeletedForStorage(now)
         articleDao.upsert(deleted)
         recordArticleChange(deleted.articleId, "delete", now)
-        if(mapping!=null && ImportedContentIds.isImportedTextArticleUrl(current.url))books?.markDeleted(mapping.bookId,now)
+        if (mapping != null) {
+            if (ImportedContentIds.isImportedTextArticleUrl(current.url)) {
+                books?.markDeleted(mapping.bookId, now)
+            } else {
+                books?.captureLocalChanges()
+            }
+        }
     }
 
     suspend fun clearImportedContent(): Int = withContext(Dispatchers.IO) {
@@ -951,9 +1128,9 @@ class PhoneCompanionRepository(
         appMetaDao.getString("ble_identity_mode:"+WebArticleImporter.sha256(peer)) != canonical.toString()
 
     private val bleIdentityMigrationKey="ble_rss_identity_dedup_v2"
-    internal suspend fun bluetoothIdentityProjection(canonical:Boolean):com.lightningstudio.watchrss.phone.connection.bluetooth.BluetoothArticleIdentityProjection {
+    internal suspend fun bluetoothIdentityProjection(canonical:Boolean, readOnly:Boolean=false):com.lightningstudio.watchrss.phone.connection.bluetooth.BluetoothArticleIdentityProjection {
         val aliases=legacyRssArticleIds().flatMap { (id,old)->old.map { it to id } }.toMap()
-        val indexed=if(canonical)bleDomains?.identities() else null
+        val indexed=if(canonical && !readOnly)bleDomains?.identities() else null
         return com.lightningstudio.watchrss.phone.connection.bluetooth.BluetoothArticleIdentityProjection(indexed?.rows?:articleDao.getAllMetadataForSync(),aliases,canonical,indexed?.legacy.orEmpty())
     }
 
@@ -973,6 +1150,34 @@ class PhoneCompanionRepository(
             migrateBluetoothAlias(old.articleId,candidates.single().articleId);changed++
         }
         appMetaDao.set(AppMetaEntity(bleIdentityMigrationKey,"done"));changed
+    }
+
+    private fun bluetoothRssDuplicates(rows: List<PhoneArticleEntity>): List<Pair<String, String>> =
+        rows.filter { !it.rssSourceUrl.isNullOrBlank() &&
+            !ImportedContentIds.isImportedContentUrl(it.rssSourceUrl) && !ImportedContentIds.isImportedContentUrl(it.url) }
+            .groupBy { it.rssSourceUrl to it.url }.values.mapNotNull { group ->
+                if (group.size != 2) return@mapNotNull null
+                val legacy = WebArticleImporter.stableArticleId(group.first().url)
+                if (group.none { it.articleId == legacy }) return@mapNotNull null
+                legacy to group.single { it.articleId != legacy }.articleId
+            }
+
+    /** The legacy path owns repair and registration. Route these candidates before freezing any body. */
+    internal suspend fun binaryLibraryNeedsLegacyPreparation(excludeBooks: Boolean): Boolean {
+        val rows = articleDao.getAllMetadataForSync()
+        if (appMetaDao.getString(bleIdentityMigrationKey) != "done" && bluetoothRssDuplicates(rows).isNotEmpty()) {
+            return true
+        }
+        if (excludeBooks && books != null && articleDao.unregisteredBookMetadata().isNotEmpty()) return true
+        val sources = rssSourceDao.getAllForSync()
+        val importedRows = if (bleDomains != null) articleDao.unregisteredBookMetadata() else rows
+        if (sources.none { it.url == ImportedContentIds.ROOT_SOURCE_URL } &&
+            liveImportedTextArticles(importedRows).isNotEmpty()) return true
+        return sources.any { source ->
+            source.deleted && ImportedContentIds.isImportedContentUrl(source.url) &&
+                if (ImportedContentIds.isImportedTextSourceUrl(source.url)) liveImportedTextArticles(importedRows).isNotEmpty()
+                else importedRows.any { !it.deleted && it.rssSourceUrl == source.url }
+        }
     }
 
     internal suspend fun acceptBluetoothAliases(manifest:List<ArticleSyncManifestEntry>):Map<String,String> {
@@ -1041,6 +1246,191 @@ class PhoneCompanionRepository(
             if(local==null || local.sourceDeviceId!=peer || appMetaDao.getString(echoPrefix(peer)+entry.articleId)!=articleSignature(local))retained+=entry
         }
         return retained
+    }
+
+    internal fun binaryArticleStorageReady(): Boolean =
+        articleContentStore is FileArticleContentStore
+
+    internal suspend fun freezeBinaryArticle(id: String, scratch: java.io.File, encoded: java.io.File,
+        includeBody: Boolean, work: () -> Unit): Pair<PhoneArticleEntity, B2FileHashes?>? {
+        val row = articleDao.getBodyMetadataById(id)?.takeIf { it.shouldSyncThroughLibrary() } ?: return null
+        articleProvenance?.requireExportable(id)
+        if (!includeBody || row.deleted) return row to null
+        val content = articleContentStore as? FileArticleContentStore
+        val htmlScratch = java.io.File(scratch, "source-html")
+        val textScratch = java.io.File(scratch, "source-text")
+        val (html, text) = try {
+            val html = copyBinaryArticleField(htmlScratch, content, work) { start, count ->
+                articleDao.getContentHtmlChunk(id, start, count)
+            }
+            val text = checkNotNull(copyBinaryArticleField(textScratch, content, work) { start, count ->
+                articleDao.getContentTextChunk(id, start, count)
+            })
+            html to text
+        } catch (_: MissingBinaryArticleFile) {
+            return row to null
+        }
+        val availability = row.copy(contentHtml = html?.takeIf { it.length() > 0L }?.name,
+            contentText = if (text.length() == 0L) "" else text.name)
+        if (availability.isMissingSavedRssBody() || availability.contentText.isEmpty() && availability.contentHtml == null) {
+            return row to null
+        }
+
+        ArticleSyncBody.writeFileBody(html, text, encoded.outputStream(), work)
+        val hashes = binaryFileHashes(encoded, work)
+        if (row.syncBodyHash.matches(Regex("[0-9a-f]{64}")) && hashes.sha256 != row.syncBodyHash) {
+            // The legacy encoder has emitted three gzip OS markers. Restore the
+            // original marker when the complete digest proves the same bytes.
+            java.io.RandomAccessFile(encoded, "rw").use { file ->
+                for (os in listOf(0, 3)) {
+                    file.seek(9)
+                    file.write(os)
+                    val compatible = binaryFileHashes(encoded, work)
+                    if (compatible.sha256 == row.syncBodyHash) return row to compatible
+                }
+                file.seek(9)
+                file.write(255)
+            }
+        }
+        return row to hashes
+    }
+
+    private suspend fun copyBinaryArticleField(target: java.io.File,
+        store: FileArticleContentStore?, work: () -> Unit,
+        read: suspend (Int, Int) -> ByteArray?): java.io.File? {
+        val blockBytes = 65536
+        var bytes = read(1, blockBytes) ?: return null
+        if (bytes.size < 256) {
+            val value = bytes.toString(Charsets.UTF_8)
+            if (isArticleContentMarker(value)) return store?.openTextFile(value)
+                ?: throw MissingBinaryArticleFile()
+        }
+        target.outputStream().use { output ->
+            var offset = 1
+            while (true) {
+                output.write(bytes)
+                offset += bytes.size
+                work()
+                if (offset > 32 * 1024 * 1024 + 1) {
+                    throw B2Exception("LIMIT_EXCEEDED")
+                }
+                if (bytes.size < blockBytes) break
+                bytes = checkNotNull(read(offset, blockBytes))
+            }
+        }
+        return target
+    }
+
+    internal suspend fun acceptBinaryArticleAlias(binary: B2ArticleDao, remote: PhoneArticleEntity, legacyIds: List<String>) {
+        if (remote.rssSourceUrl.isNullOrBlank() || ImportedContentIds.isImportedContentUrl(remote.rssSourceUrl)) return
+        val legacy = WebArticleImporter.stableArticleId(remote.url)
+        if (legacy == remote.articleId || legacy !in legacyIds) return
+        val old = articleDao.getBodyMetadataById(legacy) ?: return
+        if (old.url != remote.url || old.rssSourceUrl != remote.rssSourceUrl) return
+        articleProvenance?.requireExportable(legacy)
+        articleProvenance?.requireExportable(remote.articleId)
+        if (articleDao.getBodyMetadataById(remote.articleId) != null) throw B2Exception("BUSINESS_REJECTED")
+        binary.rekeyBinaryArticle(legacy, remote.articleId)
+        appMetaDao.set(AppMetaEntity(rssIdentityAliasPrefix() + legacy, remote.articleId))
+        appMetaDao.getString(conflictDecisionKey(legacy))?.let { decision ->
+            appMetaDao.set(AppMetaEntity(conflictDecisionKey(remote.articleId), decision))
+        }
+        recordArticleChange(remote.articleId, "bluetoothIdentityMigration", old.latestOperationAt())
+        if (old.sourceDeviceId == deviceId && syncChangeLogDao.lastConflictResolution(legacy) == old.latestOperationAt()) {
+            recordArticleChange(remote.articleId, "conflictResolution", old.latestOperationAt())
+        }
+    }
+
+    /** B2Receiver owns the FULL writer transaction for these rows and their APPLIED receipt. */
+    internal suspend fun applyBinaryArticle(binary: B2ArticleDao, payload: ChunkedArticlePayload, html: java.io.File?, text: java.io.File?): String {
+        val candidate = payload.article
+        val remote = books?.canonicalArticle(candidate) ?: candidate
+        articleProvenance?.requireExportable(remote.articleId)
+        // Query bounded prefixes only. The body winner is materialized as a reference below.
+        val local = articleDao.getBodyMetadataById(remote.articleId)
+        val store = articleContentStore as? FileArticleContentStore
+            ?: throw B2Exception("LOCAL_IO")
+        val htmlPrefix = local?.let { articleDao.getContentHtmlChunk(it.articleId, 1, 512)?.toString(Charsets.UTF_8) }
+        val textPrefix = local?.let { articleDao.getContentTextChunk(it.articleId, 1, 512)?.toString(Charsets.UTF_8) }.orEmpty()
+        fun present(prefix: String?) = !prefix.isNullOrEmpty() &&
+            (!isArticleContentMarker(prefix) || store.openTextFile(prefix)?.length()?.let { it > 0L } == true)
+        val localBody = present(htmlPrefix) || present(textPrefix)
+        val hasRemoteBody = text != null && (text.length() > 0L || (html?.length() ?: 0L) > 0L)
+        val localForMerge = local?.copy(contentHtml = LOCAL_BODY.takeIf { present(htmlPrefix) },
+            contentText = LOCAL_BODY.takeIf { present(textPrefix) }.orEmpty())
+        val remoteForMerge = remote.copy(contentHtml = REMOTE_BODY.takeIf { (html?.length() ?: 0L) > 0L },
+            contentText = REMOTE_BODY.takeIf { (text?.length() ?: 0L) > 0L }.orEmpty(),
+            syncBodyHash = payload.bodyHash.takeIf { hasRemoteBody }.orEmpty(),
+            syncBodyByteCount = if (hasRemoteBody) payload.bodyByteCount else 0L,
+            syncChunkSize = if (hasRemoteBody) payload.chunkSize else 0,
+            syncChunkHashesJson = if (hasRemoteBody) JSONArray(payload.chunkHashes).toString() else "")
+        val merged = localForMerge?.let { mergeArticleByLatest(it, remoteForMerge) } ?: remoteForMerge
+        val next = books?.constrainDeletion(merged) ?: merged
+        val retainLocalBody = localBody && (payload.metadataOnly || remote.deleted ||
+            next.contentText == LOCAL_BODY || next.contentHtml == LOCAL_BODY)
+        val useRemoteBody = !retainLocalBody && hasRemoteBody &&
+            (next.contentHtml == REMOTE_BODY || next.contentText == REMOTE_BODY)
+        val body = when {
+            retainLocalBody -> requireNotNull(local)
+            useRemoteBody -> remoteForMerge
+            else -> next.copy(syncBodyHash = "", syncBodyByteCount = 0L, syncChunkSize = 0, syncChunkHashesJson = "")
+        }
+        val result = next.copy(
+            contentHash = if (retainLocalBody) body.contentHash else next.contentHash,
+            contentHtml = null, contentText = "",
+            syncBodyHash = body.syncBodyHash, syncBodyByteCount = body.syncBodyByteCount,
+            syncChunkSize = body.syncChunkSize, syncChunkHashesJson = body.syncChunkHashesJson)
+        val committed = result.copy(syncMetadataHash = if (result.syncBodyHash.isBlank()) "" else ArticleSyncBody.metadataHashFor(result))
+        if (local != null && committed == local && !useRemoteBody) {
+            val remoteState = remoteForMerge.copy(contentHtml = null, contentText = "",
+                syncBodyHash = local.syncBodyHash, syncBodyByteCount = local.syncBodyByteCount,
+                syncChunkSize = local.syncChunkSize, syncChunkHashesJson = local.syncChunkHashesJson,
+                syncMetadataHash = local.syncMetadataHash)
+            val sameBody = !hasRemoteBody || payload.bodyHash == local.syncBodyHash
+            return if (sameBody && remoteState == local) "alreadyPresent" else "retainedLocal"
+        }
+        if (retainLocalBody) {
+            // Preserve even legacy inline bodies without decoding them through the JVM.
+            binary.updateBinaryArticleKeepingBody(committed)
+        } else {
+            val htmlRef = html?.takeIf { useRemoteBody }?.let { store.publishTextFile("${remote.articleId}-html", it) }
+            val textRef = text?.takeIf { useRemoteBody && it.length() > 0L }?.let { store.publishTextFile("${remote.articleId}-text", it) }.orEmpty()
+            articleDao.upsert(committed.copy(contentHtml = htmlRef, contentText = textRef))
+        }
+        recordArticleChange(committed.articleId, "merge", committed.latestOperationAt(), committed.sourceDeviceId)
+        val localVersionRetained = local != null && (
+            local.updatedAt > remote.updatedAt || local.deletedAt > remote.deletedAt ||
+                local.independentChangedAt > remote.independentChangedAt ||
+                local.favoriteChangedAt > remote.favoriteChangedAt || local.watchLaterChangedAt > remote.watchLaterChangedAt ||
+                local.readingPositionChangedAt > remote.readingPositionChangedAt
+            )
+        return if (localVersionRetained || hasRemoteBody && !useRemoteBody && payload.bodyHash != local?.syncBodyHash)
+            "retainedLocal" else "merged"
+    }
+
+    internal suspend fun applyBinaryRssSource(binary: B2ArticleDao, source: PhoneRssSourceEntity): String {
+        val local = rssSourceDao.getByUrl(source.url)
+        val compatible = local?.let {
+            source.copy(useOriginalContent = it.useOriginalContent, continuePlaybackInBackground = it.continuePlaybackInBackground)
+        } ?: source
+        if (compatible == local) return "alreadyPresent"
+        if (local != null && !compatible.isNewerThan(local)) return "retainedLocal"
+        if (compatible.deleted && ImportedContentIds.isImportedContentUrl(compatible.url)) {
+            var after: String? = null
+            var offset = 0
+            while (true) {
+                val page = binary.binarySourceArticlePage(compatible.url, after)
+                if (page.isEmpty()) break
+                for (article in page) {
+                    val index = offset++
+                    if (articleProvenance?.protected(article.articleId) == true) continue
+                    binary.updateBinaryArticleKeepingBody(article.applyRemoteSourceDelete(compatible, index))
+                }
+                after = page.last().articleId
+            }
+        }
+        rssSourceDao.upsert(compatible)
+        return "merged"
     }
 
     suspend fun getArticlesForSync(): List<PhoneArticleEntity> = withContext(Dispatchers.IO) {
@@ -1262,10 +1652,10 @@ class PhoneCompanionRepository(
             .toList()
         if (candidates.isEmpty()) return
 
-        val loggedChangedAt = syncChangeLogDao.maxChangedAtByEntityIds(
-            kind = SYNC_KIND_ARTICLE,
-            entityIds = candidates.map { it.articleId }
-        ).associate { it.entityId to it.changedAt }
+        val loggedChangedAt = candidates.map { it.articleId }
+            .chunked(SYNC_ID_QUERY_BATCH_SIZE)
+            .flatMap { syncChangeLogDao.maxChangedAtByEntityIds(SYNC_KIND_ARTICLE, it) }
+            .associate { it.entityId to it.changedAt }
         val now = System.currentTimeMillis()
         candidates.forEach { article ->
             val changedAt = article.latestOperationAt()
@@ -1695,7 +2085,8 @@ class PhoneCompanionRepository(
      */
     suspend fun finalizeAuthoritativeLibrarySnapshot(
         retainedArticleIds: Collection<String>,
-        retainedSourceUrls: Collection<String>
+        retainedSourceUrls: Collection<String>,
+        prune: Boolean = true
     ) = withContext(Dispatchers.IO) {
         articleProvenance?.requireExportable()
         val articleIds = retainedArticleIds.toHashSet()
@@ -1716,7 +2107,7 @@ class PhoneCompanionRepository(
         }
         savedItemDao.deleteAll()
         syncPeerStateDao.deleteAll()
-        pruneUnreferencedArticleContent()
+        if (prune) pruneUnreferencedArticleContent()
         removedArticles to removedSources
     }
 
@@ -1886,6 +2277,82 @@ class PhoneCompanionRepository(
         return stored
     }
 
+    private fun rssArticleId(imported: ImportedRssSource, item: ImportedRssItem): String =
+        if (ImportedContentIds.isImportedContentUrl(imported.url)) WebArticleImporter.stableArticleId(item.url)
+        else com.lightningstudio.watchrss.phone.cloud.CloudRssEntryIdentity.id(item.guid,item.identityLink,
+            item.contentHash ?: (item.contentHtml?.takeIf { it.isNotEmpty() } ?: item.contentText.takeIf { it.isNotEmpty() })?.let(WebArticleImporter::sha256),
+            item.title,item.dedupKey)
+
+    private fun rssCandidate(source: PhoneRssSourceEntity, item: ImportedRssItem, canonicalId: String, timestamp: Long) =
+        PhoneArticleEntity(
+            articleId = canonicalId,
+            sourceDeviceId = deviceId,
+            url = item.url,
+            title = item.title.ifBlank { item.url },
+            siteName = source.title,
+            excerpt = item.excerpt,
+            contentHtml = item.contentHtml,
+            contentText = item.contentText,
+            imageUrl = item.imageUrl,
+            contentHash = item.contentHash ?: WebArticleImporter.sha256(
+                item.contentHtml ?: item.contentText.ifBlank { item.url }
+            ),
+            importedAt = item.publishedAtMs ?: timestamp,
+            updatedAt = timestamp,
+            independentSaved = false,
+            independentChangedAt = 0L,
+            independentSortOrder = 0L,
+            rssSourceUrl = source.url,
+            rssSourceTitle = source.title,
+            favoriteSaved = false,
+            favoriteChangedAt = 0L,
+            favoriteSortOrder = 0L,
+            watchLaterSaved = false,
+            watchLaterChangedAt = 0L,
+            watchLaterSortOrder = 0L,
+            deleted = false,
+            deletedAt = 0L
+        )
+            // Normalize the feed preview before comparing against the stored row.
+            // Otherwise every refresh restores the long summary and stamps a new change.
+            .compactCloudExcerpt(timestamp, deviceId)
+
+    // Caller holds the Room write transaction. A delayed inventory may add cache rows
+    // only. It cannot subscribe, resurrect tombstones, rekey legacy rows or edit state.
+    internal suspend fun cacheNewRssEntries(
+        expected: PhoneRssSourceEntity,
+        feed: ImportedRssSource,
+        initializeReading: (PhoneArticleEntity) -> PhoneArticleEntity = { it }
+    ): Int {
+        if (expected.deleted || expected.url != feed.url || rssSourceDao.getByUrl(feed.url) != expected) return 0
+        val oldRows = articleDao.getBodyMetadataBySource(feed.url)
+        val seen = oldRows.mapTo(hashSetOf()) { it.articleId }
+        val byUrl = oldRows.associateBy { it.url }
+        val now = System.currentTimeMillis()
+        val fresh = feed.items.mapIndexedNotNull { index, item ->
+            if (ImportedContentIds.isImportedContentUrl(item.url)) return@mapIndexedNotNull null
+            val id = try { rssArticleId(feed, item) } catch (_: IllegalArgumentException) { return@mapIndexedNotNull null }
+            if (!seen.add(id)) return@mapIndexedNotNull null
+            val previous = byUrl[item.url]
+            if (previous != null && runCatching { WebArticleImporter.stableArticleId(item.url) == previous.articleId }
+                    .getOrDefault(false)) return@mapIndexedNotNull null
+            Triple(id, item, now - index)
+        }
+        var inserted = 0
+        for (batch in fresh.chunked(128)) {
+            // Other sources, private originals and tombstones own their IDs too.
+            val occupied = articleDao.getMetadataForSync(batch.map { it.first }).mapTo(hashSetOf()) { it.articleId }
+            val added = batch.mapNotNull { (id, item, timestamp) ->
+                if (id in occupied) return@mapNotNull null
+                initializeReading(rssCandidate(expected, item, id, timestamp))
+                    .withCurrentSyncMetadata().externalizeLargeLocalContent()
+            }
+            if (added.isNotEmpty()) articleDao.upsertAll(added)
+            inserted += added.size
+        }
+        return inserted
+    }
+
     private suspend fun saveImportedSource(
         imported: ImportedRssSource,
         replaceExistingArticles: Boolean = false,
@@ -1948,10 +2415,7 @@ class PhoneCompanionRepository(
         val articles = imported.items.mapIndexedNotNull { index, item ->
             val timestamp = now - index
             val canonicalId = try {
-                if (ImportedContentIds.isImportedContentUrl(imported.url)) WebArticleImporter.stableArticleId(item.url)
-                else com.lightningstudio.watchrss.phone.cloud.CloudRssEntryIdentity.id(item.guid,item.identityLink,
-                    item.contentHash ?: (item.contentHtml?.takeIf { it.isNotEmpty() } ?: item.contentText.takeIf { it.isNotEmpty() })?.let(WebArticleImporter::sha256),
-                    item.title,item.dedupKey)
+                rssArticleId(imported, item)
             } catch (_: IllegalArgumentException) { skippedArticleCount++;return@mapIndexedNotNull null }
             val legacy=existingByUrl[item.url]?.takeIf { old ->
                 old.rssSourceUrl==imported.url && old.articleId !in rekeyed &&
@@ -1970,38 +2434,7 @@ class PhoneCompanionRepository(
                 return@mapIndexedNotNull existingArticle
             }
             if (existingArticle!=null && existingArticle.articleId!=canonicalId) rekeyed[existingArticle.articleId]=canonicalId
-            val candidate = PhoneArticleEntity(
-                articleId = canonicalId,
-                sourceDeviceId = deviceId,
-                url = item.url,
-                title = item.title.ifBlank { item.url },
-                siteName = source.title,
-                excerpt = item.excerpt,
-                contentHtml = item.contentHtml,
-                contentText = item.contentText,
-                imageUrl = item.imageUrl,
-                contentHash = item.contentHash ?: WebArticleImporter.sha256(
-                    item.contentHtml ?: item.contentText.ifBlank { item.url }
-                ),
-                importedAt = timestamp,
-                updatedAt = timestamp,
-                independentSaved = false,
-                independentChangedAt = 0L,
-                independentSortOrder = 0L,
-                rssSourceUrl = source.url,
-                rssSourceTitle = source.title,
-                favoriteSaved = false,
-                favoriteChangedAt = 0L,
-                favoriteSortOrder = 0L,
-                watchLaterSaved = false,
-                watchLaterChangedAt = 0L,
-                watchLaterSortOrder = 0L,
-                deleted = false,
-                deletedAt = 0L
-            )
-                // Normalize the feed preview before comparing against the stored row.
-                // Otherwise every refresh restores the long summary and stamps a new change.
-                .compactCloudExcerpt(timestamp, deviceId)
+            val candidate = rssCandidate(source, item, canonicalId, timestamp)
                 .withRssLocalStateFrom(existingArticle?.hydrateExternalTextForWrite()?.copy(articleId=canonicalId))
                 .withCurrentSyncMetadata()
                 .externalizeLargeLocalContent()
@@ -2043,7 +2476,8 @@ class PhoneCompanionRepository(
             // Persist identity aliases first; if interrupted, old rows still protect their saved original.
             rekeyed.forEach { (oldId,newId) -> appMetaDao.set(AppMetaEntity(rssIdentityAliasPrefix()+oldId,newId)) }
             // Store replacements and retire their legacy rows in one transaction.
-            articleDao.upsertRssIdentityRows(articles,rekeyed.keys.filter { old -> articles.none { it.articleId==old } })
+            val incomingArticleIds = articles.mapTo(HashSet(articles.size)) { it.articleId }
+            articleDao.upsertRssIdentityRows(articles, rekeyed.keys.filter { it !in incomingArticleIds })
             if (recordSyncChanges) {
                 articles.forEach { article ->
                     val previous = existingByUrl[article.url]
@@ -2051,6 +2485,9 @@ class PhoneCompanionRepository(
                         recordArticleChange(article.articleId, "upsert", article.updatedAt)
                     }
                 }
+            }
+            if (!ImportedContentIds.isImportedContentUrl(imported.url)) {
+                pruneRssArticlesToByteLimit()
             }
         }
         return PhoneRssSourceImportResult(source, articles.size, skippedArticleCount)
@@ -2867,13 +3304,14 @@ class PhoneCompanionRepository(
         val positionBytes = (byteLength.toDouble() * readingProgress.toDouble())
             .roundToLong()
             .coerceIn(0L, byteLength)
-        articleDao.updateReadingProgress(
+        if (positionBytes <= 0L) return this
+        val updatedRows = articleDao.migrateLegacyReadingPosition(
             articleId = articleId,
             progress = readingProgress,
             positionBytes = positionBytes,
-            positionContentHash = contentHash,
-            positionChangedAt = 0L
+            positionContentHash = contentHash
         )
+        if (updatedRows <= 0) return this
         recordArticleChange(articleId, "readingPositionMigration")
         return copy(
             readingPositionBytes = positionBytes,
@@ -3125,6 +3563,8 @@ class PhoneCompanionRepository(
         private const val SYNC_KIND_ARTICLE = "article"
         private const val SYNC_KIND_RSS_SOURCE = "rssSource"
         private const val SYNC_ID_QUERY_BATCH_SIZE = 800
+        const val DEFAULT_RSS_ARTICLE_RETENTION_BYTES = 200L * 1024L * 1024L
+        private const val RSS_RETENTION_DELETE_BATCH_SIZE = 450
         private const val MAX_INLINE_CONTENT_CHARS = 100_000
         private const val MAX_REPAIRED_TITLE_CHARS = 80
         private const val MIN_HTML_TOC_LINKS = 3

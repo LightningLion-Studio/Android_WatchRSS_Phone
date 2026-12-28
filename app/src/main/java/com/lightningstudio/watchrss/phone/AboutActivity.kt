@@ -13,6 +13,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -24,6 +25,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lightningstudio.watchrss.phone.data.about.AboutSectionItem
 import com.lightningstudio.watchrss.phone.ui.AdaptiveContentFrame
 import com.lightningstudio.watchrss.phone.ui.AdaptiveWindowScope
 import com.lightningstudio.watchrss.phone.ui.adaptiveContentWidth
@@ -70,6 +72,11 @@ fun AboutScreen(
     onOpenPrivacyPolicy: () -> Unit,
     onBeianClick: () -> Unit
 ) {
+    val app = LocalContext.current.applicationContext as PhoneCompanionApplication
+    val remoteItems by produceState(emptyList<AboutSectionItem>(), app) {
+        value = app.container.aboutSectionRepository.load()
+    }
+    val context = LocalContext.current
     var visible by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
@@ -131,6 +138,16 @@ fun AboutScreen(
                                 description = "查看账号、同步、统计分析及第三方服务的数据处理说明",
                                 onClick = onOpenPrivacyPolicy
                             )
+                            if (remoteItems.isNotEmpty()) {
+                                RemoteAboutSection(remoteItems)
+                            }
+                            LegalDocumentSection(
+                                title = "付费服务协议",
+                                description = "查看手机版设备授权的付费内容与退款规则",
+                                onClick = {
+                                    context.startActivity(LegalDocumentActivity.createIntent(context, LegalDocument.PAID_SERVICE_AGREEMENT))
+                                }
+                            )
                             Spacer(modifier = Modifier.height(64.dp))
                         }
                     }
@@ -158,6 +175,34 @@ fun AboutScreen(
 }
 
 @Composable
+private fun RemoteAboutSection(items: List<AboutSectionItem>) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            for (item in items) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    item.title?.takeIf(String::isNotBlank)?.let { title ->
+                        Text(title, style = MaterialTheme.typography.titleSmall)
+                    }
+                    SelectionContainer {
+                        Text(
+                            text = item.body,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun AboutSection() {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -176,7 +221,7 @@ fun AboutSection() {
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "版本 1.0.1",
+                text = "版本 ${BuildConfig.VERSION_NAME}",
                 fontSize = 14.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -246,19 +291,29 @@ private fun BeianNumberText(onClick: () -> Unit) {
     val context = LocalContext.current
     val beianText = "浙ICP备2024111886号-5A"
 
-    Text(
-        text = beianText,
-        fontSize = 12.sp,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.roundedCombinedClickable(
-            shape = RoundedCornerShape(8.dp),
-            onClick = onClick,
-            onLongClick = {
-                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val clip = ClipData.newPlainText("备案号", beianText)
-                clipboard.setPrimaryClip(clip)
-                Toast.makeText(context, "备案号已复制", Toast.LENGTH_SHORT).show()
-            }
+    Box(
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .roundedCombinedClickable(
+                shape = RoundedCornerShape(8.dp),
+                onClickLabel = "查看备案信息",
+                role = androidx.compose.ui.semantics.Role.Button,
+                onLongClickLabel = "复制备案号",
+                onClick = onClick,
+                onLongClick = {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    val clip = ClipData.newPlainText("备案号", beianText)
+                    clipboard.setPrimaryClip(clip)
+                    LatestToast.show(context, "备案号已复制")
+                }
+            )
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = beianText,
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-    )
+    }
 }

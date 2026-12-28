@@ -1,9 +1,80 @@
 package com.lightningstudio.watchrss.phone.cloud
 
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 
 class CloudDashboardTest {
+    @Test fun v3PartialSyncPreservesReasonAndNeverOffersRedundantAuthorization() {
+        for (reason in com.lightningstudio.watchrss.phone.syncv3.SyncV3PendingReason.values()) {
+            val ui = cloudDashboardPresentation(true, true, false, CloudSyncPhase.IDLE, member,
+                syncMessage = reason.message, syncReason = reason.code)
+            if (reason == com.lightningstudio.watchrss.phone.syncv3.SyncV3PendingReason.ATTACHMENT_RECOVERY) {
+                assertEquals("正文已同步", ui.status)
+                assertTrue(ui.detail!!.startsWith("附件待找回"))
+                assertTrue(ui.detail!!.contains("保留原图"))
+                assertEquals("重试同步", ui.actionLabel)
+                continue
+            }
+            assertEquals("同步未完成", ui.status)
+            assertEquals(reason.message, ui.detail)
+            assertNotEquals("授权此手机", ui.actionLabel)
+        }
+    }
+
+    @Test fun legacyRecordFailureAndTimeoutEndLoading() = runTest {
+        assertEquals(LegacyCloudRecordStatus.UNAVAILABLE,
+            readLegacyCloudRecordStatus { throw CloudHttpException(426, "fixture") })
+        assertEquals(LegacyCloudRecordStatus.UNAVAILABLE, readLegacyCloudRecordStatus { awaitCancellation() })
+        assertEquals(LegacyCloudRecordStatus.DISABLED, readLegacyCloudRecordStatus { false })
+        assertEquals(LegacyCloudRecordStatus.ENABLED, readLegacyCloudRecordStatus { true })
+    }
+
+    @Test fun blockedCloudShowsItsReasonEvenBeforeQuotaLoads() {
+        for (reason in listOf("not_announced", "feature_disabled")) {
+            val message = SyncV2View.errorText(reason)
+            val value = cloudDashboardPresentation(true, true, false, CloudSyncPhase.BLOCKED, null,
+                syncMessage = message, syncReason = reason)
+            assertEquals("云同步暂不可用", value.status)
+            assertEquals(message, value.detail)
+            assertEquals("重试同步", value.actionLabel)
+        }
+    }
+
+    @Test fun fix2SyncTimeoutStaysVisibleWithUnreadableQuotaOrWithoutAKey() {
+        val message = SyncV2View.errorText("sync_timeout")
+        for ((hasKey, quota) in listOf(true to member.copy(readable = false), false to member)) {
+            val value = cloudDashboardPresentation(true, hasKey, false, CloudSyncPhase.ERROR, quota,
+                syncMessage = message, syncReason = "sync_timeout")
+            assertEquals("同步未完成", value.status)
+            assertEquals(message, value.detail)
+            assertEquals("重试同步", value.actionLabel)
+        }
+    }
+
+    @Test fun fix3OwnerConflictTakesPriorityOverTimeoutRetry() {
+        val timeout = SyncV2View.errorText("sync_timeout")
+        val presentation = cloudDashboardPresentation(true, true, false, CloudSyncPhase.ERROR, member,
+            syncMessage = timeout, syncReason = "sync_timeout")
+        var syncs = 0
+        var choices = 0
+        runCloudDashboardAction(
+            ownerConflict = true, actionLabel = presentation.actionLabel,
+            quotaFailed = false, chooseOwner = { choices++ }, refreshQuota = { fail("unexpected quota refresh") },
+            retrySync = { syncs++ }, openAccount = { fail("unexpected navigation") }
+        )
+        assertEquals(0, syncs)
+        assertEquals(1, choices)
+    }
+
+    @Test fun recordsConsentOffersSetupInsteadOfNetworkRetry() {
+        val value = cloudDashboardPresentation(true, true, false, CloudSyncPhase.ERROR, member,
+            recordsConsentRequired = true)
+        assertEquals("云端状态同步未启用", value.status)
+        assertEquals("启用云端状态同步", value.actionLabel)
+        assertFalse(value.detail.orEmpty().contains("网络"))
+    }
     private val member = CloudMemberState("member", true, true, true, 1000, 300, 200, 30, null, null)
     @Test fun `only stale session errors trigger possession refresh, revoked device never reclaims`() {
         assertTrue(isRefreshableCloudDeviceSessionError("device_session_revoked"))

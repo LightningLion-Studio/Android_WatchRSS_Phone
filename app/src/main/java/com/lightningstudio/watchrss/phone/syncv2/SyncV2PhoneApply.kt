@@ -1,6 +1,7 @@
 package com.lightningstudio.watchrss.phone.syncv2
 
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.lightningstudio.watchrss.phone.data.book.bookSourceUrl
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -20,11 +21,32 @@ internal class SyncV2PhoneApply(private val db:SupportSQLiteDatabase) {
         val supplied=values.keys().asSequence().toSet()
         // A complete new Room row uses the existing storage types. Unknown wire fields never
         // become columns; projection sidecars retain their authenticated representation.
-        fun argument(v:Any?):Any?=when(v){JSONObject.NULL->null;is Boolean->if(v)1L else 0L;else->v}
-        val existing=db.controlQuery("SELECT 1 FROM `$table` WHERE ${keys.joinToString(" AND "){"`$it`=?"}}",keys.map{argument(values.get(it))}.toTypedArray()).use{it.moveToFirst()}
-        if(existing) {
-            val updates=columns.map{it.first}.filter{it in supplied && it !in keys}
-            if(updates.isNotEmpty())db.execSQL("UPDATE `$table` SET ${updates.joinToString(","){"`$it`=?"}} WHERE ${keys.joinToString(" AND "){"`$it`=?"}} AND (${updates.joinToString(" OR "){"`$it` IS NOT ?"}})",(updates+keys+updates).map{argument(values.get(it))}.toTypedArray())
+        // The V3 receiver shares this writer. Bind note text as UTF-8 in both the
+        // assignment and the no-change check, retaining the original TEXT affinity.
+        fun noteText(name: String) = when (table) {
+            "notes" -> name == "title" || name == "markdown" || name == "plainText" || name == "baseMarkdown"
+            "note_conflicts" -> name == "baseMarkdown" || name == "localMarkdown" || name == "remoteMarkdown"
+            else -> false
+        }
+        fun slot(name: String) = if (noteText(name)) "CAST(? AS TEXT)" else "?"
+        fun argument(name: String, value: Any?): Any? = when (value) {
+            JSONObject.NULL -> null
+            is Boolean -> if (value) 1L else 0L
+            is String -> if (noteText(name)) value.toByteArray() else value
+            else -> value
+        }
+        val where = keys.joinToString(" AND ") { "`$it`=?" }
+        val identity = keys.map { argument(it, values.get(it)) }
+        val existing = db.controlQuery("SELECT 1 FROM `$table` WHERE $where", identity.toTypedArray()).use { it.moveToFirst() }
+        if (existing) {
+            val updates = columns.map { it.first }.filter { it in supplied && it !in keys }
+            if (updates.isNotEmpty()) {
+                val fields = updates.joinToString(",") { "`$it`=${slot(it)}" }
+                val changed = updates.joinToString(" OR ") { "`$it` IS NOT ${slot(it)}" }
+                val arguments = updates.map { argument(it, values.get(it)) }
+                db.execSQL("UPDATE `$table` SET $fields WHERE $where AND ($changed)",
+                    (arguments + identity + arguments).toTypedArray())
+            }
             return
         }
         val row=columns.associate{(name,type,required)->name to when {
@@ -34,30 +56,41 @@ internal class SyncV2PhoneApply(private val db:SupportSQLiteDatabase) {
             else->0L
         }}
         val names=row.keys.toList();val updates=names.filter{it !in keys}
-        db.execSQL("INSERT INTO `$table` (${names.joinToString(","){"`$it`"}}) VALUES(${names.joinToString(","){"?"}}) ON CONFLICT(${keys.joinToString(","){"`$it`"}}) DO UPDATE SET ${updates.joinToString(","){"`$it`=excluded.`$it`"}}",names.map { name ->when(val v=row[name]) {JSONObject.NULL->null;is Boolean->if(v)1L else 0L;else->v}}.toTypedArray())
+        val fields = names.joinToString(",") { "`$it`" }
+        val primary = keys.joinToString(",") { "`$it`" }
+        val assignments = updates.joinToString(",") { "`$it`=excluded.`$it`" }
+        db.execSQL("INSERT INTO `$table` ($fields) VALUES(${names.joinToString(",") { slot(it) }}) " +
+            "ON CONFLICT($primary) DO UPDATE SET $assignments",
+            names.map { argument(it, row[it]) }.toTypedArray())
     }
     /** Normal same-generation input is a monotone conflict channel. Explicit account
      * replacement uses the exact selected snapshot instead. Wire provenance stays separate. */
     fun effective(before:List<JSONObject>,target:List<JSONObject>,replaceConflicts:Boolean):List<JSONObject> {
-        if(replaceConflicts)return target
         val known=before.indexRows()
         val present=target.map{it.getJSONObject("meta").getString("entityKey")}.toSet()
-        for((entity,record)in known)if(entity !in present && record.getJSONObject("meta").getString("kind")=="note" &&
-            record.getJSONObject("value").getJSONObject("noteConflicts").getJSONArray("records").length()!=0)SyncV2Codec.fail("closure_incomplete")
+        for((entity,record)in known)if(!replaceConflicts && entity !in present && record.getJSONObject("meta").getString("kind")=="note" &&
+            (SyncV2NoteConflicts.declared(record.optJSONObject("value"))?.getJSONArray("records")?.length() ?: 0)>0)SyncV2Codec.fail("closure_incomplete")
         return target.mapRows {incoming->
-            val m=incoming.getJSONObject("meta");val old=known[m.getString("entityKey")]
-            // F1/R3: an isolated wire row has no value and never joins, validates or reads a body.
-            if(m.getString("kind")!="note" || old==null || incoming.has(SyncV2NoteWiring.ISOLATED_KEY))incoming else {
-                val value=JSONObject(incoming.getJSONObject("value").toString())
-                val set=SyncV2NoteConflicts.merge(old.getJSONObject("value").getJSONObject("noteConflicts"),value.getJSONObject("noteConflicts"),m.getString("logicalId"))
-                if(SyncV2Codec.canonical(set)==SyncV2Codec.canonical(value.getJSONObject("noteConflicts")))incoming else {
-                    value.put("noteConflicts",set)
-                    val pair=SyncV2Business.split("note",m.getString("logicalId"),m.getString("entityKey"),value,null)
-                    pair.meta.put("addedAtSource",m.getString("addedAtSource"))
-                    JSONObject(incoming.toString()).put("value",value).put("meta",pair.meta).put("state",pair.state)
-                        .put("wire",JSONObject(incoming.toString()))
-                }
+            val meta=incoming.getJSONObject("meta")
+            if(meta.getString("kind")!="note" || incoming.has(SyncV2NoteWiring.ISOLATED_KEY))return@mapRows incoming
+            val entity=meta.getString("entityKey")
+            val noteId=meta.getString("logicalId")
+            val value=incoming.getJSONObject("value")
+            val received=SyncV2NoteConflicts.declared(value)
+            val previous=SyncV2NoteConflicts.declared(known[entity]?.optJSONObject("value"))
+            // Missing is unknown. Preserve local facts in the same generation and keep the
+            // authenticated incoming row separate from the effective Room value.
+            val set=when {
+                received==null -> previous?.takeIf{!replaceConflicts && it.getJSONArray("records").length()>0}
+                replaceConflicts || previous==null -> SyncV2NoteConflicts.normalize(received,noteId)
+                else -> SyncV2NoteConflicts.merge(previous,received,noteId)
             }
+            if(set==null || SyncV2Codec.canonical(set)==SyncV2Codec.canonical(received))return@mapRows incoming
+            val effective=JSONObject(value.toString()).put("noteConflicts",set)
+            val pair=SyncV2Business.split("note",noteId,entity,effective,null)
+            pair.meta.put("addedAtSource",meta.getString("addedAtSource"))
+            JSONObject(incoming.toString()).put("value",effective).put("meta",pair.meta).put("state",pair.state)
+                .put("wire",JSONObject(incoming.toString()))
         }
     }
     fun validate(rows:List<JSONObject>) {
@@ -70,20 +103,27 @@ internal class SyncV2PhoneApply(private val db:SupportSQLiteDatabase) {
             if(!row.has("value")||row.has(SyncV2NoteWiring.ISOLATED_KEY))continue
             val value=row.getJSONObject("value");val kind=meta.getString("kind")
             if(SyncV2Business.logicalId(kind,value)!=meta.getString("logicalId"))SyncV2Codec.fail("identity_conflict")
-            val split=SyncV2Business.split(kind,meta.getString("logicalId"),meta.getString("entityKey"),value,null)
-            SyncV2Business.join(kind,split.meta,split.state)
+            if(kind=="note" && !value.has("noteConflicts")) {
+                val state=row.getJSONObject("state")
+                if(SyncV2NoteConflicts.read(state,meta.getString("logicalId"),meta.getString("entityKey"))!=null ||
+                    SyncV2Codec.canonical(SyncV2Business.join(kind,meta,state))!=SyncV2Codec.canonical(value))SyncV2Codec.fail("invalid_schema")
+            }else {
+                val split=SyncV2Business.split(kind,meta.getString("logicalId"),meta.getString("entityKey"),value,null)
+                SyncV2Business.join(kind,split.meta,split.state)
+            }
             if(kind!="rss-state" && SyncV2Schema.domains.none{it.kind==kind})SyncV2Codec.fail("unsupported_feature")
         }
     }
     /** Call only from accountWriter, after preparation and its final whole-state CAS. */
-    fun apply(before:List<JSONObject>,target:List<JSONObject>):SyncV2RssApply? {
+    fun apply(before:List<JSONObject>,target:List<JSONObject>,heldOriginals:Set<String> = emptySet()):SyncV2RssApply? {
         check(db.inTransaction());validate(target)
-        val keep=target.map{it.getJSONObject("meta").getString("entityKey")}.toSet()
+        val keep=target.map{it.getJSONObject("meta").getString("entityKey")}.toSet()+heldOriginals
         for(row in before) {
             val meta=row.getJSONObject("meta");if(meta.getString("entityKey") in keep)continue
             if(meta.getString("kind")=="rss-state")continue
             val d=SyncV2Schema.domains.single{it.kind==meta.getString("kind")};val id=meta.getString("logicalId")
             db.execSQL("DELETE FROM `${d.table}` WHERE (${d.key})=?",arrayOf(id))
+            if(d.kind=="asset")db.execSQL("DELETE FROM ${SyncV2NoteAssetNames.aliases} WHERE storageKey=?",arrayOf(id))
             if(d.kind=="note")db.execSQL("DELETE FROM note_conflicts WHERE noteId=?",arrayOf(id))
             if(d.kind=="book")db.execSQL("DELETE FROM imported_book_chapters WHERE bookId=?",arrayOf(id))
         }
@@ -92,7 +132,7 @@ internal class SyncV2PhoneApply(private val db:SupportSQLiteDatabase) {
         for(record in target) {
             val meta=record.getJSONObject("meta");val kind=meta.getString("kind")
             // F1/R3: an isolated row applies no business body: the local Room row survives untouched.
-            if(!record.has("value")||record.has(SyncV2NoteWiring.ISOLATED_KEY))continue
+            if(meta.getString("entityKey") in heldOriginals || !record.has("value") || record.has(SyncV2NoteWiring.ISOLATED_KEY))continue
             val v=JSONObject(record.getJSONObject("value").toString())
             // A quarantined source may retain a local body after its edit was saved as a
             // fork. Reopening it must restore the authenticated note even if its candidate
@@ -113,13 +153,15 @@ internal class SyncV2PhoneApply(private val db:SupportSQLiteDatabase) {
                 "book"->{
                     val old=scalar("imported_books","bookId",v.getString("bookId"))
                     val row=JSONObject().put("bookId",v.get("bookId")).put("stateJson",SyncV2LocalJson.canonical(v))
+                        .put("sourceUrl", bookSourceUrl(v) ?: JSONObject.NULL)
                     if(old==null)row.put("packageSha256","").put("packageBytes",0)
                     upsert("imported_books",listOf("bookId"),row)
                 }
                 "book-reading"->upsert("imported_book_reading",listOf("bookId","chapterIndex"),JSONObject().put("bookId",v.get("bookId")).put("chapterIndex",v.get("chapterIndex")).put("stateJson",SyncV2LocalJson.canonical(v)))
                 "note"->{
-                    val conflicts=v.optJSONObject("noteConflicts")?:SyncV2Codec.fail("unsupported_feature")
                     upsert("notes",listOf("noteId"),v)
+                    val declared=SyncV2NoteConflicts.declared(v)?:continue
+                    val conflicts=SyncV2NoteConflicts.normalize(declared,v.getString("noteId"))
                     // A confirmed cloud choice may replace the current conflict channel. The
                     // discarded local channel is part of the encrypted minimal recovery value.
                     val a=conflicts.getJSONArray("records");val ids=(0 until a.length()).map{a.getJSONObject(it).getString("conflictId")}.toSet()
@@ -128,13 +170,21 @@ internal class SyncV2PhoneApply(private val db:SupportSQLiteDatabase) {
                     for(i in 0 until a.length())upsert("note_conflicts",listOf("conflictId"),a.getJSONObject(i))
                 }
                 "asset"->{
-                    val id=v.getString("assetId");val old=scalar("note_assets","assetId",id)
-                    val linked=notes.firstOrNull{r->com.lightningstudio.watchrss.phone.connection.bluetooth.NoteAssetSyncPayload.referencedStorageKeys(r.getJSONObject("value").getString("markdown")).any{it.substringBeforeLast('.')==id}}
-                    val storage=linked?.let{r->com.lightningstudio.watchrss.phone.connection.bluetooth.NoteAssetSyncPayload.referencedStorageKeys(r.getJSONObject("value").getString("markdown")).first{it.substringBeforeLast('.')==id}}?:"syncv2-${meta.getString("entityKey") }"
-                    val row=JSONObject().put("assetId",id).put("mimeType",v.get("mime")).put("displayName",v.get("originalFilename"))
+                    val storage=v.getString("assetId");SyncV2BodyCodec.name("asset",storage)
+                    val old=scalar("note_assets","storageKey",storage)
+                    val alias=if(old==null)scalar(SyncV2NoteAssetNames.aliases,"storageKey",storage)else null
+                    val row=JSONObject().put("assetId",old?.getString("assetId")?:java.util.UUID.randomUUID().toString())
+                        .put("mimeType",v.get("mime")).put("displayName",v.get("originalFilename"))
                         .put("createdAt",v.get("updatedAt")).put("deleted",v.get("deleted")).put("deletedAt",v.get("deletedAt"))
-                    if(old==null)row.put("noteId",linked?.getJSONObject("value")?.getString("noteId")?:"").put("storageKey",storage)
-                        .put("sha256","syncv2:${meta.getString("entityKey")}").put("byteCount",0).put("isOriginal",false)
+                    if(alias!=null) {
+                        SyncV2NoteAssetNames.saveAlias(db,row.put("storageKey",storage))
+                        continue
+                    }
+                    if(old==null) {
+                        val linked=notes.firstOrNull{r->SyncV2BodyRepository.noteReferences(r.getJSONObject("value")).contains(storage)}
+                        row.put("noteId",linked?.getJSONObject("value")?.getString("noteId")?:"").put("storageKey",storage)
+                            .put("sha256","syncv2:${meta.getString("entityKey")}").put("byteCount",0).put("isOriginal",false)
+                    }
                     upsert("note_assets",listOf("assetId"),row)
                 }
             }

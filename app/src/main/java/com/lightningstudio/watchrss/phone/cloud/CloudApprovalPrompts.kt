@@ -10,45 +10,114 @@ import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
 import android.widget.Toast
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import org.json.JSONObject
 
 /**
  * Foreground approver prompts. A pending request only announces itself; keys are wrapped
  * after the user starts, compares the 8-digit code and explicitly confirms the match.
  */
-class CloudApprovalPrompts(private val service: () -> PhoneCloudSyncService, private val owner: () -> String?, private val allowed: () -> Boolean) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+class CloudApprovalPrompts internal constructor(
+    private val approvalsProvider: () -> CloudApprovalV2,
+    private val owner: () -> String?,
+    private val allowed: () -> Boolean,
+    private val canApprove: () -> Boolean,
+    private val idlePollIntervalMs: Long = DEFAULT_IDLE_POLL_INTERVAL_MS,
+    private val busyPollIntervalMs: Long = DEFAULT_BUSY_POLL_INTERVAL_MS,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+    private val onWait: ((Long) -> Unit)? = null
+) {
+    constructor(
+        service: () -> PhoneCloudSyncService,
+        owner: () -> String?,
+        allowed: () -> Boolean
+    ) : this(
+        approvalsProvider = { service().approvals },
+        owner = owner,
+        allowed = allowed,
+        canApprove = { service().canApprovePendingRequests() }
+    )
+
     private var job: Job? = null
     private var dialog: AlertDialog? = null
     private var shown: String? = null
     private var actionInFlight = false
     private val pollRetries = CloudApprovalPollRetries()
     private val ignored = mutableSetOf<String>()
+    private val nudges = Channel<Unit>(Channel.CONFLATED)
 
     fun resume(activity: Activity) {
         pause()
+        while (nudges.tryReceive().isSuccess) Unit
         job = scope.launch {
             pollRetries.succeeded()
+            var discoverFailures = 0
             while (isActive && !activity.isFinishing && !activity.isDestroyed) {
-                if (actionInFlight) { delay(250); continue }
-                val approvals = service().approvals
+                if (actionInFlight) { delay(ACTION_RETRY_DELAY_MS); continue }
+                val approvals = approvalsProvider()
                 val state = approvals.state.value
                 val busy = state.phase in setOf(CloudApprovalPhase.WAITING, CloudApprovalPhase.COMPARE)
-                if (allowed() && owner() != null && !(state.isRequester && busy)) {
-                    try { if (busy) approvals.poll() else approvals.discover(); pollRetries.succeeded() }
-                    catch (e: CancellationException) { throw e }
-                    catch (e: Exception) {
-                        if (busy && pollRetries.retry(e)) { delay(pollRetries.delayMillis); continue }
-                        if (busy) fail(activity, approvals)
+                val canPoll = allowed() && owner() != null && !(state.isRequester && busy) && (busy || canApprove())
+                if (canPoll) {
+                    while (nudges.tryReceive().isSuccess) Unit
+                    var nextDelayMs = if (busy) busyPollIntervalMs else idlePollIntervalMs
+                    try {
+                        if (busy) approvals.poll() else approvals.discover()
+                        pollRetries.succeeded()
+                        discoverFailures = 0
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (busy && pollRetries.retry(e)) {
+                            delay(pollRetries.delayMillis)
+                            continue
+                        }
+                        if (busy) {
+                            fail(activity, approvals)
+                        } else {
+                            discoverFailures = (discoverFailures + 1).coerceAtMost(4)
+                            nextDelayMs = discoverBackoffMillis(e, discoverFailures)
+                        }
                     }
                     render(activity, approvals)
-                } else if (!state.isRequester) close()
-                delay(if (busy) 1_500 else 15_000)
+                    awaitNextPoll(nextDelayMs)
+                } else {
+                    discoverFailures = 0
+                    if (!state.isRequester) close()
+                    awaitNextPoll(idlePollIntervalMs)
+                }
             }
         }
     }
 
+    fun nudge() {
+        nudges.trySend(Unit)
+    }
+
     fun pause() { job?.cancel(); job = null; close() }
+
+    private suspend fun awaitNextPoll(waitMs: Long) {
+        val clamped = waitMs.coerceAtLeast(0L)
+        onWait?.invoke(clamped)
+        withTimeoutOrNull(clamped) {
+            nudges.receive()
+        }
+    }
+
+    private fun discoverBackoffMillis(error: Exception, failures: Int): Long = when {
+        error is CloudHttpException && error.status == 429 -> RATE_LIMIT_IDLE_BACKOFF_MS
+        error is CloudDeviceAuthorizationException ||
+            (error is CloudHttpException && error.status in setOf(401, 403)) -> MAX_IDLE_ERROR_BACKOFF_MS
+        else -> (idlePollIntervalMs shl (failures - 1).coerceAtMost(3)).coerceAtMost(MAX_IDLE_ERROR_BACKOFF_MS)
+    }
+
+    internal companion object {
+        const val DEFAULT_IDLE_POLL_INTERVAL_MS = 3_000L
+        const val DEFAULT_BUSY_POLL_INTERVAL_MS = 1_500L
+        const val ACTION_RETRY_DELAY_MS = 250L
+        const val MAX_IDLE_ERROR_BACKOFF_MS = 15_000L
+        const val RATE_LIMIT_IDLE_BACKOFF_MS = 30_000L
+    }
 
     private fun close() { dialog?.setOnDismissListener(null); dialog?.dismiss(); dialog = null; shown = null }
 

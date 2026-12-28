@@ -1,5 +1,6 @@
 package com.lightningstudio.watchrss.phone.connection.bluetooth
 
+
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
 import com.lightningstudio.watchrss.phone.data.db.PhoneRssSourceEntity
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
@@ -62,6 +63,25 @@ data class LibrarySyncCursor(
 )
 
 object LibrarySyncPayload {
+    const val ARTICLE_CHECKPOINT_FEATURE = "supportsLibraryArticleCheckpoints"
+    fun wantsArticleCheckpoint(frames: List<JSONObject>, index: Int): Boolean {
+        val current = frames[index].optJSONArray("articles")
+        val next = frames.getOrNull(index + 1)?.optJSONArray("articles")
+        return current == null || current.length() == 0 || next == null || next.length() == 0 ||
+            current.getJSONObject(current.length() - 1).optString("articleId") != next.getJSONObject(0).optString("articleId")
+    }
+    fun articleBatchAck(direction: String, index: Int, articles: Int): JSONObject = JSONObject().apply {
+        put("version", 14); put("action", "ack"); put("phase", "libraryBatch")
+        put("direction", direction); put("batchIndex", index); put("success", true); put("applied", true)
+        put("confirmedArticles", articles)
+    }
+    fun requireArticleBatchAck(frame: JSONObject, direction: String, index: Int, articles: Int) {
+        require(frame.optString("action") == "ack" && frame.optString("phase") == "libraryBatch" &&
+            frame.optString("direction") == direction && frame.optInt("batchIndex", -1) == index &&
+            frame.optBoolean("success") && frame.optBoolean("applied") && frame.optInt("confirmedArticles", -1) == articles) {
+            "资料批次确认不匹配"
+        }
+    }
     const val PROTOCOL_VERSION = 14
     const val MIN_SUPPORTED_WATCH_PROTOCOL_VERSION = 13
     const val LEGACY_PROTOCOL_VERSION = 4
@@ -104,11 +124,16 @@ object LibrarySyncPayload {
         put("success", true)
     }
 
-    fun buildProbeRequest(deviceId: String): JSONObject {
+    fun buildProbeRequest(deviceId: String): JSONObject =
+        buildProbeRequest(deviceId, System.currentTimeMillis(), false, false)
+
+    internal fun buildProbeRequest(deviceId: String, sentAt: Long, noteParts: Boolean, chunkResume: Boolean): JSONObject {
         return JSONObject().apply {
             put("version", PROTOCOL_VERSION)
             put("action", BluetoothSyncProtocol.ACTION_SYNC_LIBRARY)
             advertiseBleSyncV2()
+            if (chunkResume) put("supportsLegacyChunkResumeV1",true)
+            if (noteParts) put(NotePartsSync.FEATURE,true)
             put("phase", PHASE_PROBE)
             put("supportsArticleBatches", true)
             put(FIELD_SUPPORTS_MANIFEST_BATCHES, true)
@@ -122,7 +147,7 @@ object LibrarySyncPayload {
             put(BluetoothSyncProtocol.FIELD_SUPPORTS_PERSISTENT_SESSION, true)
             put(FIELD_SUPPORTS_TRANSFER_BYTE_PROGRESS, true)
             put("deviceId", deviceId)
-            put("sentAt", System.currentTimeMillis())
+            put("sentAt", sentAt)
         }
     }
 
@@ -231,7 +256,7 @@ object LibrarySyncPayload {
     fun buildManifestFrames(payload: JSONObject): List<JSONObject> {
         require(payload.optString("phase") == PHASE_MANIFEST) { "只能分批资料库清单消息" }
         payload.put(FIELD_SUPPORTS_MANIFEST_BATCHES, true)
-        if (BluetoothSyncProtocol.encodedSize(payload) <= BluetoothSyncProtocol.MAX_FRAME_BYTES) {
+        if (BluetoothSyncProtocol.encodedSize(payload) <= MANIFEST_BATCH_TARGET_BYTES) {
             return listOf(payload)
         }
 
@@ -268,9 +293,9 @@ object LibrarySyncPayload {
             "资料库清单批次数过多：$batchCount"
         }
         val totalArticles = payload.optJSONArray("articleManifest")?.length() ?: 0
-        val header = JSONObject(payload.toString()).apply {
-            MANIFEST_ARRAY_FIELDS.forEach { field ->
-                if (has(field)) put(field, JSONArray())
+        val header = JSONObject().apply {
+            payload.keys().forEach { field ->
+                put(field, if (field in MANIFEST_ARRAY_FIELDS) JSONArray() else payload.get(field))
             }
             putManifestBatchFields(0, batchCount, totalArticles)
         }
@@ -403,23 +428,18 @@ object LibrarySyncPayload {
         if (!useBatches) {
             return listOf(buildChunkedArticlesRequest(deviceId, articleItems.toList(), bodyRequests))
         }
-        return buildArticleFrames(
-            articleItems = articleItems,
-            totalArticles = null
-        ) { array, batchIndex, batchCount, totalArticles ->
-            JSONObject().apply {
-                put("version", PROTOCOL_VERSION)
-                put("action", BluetoothSyncProtocol.ACTION_SYNC_LIBRARY)
-                put("phase", PHASE_ARTICLES)
-                put("deviceId", deviceId)
-                put("sentAt", System.currentTimeMillis())
-                put("articles", array)
-                if (batchIndex == 0) {
-                    put("bodyRequests", bodyRequests.toBodyRequestJsonArray())
-                }
-                putBatchFields(batchIndex, batchCount, totalArticles)
-            }
+        val sizedBodyRequests = bodyRequests.map { request ->
+            val json = request.toBodyRequestJson()
+            SizedArticleItem(
+                payload = json,
+                estimatedBytes = BluetoothSyncProtocol.encodedSize(json).toLong()
+            )
         }
+        return buildChunkedArticleRequestBatches(
+            deviceId = deviceId,
+            articleItems = articleItems,
+            bodyRequestItems = sizedBodyRequests
+        )
     }
 
     fun buildEmptyArticlesProbeRequest(deviceId: String): JSONObject =
@@ -967,6 +987,177 @@ object LibrarySyncPayload {
         val payload: JSONObject
     )
 
+    private data class ChunkedArticleRequestBatch(
+        val articles: List<SizedArticleItem>,
+        val bodyRequests: List<SizedArticleItem>
+    )
+
+    private fun buildChunkedArticleRequestBatches(
+        deviceId: String,
+        articleItems: Sequence<JSONObject>,
+        bodyRequestItems: List<SizedArticleItem>
+    ): List<JSONObject> {
+        val batches = mutableListOf<ChunkedArticleRequestBatch>()
+        var currentBodyRequests = mutableListOf<SizedArticleItem>()
+        var currentBodyRequestBytes = 0L
+
+        bodyRequestItems.forEach { requestItem ->
+            val requestBytes = requestItem.estimatedBytes
+            if (
+                currentBodyRequests.isNotEmpty() &&
+                estimateArticleFrameWireBytes(
+                    articleBytes = 0L,
+                    itemCount = 0,
+                    extraBytes = currentBodyRequestBytes + requestBytes,
+                    extraItemCount = currentBodyRequests.size + 1
+                ) > ARTICLE_BATCH_TARGET_BYTES
+            ) {
+                batches += ChunkedArticleRequestBatch(
+                    articles = emptyList(),
+                    bodyRequests = currentBodyRequests
+                )
+                currentBodyRequests = mutableListOf(requestItem)
+                currentBodyRequestBytes = requestBytes
+            } else {
+                currentBodyRequests.add(requestItem)
+                currentBodyRequestBytes += requestBytes
+            }
+        }
+
+        var currentArticles = mutableListOf<SizedArticleItem>()
+        var currentArticleBytes = 0L
+        var articleItemCount = 0
+        articleItems.forEach { article ->
+            articleItemCount += 1
+            val item = SizedArticleItem(
+                payload = article,
+                estimatedBytes = article.estimatedArticleItemBytes()
+            )
+            val articleSize = item.estimatedBytes
+            val hasPendingItems = currentArticles.isNotEmpty() || currentBodyRequests.isNotEmpty()
+            if (
+                hasPendingItems &&
+                estimateArticleFrameWireBytes(
+                    articleBytes = currentArticleBytes + articleSize,
+                    itemCount = currentArticles.size + 1,
+                    extraBytes = currentBodyRequestBytes,
+                    extraItemCount = currentBodyRequests.size
+                ) > ARTICLE_BATCH_TARGET_BYTES
+            ) {
+                batches += ChunkedArticleRequestBatch(
+                    articles = currentArticles,
+                    bodyRequests = currentBodyRequests
+                )
+                currentArticles = mutableListOf(item)
+                currentArticleBytes = articleSize
+                currentBodyRequests = mutableListOf()
+                currentBodyRequestBytes = 0L
+            } else {
+                currentArticles.add(item)
+                currentArticleBytes += articleSize
+            }
+        }
+        if (currentArticles.isNotEmpty() || currentBodyRequests.isNotEmpty()) {
+            batches += ChunkedArticleRequestBatch(
+                articles = currentArticles,
+                bodyRequests = currentBodyRequests
+            )
+        }
+
+        if (batches.isEmpty()) {
+            return listOf(
+                JSONObject().apply {
+                    put("version", PROTOCOL_VERSION)
+                    put("action", BluetoothSyncProtocol.ACTION_SYNC_LIBRARY)
+                    put("phase", PHASE_ARTICLES)
+                    put("deviceId", deviceId)
+                    put("sentAt", System.currentTimeMillis())
+                    put("articles", JSONArray())
+                    put("bodyRequests", JSONArray())
+                    putBatchFields(0, 1, 0)
+                }
+            ).withBatchWireByteHints()
+        }
+
+        while (true) {
+            val batchCount = batches.size.coerceAtLeast(1)
+            val payloads = batches.mapIndexed { index, batch ->
+                JSONObject().apply {
+                    put("version", PROTOCOL_VERSION)
+                    put("action", BluetoothSyncProtocol.ACTION_SYNC_LIBRARY)
+                    put("phase", PHASE_ARTICLES)
+                    put("deviceId", deviceId)
+                    put("sentAt", System.currentTimeMillis())
+                    put("articles", batch.articles.toPayloadJsonArray())
+                    if (batch.bodyRequests.isNotEmpty() || index == 0) {
+                        put("bodyRequests", batch.bodyRequests.toPayloadJsonArray())
+                    }
+                    putBatchFields(index, batchCount, articleItemCount)
+                }
+            }
+            val estimatedPayloadBytes = batches.map { batch ->
+                estimateArticleFramePayloadBytes(
+                    articleBytes = batch.articles.sumOf { it.estimatedBytes },
+                    itemCount = batch.articles.size,
+                    extraBytes = batch.bodyRequests.sumOf { it.estimatedBytes },
+                    extraItemCount = batch.bodyRequests.size
+                )
+            }
+            val oversizedIndex = estimatedPayloadBytes.indexOfFirst { payloadBytes ->
+                payloadBytes > BluetoothSyncProtocol.MAX_FRAME_BYTES
+            }
+            if (oversizedIndex < 0) return payloads.withEstimatedBatchWireByteHints(estimatedPayloadBytes)
+            val oversized = batches[oversizedIndex]
+            val totalItems = oversized.articles.size + oversized.bodyRequests.size
+            require(totalItems > 1) {
+                val payloadSize = estimatedPayloadBytes[oversizedIndex]
+                val label = oversized.articles.firstOrNull()?.payload?.let {
+                    it.optString("title").ifBlank { it.optString("url") }.take(40)
+                } ?: oversized.bodyRequests.firstOrNull()?.payload?.optString("articleId").orEmpty().take(40)
+                "单篇文章同步消息过大：$label（约 $payloadSize 字节）"
+            }
+            if (oversized.bodyRequests.isNotEmpty() && oversized.articles.isNotEmpty()) {
+                batches[oversizedIndex] = ChunkedArticleRequestBatch(
+                    articles = emptyList(),
+                    bodyRequests = oversized.bodyRequests
+                )
+                batches.add(
+                    oversizedIndex + 1,
+                    ChunkedArticleRequestBatch(
+                        articles = oversized.articles,
+                        bodyRequests = emptyList()
+                    )
+                )
+            } else if (oversized.articles.size > 1) {
+                val midpoint = oversized.articles.size / 2
+                batches[oversizedIndex] = ChunkedArticleRequestBatch(
+                    articles = oversized.articles.take(midpoint),
+                    bodyRequests = emptyList()
+                )
+                batches.add(
+                    oversizedIndex + 1,
+                    ChunkedArticleRequestBatch(
+                        articles = oversized.articles.drop(midpoint),
+                        bodyRequests = emptyList()
+                    )
+                )
+            } else {
+                val midpoint = oversized.bodyRequests.size / 2
+                batches[oversizedIndex] = ChunkedArticleRequestBatch(
+                    articles = emptyList(),
+                    bodyRequests = oversized.bodyRequests.take(midpoint)
+                )
+                batches.add(
+                    oversizedIndex + 1,
+                    ChunkedArticleRequestBatch(
+                        articles = emptyList(),
+                        bodyRequests = oversized.bodyRequests.drop(midpoint)
+                    )
+                )
+            }
+        }
+    }
+
     private fun buildArticleFrames(
         articleItems: Sequence<JSONObject>,
         totalArticles: Int?,
@@ -983,7 +1174,13 @@ object LibrarySyncPayload {
                 estimatedBytes = article.estimatedArticleItemBytes()
             )
             val articleSize = item.estimatedBytes
-            if (current.isNotEmpty() && currentBytes + articleSize > ARTICLE_BATCH_TARGET_BYTES) {
+            if (
+                current.isNotEmpty() &&
+                estimateArticleFrameWireBytes(
+                    articleBytes = currentBytes + articleSize,
+                    itemCount = current.size + 1
+                ) > ARTICLE_BATCH_TARGET_BYTES
+            ) {
                 chunks += current
                 current = mutableListOf(item)
                 currentBytes = articleSize
@@ -1116,10 +1313,26 @@ object LibrarySyncPayload {
         return dataBytes + ESTIMATED_CHUNKED_ARTICLE_JSON_OVERHEAD_BYTES
     }
 
-    private fun estimateArticleFramePayloadBytes(articleBytes: Long, itemCount: Int): Long {
-        val arrayCommaBytes = (itemCount - 1).coerceAtLeast(0).toLong()
-        return articleBytes + arrayCommaBytes + ESTIMATED_FRAME_JSON_OVERHEAD_BYTES
+    private fun estimateArticleFramePayloadBytes(
+        articleBytes: Long,
+        itemCount: Int,
+        extraBytes: Long = 0L,
+        extraItemCount: Int = 0
+    ): Long {
+        val arrayCommaBytes = (itemCount - 1).coerceAtLeast(0).toLong() +
+            (extraItemCount - 1).coerceAtLeast(0).toLong()
+        return articleBytes + extraBytes + arrayCommaBytes + ESTIMATED_FRAME_JSON_OVERHEAD_BYTES
     }
+
+    private fun estimateArticleFrameWireBytes(
+        articleBytes: Long,
+        itemCount: Int,
+        extraBytes: Long = 0L,
+        extraItemCount: Int = 0
+    ): Long =
+        estimateArticleFramePayloadBytes(articleBytes, itemCount, extraBytes, extraItemCount) +
+            ESTIMATED_BATCH_WIRE_HINT_BYTES +
+            BluetoothSyncProtocol.LENGTH_PREFIX_BYTES
 
     private fun JSONObject.putBatchFields(
         batchIndex: Int?,
@@ -1318,6 +1531,22 @@ object LibrarySyncPayload {
         return this
     }
 
+    internal fun binaryArticleMetadata(article: PhoneArticleEntity, body: ArticleBodyMetadata?,
+        metadataOnly: Boolean, aliases: Map<String, List<String>>): JSONObject =
+        article.toJson(includeBody = false).withAliases(aliases).put("body", JSONObject()
+            .put("bodyHash", body?.bodyHash.orEmpty())
+            .put("bodyByteCount", body?.bodyByteCount ?: 0)
+            .put("chunkSize", body?.chunkSize ?: 0)
+            .put("chunkHashes", JSONArray(body?.chunkHashes.orEmpty()))
+            .put("metadataOnly", metadataOnly))
+
+    internal fun binaryRssMetadata(source: PhoneRssSourceEntity): JSONObject = source.toJson().apply {
+        remove("useOriginalContent")
+        remove("continuePlaybackInBackground")
+        put("siteUrl", source.siteUrl ?: JSONObject.NULL)
+        put("imageUrl", source.imageUrl ?: JSONObject.NULL)
+    }
+
     private fun PhoneArticleEntity.toChunkedJson(
         payload: ChunkedArticlePayload,
         chunks: List<ArticleBodyChunk>
@@ -1385,17 +1614,18 @@ object LibrarySyncPayload {
         }
     }
 
+    private fun ArticleBodyRequest.toBodyRequestJson(): JSONObject =
+        JSONObject().apply {
+            put("articleId", articleId)
+            put("bodyHash", bodyHash)
+            put("chunkIndexes", JSONArray(chunkIndexes))
+            put("metadataOnly", metadataOnly)
+        }
+
     private fun List<ArticleBodyRequest>.toBodyRequestJsonArray(): JSONArray {
         return JSONArray().also { array ->
             forEach { request ->
-                array.put(
-                    JSONObject().apply {
-                        put("articleId", request.articleId)
-                        put("bodyHash", request.bodyHash)
-                        put("chunkIndexes", JSONArray(request.chunkIndexes))
-                        put("metadataOnly", request.metadataOnly)
-                    }
-                )
+                array.put(request.toBodyRequestJson())
             }
         }
     }
@@ -1618,8 +1848,8 @@ object LibrarySyncPayload {
         return value.toFloat().coerceIn(0f, 1f)
     }
 
-    private const val ARTICLE_BATCH_TARGET_BYTES = 512 * 1024
-    private const val MANIFEST_BATCH_TARGET_BYTES = 1024 * 1024L
+    internal const val ARTICLE_BATCH_TARGET_BYTES = 256 * 1024
+    private const val MANIFEST_BATCH_TARGET_BYTES = 192 * 1024L
     private const val RESPONSE_PROGRESS_HEADER_MIN_BODY_BYTES = 16 * 1024
     private const val MAX_DECOMPRESSED_TEXT_BYTES = 32 * 1024 * 1024
     private const val EXACT_CHUNKED_ARTICLE_SIZE_MAX_BYTES = 64 * 1024L

@@ -18,11 +18,13 @@ sealed interface PairingCloudPreparation {
     val epoch:String
     data class Ready(override val epoch:String):PairingCloudPreparation
     data class NeedsKey(override val epoch:String,val existingCloud:Boolean):PairingCloudPreparation
+    data object AccountOnly:PairingCloudPreparation { override val epoch:String = "" }
 }
 data class PairingOwner(val userId:String,val backendBaseUrl:String,val epoch:String?,val phoneMasked:String="")
 enum class PairingCameraPermission { NOT_REQUESTED, REQUEST_REQUIRED, GRANTED, DENIED, BLOCKED }
 sealed interface WatchPairingState {
     data object Idle:WatchPairingState
+    data class NeedsLogin(val message:String="请先登录腕上RSS账号"):WatchPairingState
     data object PreparingCloud:WatchPairingState
     data class NeedsKey(val existingCloud:Boolean):WatchPairingState
     data class Scanning(val permission:PairingCameraPermission):WatchPairingState
@@ -67,6 +69,8 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
     val confirmation:StateFlow<PairingConfirmation> = mutableConfirmation.asStateFlow()
     private val consentWake=Channel<Unit>(Channel.CONFLATED)
     private var consent:PairingConsentReceipt?=null
+    private var confirmationSequenceMax=PairingUxCodec.SEQUENCE_MAX
+    private var confirmationStatusCount=0
     private var pendingStatus:JSONObject?=null
     private var accountConflict=false
     private var replacing=false
@@ -86,12 +90,15 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
     private var issued:WatchDeviceToken?=null
     private var configureMessage:JSONObject?=null
     private var grant:PairingCloudGrant?=null
-    private var bound=false;private var cloudReady=false;private var finished=false;private var sasConfirmed=false
+    private var bound=false;private var cloudReady=false;private var finished=false;private var sasConfirmed=false;private var deliverCloudKey=true
+    private var universalMode=false;private var deferredCloudPreparation=false
+    private var lastDeepLinkUri:String?=null;private var pendingDeepLinkUri:String?=null;private var pendingDeepLinkRouter:UniversalQrScanRouter?=null
     private val observer=workScope.launch {
         ports.changes.collect {
             if(owner!=null && !sameOwner()) { invalidate("账号或云资料库已变化，请重新开始扫码绑定");return@collect }
-            if(watchQrJob?.isActive==true && !sameWatchQrOwner()) clearWatchQrRequest()
+            if (mutableWatchQrRequest.value != null && !sameWatchQrOwner()) restartWatchQrForOwner()
             if(state.value is WatchPairingState.NeedsKey && work?.isActive!=true) prepareScan()
+            if(state.value is WatchPairingState.NeedsLogin && work?.isActive!=true && ports.currentOwner()!=null) resumePendingDeepLinkIfLoggedIn()
         }
     }
     private fun sameOwner():Boolean {
@@ -109,7 +116,7 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
             catch(error:Exception) {
                 if(generation.get()==ticket) {
                     val revoked=error.accountHttpErrorCode()=="device_revoked"
-                    val ended=revoked || (error is PairingException && error.code in setOf("watch_rejected","pairing_expired","pairing_upgrade_required")) ||
+                    val ended=revoked || (error is PairingException && error.code in setOf("watch_rejected","pairing_expired","pairing_upgrade_required","pairing_confirmation_expired","pairing_renegotiation_rejected")) ||
                         (error is PairingPeerException && (!replacing || error.peerCode in setOf("pairing_rejected","watch_rejected","device_revoked","pairing_identity_changed","pairing_confirmation_expired","pairing_upgrade_required"))) ||
                         (error is PairingHttpException && error.status in setOf(404,410))
                     if(ended)this@WatchPairingViewModel.cancel()
@@ -126,6 +133,70 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
         if(owner==null) {mutable.value=WatchPairingState.Failed("请先登录腕上RSS账号",false);return}
         requestWatchQrAgain()
         prepareScan()
+    }
+    /** Universal scanner opens the camera immediately without blocking on cloud-sync detection. */
+    fun startUniversalScan(cameraPermissionGranted: Boolean = false) {
+        resetPairing()
+        universalMode = true
+        deferredCloudPreparation = true
+        cameraGranted = cameraPermissionGranted
+        owner = ports.currentOwner()
+        mutable.value = WatchPairingState.Scanning(
+            if (cameraGranted) PairingCameraPermission.GRANTED else PairingCameraPermission.REQUEST_REQUIRED
+        )
+    }
+    /** Direct entry from a `wrss-pair:` DeepLink without forcing camera permission first. */
+    fun startDeepLinkPairing(
+        rawUri: String,
+        router: UniversalQrScanRouter = UniversalQrScanRouter(now = now)
+    ): Boolean {
+        val normalized = WatchPairingDeepLink.normalize(rawUri) ?: return false
+        if (normalized == lastDeepLinkUri && state.value !is WatchPairingState.Idle) {
+            return false
+        }
+        resetPairing()
+        universalMode = true
+        deferredCloudPreparation = true
+        lastDeepLinkUri = normalized
+        val currentOwner = ports.currentOwner()
+        if (currentOwner == null) {
+            pendingDeepLinkUri = normalized
+            pendingDeepLinkRouter = router
+            mutable.value = WatchPairingState.NeedsLogin()
+            return true
+        }
+        owner = currentOwner
+        return when (val route = router.route(normalized)) {
+            is UniversalQrScanRoute.WatchPairing -> {
+                val descriptor = route.qr
+                launchWork { ticket ->
+                    try {
+                        qr = descriptor
+                        channel = ports.openChannel(descriptor, requireNotNull(owner))
+                        connectAndPrepare(ticket)
+                    } catch (error: Throwable) {
+                        if (qr == null) descriptor.destroy()
+                        throw error
+                    }
+                }
+                true
+            }
+            is UniversalQrScanRoute.Unsupported -> {
+                mutable.value = WatchPairingState.Failed(route.message, canRetry = true)
+                true
+            }
+        }
+    }
+    /** Resumes a DeepLink that arrived while logged out once the user finishes signing in. */
+    fun resumePendingDeepLinkIfLoggedIn(): Boolean {
+        if (state.value !is WatchPairingState.NeedsLogin) return false
+        val uri = pendingDeepLinkUri ?: return false
+        if (ports.currentOwner() == null) return false
+        val router = pendingDeepLinkRouter ?: UniversalQrScanRouter(now = now)
+        pendingDeepLinkUri = null
+        pendingDeepLinkRouter = null
+        lastDeepLinkUri = null
+        return startDeepLinkPairing(uri, router)
     }
     /** Once per retained ViewModel. Lead calls on Activity entry; camera permission remains user initiated. */
     fun onPageEntered() {
@@ -154,17 +225,32 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
             catch(_:TimeoutCancellationException) { WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NO_RESPONSE) }
             catch(cancelled:CancellationException) { throw cancelled }
             catch(_:Exception) { WatchQrRequest.NotOpened(WatchQrNotOpenedReason.NO_RESPONSE) }
-            if(watchQrGeneration.get()==ticket && sameWatchQrOwner()) mutableWatchQrRequest.value=result
+            if (watchQrGeneration.get() == ticket) {
+                if (sameWatchQrOwner()) mutableWatchQrRequest.value = result
+                else restartWatchQrForOwner()
+            }
         }
     }
+    fun onBluetoothPermissionGranted() {
+        if (mutableWatchQrRequest.value == WatchQrRequest.NotOpened(WatchQrNotOpenedReason.PERMISSION_MISSING))
+            requestWatchQr()
+    }
+
+    private fun restartWatchQrForOwner() {
+        clearWatchQrRequest()
+        if (pageEntered) requestWatchQr()
+    }
+
     private fun prepareScan()=launchWork { ticket ->
         mutable.value=WatchPairingState.PreparingCloud
         val cloud=ports.prepareCloud(requireNotNull(owner));check(ticket)
-        owner=requireNotNull(owner).copy(epoch=cloud.epoch)
+        deliverCloudKey=cloud !is PairingCloudPreparation.AccountOnly
+        if(deliverCloudKey)owner=requireNotNull(owner).copy(epoch=cloud.epoch)
         check(ticket)
         mutable.value=when(cloud) {
             is PairingCloudPreparation.NeedsKey -> WatchPairingState.NeedsKey(cloud.existingCloud)
-            is PairingCloudPreparation.Ready -> WatchPairingState.Scanning(if(cameraGranted)PairingCameraPermission.GRANTED else PairingCameraPermission.REQUEST_REQUIRED)
+            is PairingCloudPreparation.Ready,
+            PairingCloudPreparation.AccountOnly -> WatchPairingState.Scanning(if(cameraGranted)PairingCameraPermission.GRANTED else PairingCameraPermission.REQUEST_REQUIRED)
         }
     }
     fun onCameraPermissionResult(granted:Boolean,canAskAgain:Boolean=true) {
@@ -172,13 +258,65 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
         cameraGranted=granted
         mutable.value=WatchPairingState.Scanning(when {granted->PairingCameraPermission.GRANTED;canAskAgain->PairingCameraPermission.DENIED;else->PairingCameraPermission.BLOCKED})
     }
+    fun onScannerFailure(message: String, canRetry: Boolean = true) {
+        if (state.value !is WatchPairingState.Scanning) return
+        mutable.value = WatchPairingState.Failed(message, canRetry)
+    }
+
     /** Capture once per camera binding so queued frames from an abandoned scan cannot enter a new scan. */
     fun qrCallback():(String)->Unit {
         val ticket=generation.get()
         return { raw -> if(generation.get()==ticket)onQrDecoded(raw) }
     }
+    /** Capture once per camera binding and route decoded QR text through [router]. */
+    fun universalQrCallback(
+        router: UniversalQrScanRouter = UniversalQrScanRouter(now = now),
+        onUnsupported: (UniversalQrScanRoute.Unsupported) -> Unit
+    ): (String) -> Unit {
+        val ticket = generation.get()
+        return { raw ->
+            if (generation.get() == ticket &&
+                (state.value as? WatchPairingState.Scanning)?.permission == PairingCameraPermission.GRANTED
+            ) {
+                when (val route = router.route(raw)) {
+                    is UniversalQrScanRoute.WatchPairing -> onPairingQrDecoded(route.qr)
+                    is UniversalQrScanRoute.Unsupported -> onUnsupported(route)
+                }
+            }
+        }
+    }
+    fun onPairingQrDecoded(descriptor: WatchPairingQr) {
+        if ((state.value as? WatchPairingState.Scanning)?.permission != PairingCameraPermission.GRANTED) {
+            descriptor.destroy()
+            return
+        }
+        if (owner == null) {
+            owner = ports.currentOwner()
+            if (owner == null) {
+                descriptor.destroy()
+                mutable.value = WatchPairingState.Failed("请先登录腕上RSS账号", false)
+                return
+            }
+        }
+        launchWork { ticket ->
+            if (state.value !is WatchPairingState.Scanning) {
+                descriptor.destroy()
+                return@launchWork
+            }
+            qr = descriptor
+            channel = ports.openChannel(descriptor, requireNotNull(owner))
+            connectAndPrepare(ticket)
+        }
+    }
     fun onQrDecoded(raw:String) {
         if((state.value as? WatchPairingState.Scanning)?.permission!=PairingCameraPermission.GRANTED)return
+        if (owner == null) {
+            owner = ports.currentOwner()
+            if (owner == null) {
+                mutable.value = WatchPairingState.Failed("请先登录腕上RSS账号", false)
+                return
+            }
+        }
         launchWork { ticket ->
             if(state.value !is WatchPairingState.Scanning)return@launchWork
             val descriptor=WatchPairingQr.parse(raw,now());qr=descriptor
@@ -200,6 +338,7 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
                     check(ticket)
                     val status=PairingUxCodec.prepare(receipt,descriptor,requireNotNull(owner).userId)
                     link.negotiateUx(receipt)
+                    confirmationSequenceMax=PairingUxCodec.requireSupport(receipt)
                     consent=status;accountConflict=status.accountConflict;prepared=receipt
                 }
                 check(ticket)
@@ -223,24 +362,36 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
                     if(sasConfirmed && previous?.bothConfirmed==true)break
                     val sas=PairingWireCodec.sas(descriptor,pinned.userId)
                     mutable.value=if(sasConfirmed)WatchPairingState.WaitingWatchConfirmAfterPhone(sas)else WatchPairingState.Confirming(sas)
+                    val composeBudget=confirmationSequenceMax==15
+                    // Compose's authenticated prepare/status receipts preserve BOTH decisions.
+                    // Wait locally for the phone, then allow at most 12 status frames; the last
+                    // three slots remain exclusively for configure, key and finish (seq 13..15).
+                    if(composeBudget && !sasConfirmed) {consentWake.receive();continue}
+                    while(composeBudget && consentWake.tryReceive().isSuccess) { /* This phone decision is already in the next frame. */ }
+                    if(composeBudget && confirmationStatusCount>=COMPOSE_STATUS_LIMIT)
+                        throw PairingException("pairing_confirmation_expired","等待手表核对超时，请重新扫描配对码")
                     val request=pendingStatus?:JSONObject().put("action","pairingStatus").put("userId",pinned.userId)
                         .put("decision",if(sasConfirmed)"confirmed" else "pending").also {pendingStatus=it}
                     val reply=link.request(request);check(ticket)
+                    require(!reply.has("messageSequenceMax") || reply.opt("messageSequenceMax")==confirmationSequenceMax) { "手表确认协议已变化，请重新扫码" }
+                    require(!reply.has("capabilities") || PairingUxCodec.requireSupport(reply)==confirmationSequenceMax) { "手表确认协议已变化，请重新扫码" }
                     require(reply.opt("action")=="pairingStatus") { "手表核对响应无效，请重新扫码" }
                     val next=PairingUxCodec.status(reply,descriptor,pinned.userId)
                     require(next.phone!="confirmed" || (sasConfirmed && request.getString("decision")=="confirmed")) { "手表核对响应无效，请重新扫码" }
                     require(previous?.watch!="confirmed" || next.watch!="pending") { "手表确认已失效，请重新扫码" }
                     require(previous?.phone!="confirmed" || next.phone!="pending") { "手机确认已失效，请重新扫码" }
                     require(!reply.has("publicKeySpki") || reply.opt("publicKeySpki")==requireNotNull(prepared).getString("publicKeySpki")) { "手表身份已变化，请重新扫码核对" }
+                    confirmationStatusCount++
                     pendingStatus=null;consent=next;accountConflict=accountConflict || next.accountConflict
                     mutableConfirmation.value=PairingConfirmation(sasConfirmed,next.watch=="confirmed")
                     if(next.rejected || (sasConfirmed && next.bothConfirmed))continue
                     // A click wakes polling immediately; an in-flight request still finishes in sequence.
-                    withTimeoutOrNull(CONSENT_POLL_MS) {consentWake.receive()}
+                    withTimeoutOrNull(if(composeBudget)COMPOSE_CONSENT_POLL_MS else CONSENT_POLL_MS) {consentWake.receive()}
                 }
             }
         } catch(error:TimeoutCancellationException) {
             check(ticket)
+            if(confirmationSequenceMax==15)throw PairingException("pairing_confirmation_expired","等待手表核对超时，请重新扫描配对码")
             throw PairingException("pairing_timeout","等待双端核对超时，请重试；若配对码过期请重新扫描")
         }
         check(ticket)
@@ -288,7 +439,7 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
     }
     private suspend fun configure(ticket:Long) {
         check(ticket);check(sasConfirmed && prepared!=null && consent?.bothConfirmed==true && !accountConflict && !replacing)
-        val descriptor=requireNotNull(qr);val link=requireNotNull(channel);val pinned=requireNotNull(owner)
+        val descriptor=requireNotNull(qr);val link=requireNotNull(channel);var pinned=requireNotNull(owner)
         try {
             if(!bound) {
                 mutable.value=WatchPairingState.Configuring("正在签发手表凭据")
@@ -309,7 +460,23 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
                 require(receipt.opt("success")==true&&receipt.opt("bound")==true&&receipt.optString("deviceId")==descriptor.deviceId&&receipt.optString("userId")==pinned.userId) { "手表尚未确认保存账号，请重试" }
                 bound=true;issued=null;configureMessage=null
             }
-            if(!cloudReady) {
+            if(deferredCloudPreparation) {
+                deferredCloudPreparation=false
+                val cloud=try { ports.prepareCloud(pinned) } catch(error:CancellationException) { throw error } catch(_:Exception) { check(ticket); PairingCloudPreparation.AccountOnly }
+                check(ticket)
+                when(cloud) {
+                    is PairingCloudPreparation.Ready -> {
+                        deliverCloudKey=true
+                        pinned=pinned.copy(epoch=cloud.epoch)
+                        owner=pinned
+                    }
+                    is PairingCloudPreparation.NeedsKey,
+                    PairingCloudPreparation.AccountOnly -> {
+                        deliverCloudKey=false
+                    }
+                }
+            }
+            if(deliverCloudKey && !cloudReady) {
                 mutable.value=WatchPairingState.Configuring("正在核对手表自行登记并交付云密钥")
                 if(grant==null) {val value=ports.grantCloud(descriptor,requireNotNull(prepared).getString("publicKeySpki"),pinned);check(ticket);grant=value}
                 val keyGrant=requireNotNull(grant)
@@ -319,30 +486,31 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
             }
             if(!finished) {
                 mutable.value=WatchPairingState.Configuring("正在结束配对")
-                val receipt=link.request(JSONObject().put("action","finish").put("cloudReady",true));check(ticket)
+                val receipt=link.request(JSONObject().put("action","finish").put("cloudReady",deliverCloudKey));check(ticket)
                 require(receipt.opt("success")==true) { "手表结束确认未送达，请重试" };finished=true
             }
             link.close();check(ticket);channel=null;qr=null;prepared=null
-            mutable.value=WatchPairingState.Done(true,true)
+            mutable.value=WatchPairingState.Done(true,deliverCloudKey)
         } catch(error:CancellationException) {throw error}
         catch(error:Exception) {
             check(ticket)
             if(bound)mutable.value=WatchPairingState.Done(true,cloudReady,
-                cloudError=if(!cloudReady)error.message?:"云授权未完成，请重试"else null,
-                finishError=if(cloudReady)error.message?:"结束确认未送达，账号已保存"else null,
+                cloudError=if(deliverCloudKey && !cloudReady)error.message?:"云授权未完成，请重试"else null,
+                finishError=if(!deliverCloudKey || cloudReady)error.message?:"结束确认未送达，账号已保存"else null,
                 canRetry=now()<descriptor.expiresAt)
             else throw error
         }
     }
-    fun retry() {
+    fun retry(cameraPermissionGranted: Boolean = cameraGranted) {
         when(val current=state.value) {
+            is WatchPairingState.NeedsLogin -> resumePendingDeepLinkIfLoggedIn()
             is WatchPairingState.NeedsKey -> prepareScan()
             is WatchPairingState.Scanning -> if(current.permission!=PairingCameraPermission.GRANTED)mutable.value=WatchPairingState.Scanning(PairingCameraPermission.REQUEST_REQUIRED)
             is WatchPairingState.Done -> if(current.canRetry)launchWork {configure(it)}
             is WatchPairingState.Failed -> if(qr!=null && current.canRetry)launchWork {
                 when { replacing && replacementApproved -> replaceAccount(it);prepared==null -> connectAndPrepare(it)
                     consent?.bothConfirmed!=true -> awaitConsent(it);accountConflict -> showAccountConflict();else -> configure(it) }
-            } else startScan(cameraGranted)
+            } else if(universalMode) startUniversalScan(cameraPermissionGranted) else startScan(cameraPermissionGranted)
             else -> Unit
         }
     }
@@ -353,7 +521,10 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
     }
     private fun resetPairing() {
         generation.incrementAndGet();work?.cancel();work=null;release();owner=null
-        bound=false;cloudReady=false;finished=false;sasConfirmed=false
+        bound=false;cloudReady=false;finished=false;sasConfirmed=false;deliverCloudKey=true
+        universalMode=false;deferredCloudPreparation=false
+        lastDeepLinkUri=null;pendingDeepLinkUri=null;pendingDeepLinkRouter=null
+        confirmationSequenceMax=PairingUxCodec.SEQUENCE_MAX;confirmationStatusCount=0
         consent=null;pendingStatus=null;accountConflict=false;replacing=false;replacementApproved=false
         mutableConfirmation.value=PairingConfirmation()
         while(consentWake.tryReceive().isSuccess) { /* Drop an abandoned session's click. */ }
@@ -372,13 +543,20 @@ class WatchPairingViewModel internal constructor(private val ports:WatchPairingP
         }
     }
     fun cancel() {resetPairing();clearWatchQrRequest()}
-    private fun invalidate(message:String) {cancel();mutable.value=WatchPairingState.Failed(message,false)}
+    private fun invalidate(message:String) {
+        val restart = pageEntered && mutableWatchQrRequest.value != null && !sameWatchQrOwner()
+        resetPairing()
+        if (restart) restartWatchQrForOwner()
+        mutable.value = WatchPairingState.Failed(message,false)
+    }
     override fun onCleared() {cancel();observer.cancel();super.onCleared()}
     internal companion object {
         const val CONNECT_PREPARE_TIMEOUT_MS=120_000L
         const val WATCH_BOUND_TIMEOUT_MS=120_000L
         const val CONSENT_TIMEOUT_MS=90_000L
         const val CONSENT_POLL_MS=1_000L
+        const val COMPOSE_CONSENT_POLL_MS=8_000L
+        const val COMPOSE_STATUS_LIMIT=12
     }
 }
 

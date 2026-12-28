@@ -43,5 +43,5 @@ fun Context.showUnopenableDialog(url: String) {
     if (this !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     // 兜底：弹窗自身无法启动时（理论上不会发生），退化为 Toast，绝不闪退。
     runCatching { startActivity(intent) }
-        .onFailure { Toast.makeText(this, "无法打开链接，请安装浏览器后重试", Toast.LENGTH_SHORT).show() }
+        .onFailure { LatestToast.show(this, "无法打开链接，请安装浏览器后重试") }
 }

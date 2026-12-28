@@ -1,10 +1,19 @@
 package com.lightningstudio.watchrss.phone.syncv2
 
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.lightningstudio.watchrss.phone.data.book.BookPackageFiles
+import com.lightningstudio.watchrss.phone.data.note.NoteAssetFiles
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import com.lightningstudio.watchrss.phone.connection.bluetooth.b2.B2Metadata
+import com.lightningstudio.watchrss.phone.data.local.ConditionalBodyFile
+import com.lightningstudio.watchrss.phone.data.local.syncDirectory
 import java.io.RandomAccessFile
 import java.security.MessageDigest
+import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
 
 /** N07 uses the existing recovery envelope and the SAME SQLite stateVersion commit.
  * This depot owns only local encrypted recovery bytes. It never uploads them or deletes originals. */
@@ -20,29 +29,58 @@ internal class SyncV2RecoveryStorage(private val projection:SyncV2Projection,pri
     init {if(quotaBytes !in 1L..64L*1024*1024)SyncV2Codec.fail("invalid_schema")}
     private val db get()=projection.accountDatabase
     private val scope get()=projection.scope
+    private val originals get() = SyncV2BodyRepository(db, files)
     data class Bundle(val copy:JSONObject,val pin:JSONObject,val objects:Map<String,ByteArray>)
-    private interface Source {val size:Long;fun read(offset:Long,n:Int):ByteArray}
-    private fun byteSource(bytes:ByteArray)=object:Source {override val size=bytes.size.toLong();override fun read(offset:Long,n:Int)=bytes.copyOfRange(offset.toInt(),offset.toInt()+n)}
-    private fun fileSource(file:File,expected:String?=null,maxBytes:Long?=null):Source {
-        if(!file.isFile)SyncV2Codec.fail("closure_incomplete")
-        val size=file.length();val modified=file.lastModified();if(maxBytes!=null && size>maxBytes)SyncV2Codec.fail("quota_exceeded")
-        if(expected!=null && file.inputStream().use{input->val d=MessageDigest.getInstance("SHA-256");val b=ByteArray(65536);while(true){val n=input.read(b);if(n<0)break;sourceReads?.file(n);d.update(b,0,n)};SyncV2Codec.hex(d.digest())}!=expected)SyncV2Codec.fail("closure_incomplete")
-        return object:Source {override val size=size;override fun read(offset:Long,n:Int):ByteArray {
-            if(file.length()!=size || file.lastModified()!=modified)SyncV2Codec.fail("choice_stale")
-            return ByteArray(n).also{out->RandomAccessFile(file,"r").use{it.seek(offset);it.readFully(out);sourceReads?.file(n)}}
-        }}
+    private interface Source {
+        val size: Long
+        val expectedSha256: String? get() = null
+        fun read(offset: Long, n: Int): ByteArray
     }
-    private fun sources(record:JSONObject,maxBytes:Long?=null):List<Pair<String,Source>> {
+    private fun byteSource(bytes:ByteArray)=object:Source {override val size=bytes.size.toLong();override fun read(offset:Long,n:Int)=bytes.copyOfRange(offset.toInt(),offset.toInt()+n)}
+    private fun fileSource(original: BookPackageFiles.Original): Source {
+        val file = original.file
+        val path = file.toPath()
+        fun stat() = Files.readAttributes(path, BasicFileAttributes::class.java)
+        if (!file.isFile) SyncV2Codec.fail("closure_incomplete")
+        val selected = stat()
+        val size = selected.size()
+        if (size != original.revision.bytes || !original.isCurrent()) SyncV2Codec.fail("choice_stale")
+        return object : Source {
+            override val size = size
+            override val expectedSha256 = original.revision.sha256
+            override fun read(offset: Long, n: Int): ByteArray {
+                val current = stat()
+                if (!original.isCurrent() || !current.isRegularFile || current.fileKey() != selected.fileKey() || current.size() != size ||
+                    current.lastModifiedTime() != selected.lastModifiedTime()) SyncV2Codec.fail("choice_stale")
+                return ByteArray(n).also { out ->
+                    RandomAccessFile(file, "r").use { it.seek(offset); it.readFully(out); sourceReads?.file(n) }
+                }
+            }
+        }
+    }
+    private fun assetOriginal(key: String, maxBytes: Long? = null): BookPackageFiles.Original? {
+        if (!NoteAssetFiles.isSafe(key)) return null
+        val revisions = db.query("SELECT sha256,byteCount FROM ${SyncV2NoteAssetNames.source} WHERE storageKey=? AND deleted=0", arrayOf(key)).use { rows ->
+            buildSet { while (rows.moveToNext()) add(BookPackageFiles.Revision(rows.getString(0), rows.getLong(1))) }
+        }
+        val expected = revisions.singleOrNull() ?: return null
+        if (maxBytes != null && expected.bytes > maxBytes) SyncV2Codec.fail("quota_exceeded")
+        return NoteAssetFiles.verifiedOriginal(db, files, key, expected) { sourceReads?.file(it) }
+    }
+    private class MissingSource(val reason: String, cause: Throwable? = null) : Exception(cause)
+    private fun missingSource(reason: String, cause: Throwable? = null): Nothing =
+        throw SyncV2ProtocolError("closure_incomplete", MissingSource(reason, cause))
+
+
+    private fun sources(record:JSONObject,maxBytes:Long?=null,onUnregisteredNoteAsset:((String)->Unit)?=null,
+        reuseCloudNoteAssets:Boolean=false):List<Pair<String,Source>> {
         val m=record.getJSONObject("meta");val id=m.getString("logicalId");val value=record.getJSONObject("value")
         if(SyncV2Business.logicalId(m.getString("kind"),value)!=id || identity.entity(m.getString("kind"),id)!=m.getString("entityKey"))SyncV2Codec.fail("identity_conflict")
         return when(m.getString("kind")) {
             "article"->{
                 // CursorWindow must never hold a whole imported body. Read bounded BLOB slices,
                 // then preserve both original text fields in the private recovery envelope.
-                val lengths=db.query("SELECT length(CAST(contentText AS BLOB)),length(CAST(contentHtml AS BLOB)),contentHash FROM phone_articles WHERE articleId=?",arrayOf(id)).use{c->
-                    if(!c.moveToFirst() || value.optString("contentHash")!=c.getString(2))SyncV2Codec.fail("closure_incomplete")
-                    c.getLong(0) to if(c.isNull(1))null else c.getLong(1)
-                }
+                val lengths=articleLengths(id, value)
                 if(lengths.first+(lengths.second?:0)>quotaBytes)SyncV2Codec.fail("quota_exceeded")
                 fun text(column:String,length:Long):String {
                     val out=java.io.ByteArrayOutputStream();var offset=0L
@@ -53,29 +91,33 @@ internal class SyncV2RecoveryStorage(private val projection:SyncV2Projection,pri
                     }
                     return out.toByteArray().toString(Charsets.UTF_8)
                 }
-                if(lengths.first==0L && (lengths.second?:0)==0L && value.optString("contentHash").isNotEmpty())SyncV2Codec.fail("closure_incomplete")
                 val bytes=SyncV2Codec.utf8(SyncV2Codec.canonical(JSONObject().put("contentText",text("contentText",lengths.first)).put("contentHtml",lengths.second?.let{text("contentHtml",it)}?:JSONObject.NULL)))
                 listOf("article" to byteSource(bytes))
             }
-            "book"->db.query("SELECT packageSha256,packageBytes FROM imported_books WHERE bookId=?",arrayOf(id)).use{c->
-                if(!c.moveToFirst() || c.getString(0).isEmpty())SyncV2Codec.fail("closure_incomplete")
-                val f=File(File(files,"imported_books"),"$id.jsonl")
-                if(f.length()!=c.getLong(1))SyncV2Codec.fail("closure_incomplete")
-                listOf("book" to fileSource(f,c.getString(0),maxBytes))
+            "book" -> {
+                val original = originals.committedBook(id, value, maxBytes) { sourceReads?.file(it) }
+                    ?: missingSource("book_original_missing")
+                listOf("book" to fileSource(original))
             }
-            "asset"->db.query("SELECT storageKey,sha256 FROM note_assets WHERE assetId=?",arrayOf(id)).use{c->
-                if(!c.moveToFirst())SyncV2Codec.fail("closure_incomplete")
-                val name=c.getString(0);if(!com.lightningstudio.watchrss.phone.connection.bluetooth.NoteAssetSyncPayload.isSafeStorageKey(name))SyncV2Codec.fail("closure_incomplete")
-                listOf("asset/$name" to fileSource(File(files,"notes/assets/$name"),c.getString(1),maxBytes))
+            "asset" -> {
+                val original = assetOriginal(id, maxBytes) ?: missingSource("asset_original_missing")
+                listOf("asset/$id" to fileSource(original))
             }
             "note"->{
-                val texts=mutableListOf(value.getString("markdown"),value.getString("baseMarkdown"));val conflicts=value.getJSONObject("noteConflicts").getJSONArray("records")
-                for(i in 0 until conflicts.length())for(field in listOf("baseMarkdown","localMarkdown","remoteMarkdown"))texts.add(conflicts.getJSONObject(i).getString(field))
-                val keys=texts.flatMap{com.lightningstudio.watchrss.phone.connection.bluetooth.NoteAssetSyncPayload.referencedStorageKeys(it)}.toSortedSet()
-                keys.map {name->
-                    val hashes=db.query("SELECT sha256 FROM note_assets WHERE storageKey=?",arrayOf(name)).use{c->buildSet{while(c.moveToNext())add(c.getString(0))}}
-                    if(hashes.size!=1)SyncV2Codec.fail("closure_incomplete")
-                    "asset/$name" to fileSource(File(files,"notes/assets/$name"),hashes.single(),maxBytes)
+                val keys=SyncV2BodyRepository.noteReferences(value).sorted()
+                keys.mapNotNull {name->
+                    if (reuseCloudNoteAssets && reusableNoteAsset(name)) return@mapNotNull null
+                    if (!SyncV2NoteAssetNames.exists(db, name) && onUnregisteredNoteAsset != null) {
+                        try {
+                            onUnregisteredNoteAsset(name)
+                        } catch (e: SyncV2ProtocolError) {
+                            if (e.code == "closure_incomplete") missingSource("note_asset_registration_failed", e)
+                            throw e
+                        }
+                        return@mapNotNull null
+                    }
+                    val original = assetOriginal(name, maxBytes) ?: missingSource("note_asset_original_missing")
+                    "asset/$name" to fileSource(original)
                 }
             }
             else->emptyList()
@@ -86,16 +128,100 @@ internal class SyncV2RecoveryStorage(private val projection:SyncV2Projection,pri
         val m=record.getJSONObject("meta");val id=m.getString("logicalId")
         return when(m.getString("kind")) {
             "article"->db.query("SELECT length(CAST(contentText AS BLOB))+COALESCE(length(CAST(contentHtml AS BLOB)),0) FROM phone_articles WHERE articleId=?",arrayOf(id)).use{it.moveToFirst() && it.getLong(0)>0}
-            "book"->File(files,"imported_books/$id.jsonl").isFile
-            "asset"->db.query("SELECT storageKey FROM note_assets WHERE assetId=?",arrayOf(id)).use{c->c.moveToFirst() && com.lightningstudio.watchrss.phone.connection.bluetooth.NoteAssetSyncPayload.isSafeStorageKey(c.getString(0)) && File(files,"notes/assets/${c.getString(0)}").isFile}
+            "book" -> originals.committedBook(id, record.getJSONObject("value")) { sourceReads?.file(it) } != null
+            "asset" -> assetOriginal(id) != null
             else->false
         }
     }
-    fun contentReady(record:JSONObject):Boolean=try {sources(record);true}catch(_:Exception){false}
-    fun prepare(local:List<JSONObject>,cloud:List<JSONObject>,base:JSONObject,captured:Set<String>,revision:String,accountOid:String,now:Long):Bundle {
+    private fun articleLengths(id: String, value: JSONObject, requireBody: Boolean = false): Pair<Long, Long?> =
+        db.query("SELECT length(CAST(contentText AS BLOB)),length(CAST(contentHtml AS BLOB)),contentHash FROM phone_articles WHERE articleId=?", arrayOf(id)).use { rows ->
+            if (!rows.moveToFirst()) missingSource("article_row_missing")
+            val hash = value.optString("contentHash")
+            if (hash != rows.getString(2)) missingSource("article_hash_mismatch")
+            val text = rows.getLong(0)
+            val html = if (rows.isNull(1)) null else rows.getLong(1)
+            if (text == 0L && (html ?: 0L) == 0L && (requireBody || hash.isNotEmpty())) missingSource("article_body_empty")
+            text to html
+        }
+
+    fun isMissingOriginal(error: Exception): Boolean = error.cause is MissingSource
+
+    private fun reusableNoteAsset(key: String): Boolean {
+        val (meta, state) = projection.candidate("asset", key) ?: return false
+        if (state.has("projectionRemoved") || state.getJSONObject("payload").getBoolean("deleted")) return false
+        val remote = projection.cloudRows(setOf(meta.getString("entityKey"))).singleOrNull()
+        return SyncV2BodyIdentity.reusable(meta, remote)
+    }
+
+    /** Check publication without reading the whole article or applying the recovery-copy quota. */
+    fun publicationFailure(record: JSONObject, prior: JSONObject?,
+        onUnregisteredNoteAsset: ((String) -> Unit)? = null): Exception? {
+        if (record.has(SyncV2NoteWiring.ISOLATED_KEY) || prior?.has(SyncV2NoteWiring.ISOLATED_KEY) == true) return null
+        val meta = record.getJSONObject("meta")
+        val state = record.getJSONObject("state")
+        val kind = meta.getString("kind")
+        if (kind !in SyncV2BodyIdentity.originalKinds || state.getJSONObject("payload").optBoolean("deleted") ||
+            SyncV2BodyIdentity.reusable(meta, prior) ||
+            prior != null && SyncV2LocalJson.canonical(meta) == SyncV2LocalJson.canonical(prior.getJSONObject("meta")) &&
+                SyncV2LocalJson.canonical(state) == SyncV2LocalJson.canonical(prior.getJSONObject("state"))) return null
+        if (kind != "article") return contentFailure(record, onUnregisteredNoteAsset, reuseCloudNoteAssets = true)
+        return try {
+            val id = meta.getString("logicalId")
+            articleLengths(id, record.getJSONObject("value"), requireBody = true)
+            val marker = db.query("SELECT substr(contentText,1,256),substr(contentHtml,1,256) FROM phone_articles WHERE articleId=?", arrayOf(id)).use { rows ->
+                if (!rows.moveToFirst()) missingSource("article_row_missing")
+                com.lightningstudio.watchrss.phone.data.local.articleContentMarkerFileName(
+                    rows.getString(0).takeUnless(String::isEmpty) ?: rows.getString(1).orEmpty())
+            }
+            if (marker != null) {
+                val directory = File(files, "imported_text").canonicalFile
+                val original = File(directory, marker).canonicalFile
+                if (original.parentFile != directory || !original.isFile || original.length() == 0L)
+                    missingSource("article_original_missing")
+            }
+            null
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            e
+        }
+    }
+
+    fun contentReady(record: JSONObject): Boolean = contentFailure(record) == null
+
+    private fun contentFailure(record: JSONObject, onUnregisteredNoteAsset: ((String) -> Unit)? = null,
+        reuseCloudNoteAssets: Boolean = false): Exception? {
+        if (record.getJSONObject("state").getJSONObject("payload").optBoolean("deleted")) return null
+        return try {
+            sources(record, onUnregisteredNoteAsset = onUnregisteredNoteAsset, reuseCloudNoteAssets = reuseCloudNoteAssets)
+            null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            e
+        }
+    }
+    fun guardedAlreadyPresent(link: JSONObject): Boolean {
+        val archive = SyncV2BluetoothInbox(projection, files)
+        return guardedAlreadyPresent(db, files, originals, link, archive::read)
+    }
+
+    fun prepareGuardedAsset(record: JSONObject, link: JSONObject, base: JSONObject, capture: ChoiceCapture, now: Long): Bundle {
+        val descriptor = link.getJSONObject("descriptor")
+        if (descriptor.optString("kind") != "noteAsset") SyncV2Codec.fail("closure_incomplete")
+        val metadata = B2Metadata.validate(descriptor)
+        val id = metadata.getString("storageKey")
+        val meta = record.getJSONObject("meta")
+        if (meta.getString("kind") != "asset" || meta.getString("logicalId") != id ||
+            NoteAssetFiles.ownerKeys(db, id).isEmpty()) SyncV2Codec.fail("closure_incomplete")
+        val entity = meta.getString("entityKey")
+        return prepare(listOf(record), emptyList(), base, setOf(entity), capture.localChangeRevision, capture.accountOid, now, link)
+    }
+    fun prepare(local:List<JSONObject>,cloud:List<JSONObject>,base:JSONObject,captured:Set<String>,revision:String,
+        accountOid:String,now:Long,guardedAsset:JSONObject?=null):Bundle {
         val localValues=JSONObject();val cloudValues=JSONObject();val refs=JSONObject();val records=local.associateBy{it.getJSONObject("meta").getString("entityKey")}
         for((id,r)in records)localValues.put(id,JSONObject().put("meta",r.getJSONObject("meta")).put("state",r.getJSONObject("state")))
         for(r in cloud)cloudValues.put(r.getJSONObject("meta").getString("entityKey"),JSONObject().put("meta",r.getJSONObject("meta")).put("state",r.getJSONObject("state")))
+        if (guardedAsset != null) localValues.getJSONObject(captured.single()).put("guardedAsset", guardedAsset.getJSONObject("descriptor"))
         val objects=linkedMapOf<String,ByteArray>();var size=0L
         val key=projection.recoveryKey()
         fun add(oid:String,bytes:ByteArray){if(oid !in objects){size=Math.addExact(size,bytes.size.toLong());if(size>quotaBytes)SyncV2Codec.fail("quota_exceeded");objects[oid]=bytes}}
@@ -104,7 +230,18 @@ internal class SyncV2RecoveryStorage(private val projection:SyncV2Projection,pri
                 val record=records[id]?:continue
                 if(SyncV2Codec.canonical(localValues.opt(id))==SyncV2Codec.canonical(cloudValues.opt(id)))continue
                 val oids=sortedSetOf<String>()
-                for((part,source)in sources(record,quotaBytes-size)) {
+                val selectedSources = if (guardedAsset == null) sources(record, quotaBytes - size) else {
+                    val descriptor = guardedAsset.getJSONObject("descriptor")
+                    val archive = SyncV2BluetoothInbox(projection, files)
+                    val source = object : Source {
+                        override val size = descriptor.getLong("size")
+                        override val expectedSha256 = descriptor.getString("sha256")
+                        override fun read(offset: Long, n: Int): ByteArray =
+                            archive.read(guardedAsset.getString("archiveId"), this.size, offset, n)
+                    }
+                    listOf("asset/" + descriptor.getString("businessId") to source)
+                }
+                for((part,source)in selectedSources) {
                     if(source.size>quotaBytes-size)SyncV2Codec.fail("quota_exceeded")
                     val blocks=JSONArray();val digest=MessageDigest.getInstance("SHA-256");var offset=0L
                     while(offset<source.size) {
@@ -112,8 +249,11 @@ internal class SyncV2RecoveryStorage(private val projection:SyncV2Projection,pri
                         val sealed=SyncV2Envelope.seal(identity,key,1,"blob",bytes);add(sealed.oid,sealed.bytes);oids.add(sealed.oid)
                         blocks.put(JSONObject().put("index",blocks.length()).put("oid",sealed.oid).put("plainBytes",bytes.size).put("opaqueContentId",identity.opaque("blob",bytes)));offset+=bytes.size
                     }
-                    val hash=digest.digest();val recipe=JSONObject().put("version",2).put("entityKey",id).put("bodyRevision",SyncV2Codec.hex(SyncV2Codec.random(16)))
-                        .put("opaqueContentId",identity.opaqueDigest("recipe",hash)).put("plaintextSha256",SyncV2Codec.hex(hash)).put("totalPlainBytes",source.size).put("blocks",blocks)
+                    val hash = digest.digest()
+                    val sha256 = SyncV2Codec.hex(hash)
+                    if (source.expectedSha256?.let { it != sha256 } == true) SyncV2Codec.fail("choice_stale")
+                    val recipe=JSONObject().put("version",2).put("entityKey",id).put("bodyRevision",SyncV2Codec.hex(SyncV2Codec.random(16)))
+                        .put("opaqueContentId",identity.opaqueDigest("recipe",hash)).put("plaintextSha256",sha256).put("totalPlainBytes",source.size).put("blocks",blocks)
                         .put("ranges",JSONArray().put(JSONObject().put("logicalPart",part).put("offset",0).put("length",source.size)))
                     SyncV2ContentCodec.recipe(recipe)
                     val sealed=SyncV2Envelope.seal(identity,key,1,"recipe",SyncV2Codec.utf8(SyncV2Codec.canonical(recipe)));add(sealed.oid,sealed.bytes);oids.add(sealed.oid)
@@ -241,6 +381,104 @@ internal class SyncV2RecoveryStorage(private val projection:SyncV2Projection,pri
             return out.toByteArray()
         } finally {key.fill(0)}
     }
+    /** Restore one authenticated archived attachment through the same committed file lookup.
+     * A different current version or a disappeared owner makes the preview stale. */
+    fun restoreGuardedAsset(copyId: String, delta: JSONObject, now: Long): Boolean {
+        val changes = delta.getJSONArray("changes")
+        if (changes.length() != 1) return false
+        val change = changes.getJSONObject(0)
+        val value = change.optJSONObject("value") ?: return false
+        val descriptor = value.optJSONObject("guardedAsset") ?: return false
+        val meta = value.getJSONObject("meta")
+        val metadata = B2Metadata.validate(descriptor)
+        val id = metadata.getString("storageKey")
+        if (descriptor.optString("kind") != "noteAsset" || meta.optString("kind") != "asset" ||
+            meta.optString("logicalId") != id || change.getString("id") != identity.entity("asset", id)) {
+            SyncV2Codec.fail("closure_incomplete")
+        }
+        val revision = BookPackageFiles.Revision(metadata.getString("sha256"), metadata.getLong("size"))
+        val refs = delta.getJSONArray("bodyRefs")
+        val recipe = (0 until refs.length()).map(refs::getString).singleOrNull { it.startsWith("recipe:") }
+            ?: SyncV2Codec.fail("closure_incomplete")
+        val capture = projection.accountCapture(false)
+        val before = NoteAssetFiles.current(db, files, id)
+        val hasOriginal = before.exists()
+        val ownerKeys = NoteAssetFiles.ownerKeys(db, id)
+        if (ownerKeys.isEmpty() || !NoteAssetFiles.winnerAllows(db, id, revision)) SyncV2Codec.fail("choice_stale")
+        val existing = if (hasOriginal) {
+            BookPackageFiles.verify(before, revision) {} ?: SyncV2Codec.fail("choice_stale")
+        } else null
+        val previousReference = NoteAssetFiles.selection(db, id)
+        if (previousReference != null && previousReference.revision != revision) SyncV2Codec.fail("choice_stale")
+        val next = NoteAssetFiles.replacement(revision)
+        val candidate = NoteAssetFiles.candidate(files, next)
+        val parent = NoteAssetFiles.ensureCandidateDirectory(files)
+        val staged = File.createTempFile("restore-", ".part", parent)
+        var linked = false
+        var committed = false
+        try {
+            FileOutputStream(staged).use { output ->
+                var offset = 0L
+                while (offset < revision.bytes) {
+                    val count = minOf(65536L, revision.bytes - offset).toInt()
+                    val raw = readPart(copyId, recipe, offset, count)
+                    if (raw.size != count) SyncV2Codec.fail("closure_incomplete")
+                    output.write(raw)
+                    offset += raw.size
+                }
+                output.fd.sync()
+            }
+            val verified = BookPackageFiles.verify(staged, revision) {} ?: SyncV2Codec.fail("hash_mismatch")
+            projection.accountWriter(capture.stateVersion) { st ->
+                projection.accountCheck(st, capture, false)
+                if (!verified.isCurrent() || NoteAssetFiles.current(db, files, id) != before ||
+                    NoteAssetFiles.selection(db, id) != previousReference || NoteAssetFiles.ownerKeys(db, id) != ownerKeys ||
+                    !NoteAssetFiles.winnerAllows(db, id, revision) ||
+                    before.exists() != hasOriginal || existing?.isCurrent() == false) SyncV2Codec.fail("choice_stale")
+                if (!hasOriginal) {
+                    linked = ConditionalBodyFile.linkIfAbsent(candidate, staged)
+                    if (!linked) SyncV2Codec.fail("choice_stale")
+                    syncDirectory(parent)
+                    NoteAssetFiles.publish(db, id, next)
+                }
+                val matched = db.query("SELECT assetId,createdAt FROM note_assets WHERE storageKey=? AND deleted=0 AND sha256=?",
+                    arrayOf(id, revision.sha256)).use { if (it.moveToFirst()) it.getString(0) to it.getLong(1) else null }
+                if (matched == null) {
+                    val asset = meta.getJSONObject("payload")
+                    val displayName = asset.optString("originalFilename", id)
+                    val mime = asset.getString("mime")
+                    val aliasCreated = db.query(
+                        "SELECT createdAt FROM ${SyncV2NoteAssetNames.aliases} WHERE storageKey=?", arrayOf(id)
+                    ).use { if (it.moveToFirst()) it.getLong(0) else null }
+                    val digestRegistered = db.query("SELECT 1 FROM note_assets WHERE sha256=?",
+                        arrayOf(revision.sha256)).use { it.moveToFirst() }
+                    if (aliasCreated != null || digestRegistered) {
+                        SyncV2NoteAssetNames.saveAlias(db, JSONObject().put("storageKey", id).put("noteId", "")
+                            .put("sha256", revision.sha256).put("byteCount", revision.bytes)
+                            .put("displayName", displayName).put("mimeType", mime)
+                            .put("createdAt", maxOf(now, (aliasCreated ?: 0L) + 1))
+                            .put("deleted", false).put("deletedAt", 0L))
+                    } else {
+                        db.execSQL("INSERT INTO note_assets VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                            arrayOf<Any>(java.util.UUID.randomUUID().toString(), "", revision.sha256,
+                                displayName, mime, revision.bytes, id, true, now, false, 0L))
+                    }
+                } else {
+                    db.execSQL("UPDATE note_assets SET createdAt=? WHERE assetId=?", arrayOf(maxOf(now, matched.second + 1), matched.first))
+                }
+            }
+            committed = true
+            NoteAssetFiles.published()
+            return true
+        } finally {
+            try {
+                if (!committed && linked) NoteAssetFiles.discardUnreferenced(db, files, next, staged)
+            } finally {
+                staged.delete()
+            }
+        }
+    }
+
     fun purge(trustedNow:Long?) {
         if(trustedNow==null)return
         val st=projection.state();val old=st.body.optLong("recoveryTrustedNow",0)
@@ -258,6 +496,50 @@ internal class SyncV2RecoveryStorage(private val projection:SyncV2Projection,pri
             // The depot contains private recovery envelopes, never shared cloud/cache/original files.
             for(oid in candidates-live)db.execSQL("DELETE FROM syncv2_recovery_objects WHERE scope=? AND oid=?",arrayOf(scope,oid))
             current.body.put("recoveryTrustedNow",trustedNow)
+        }
+    }
+
+    companion object {
+        fun contentFailureReason(error: Exception): String =
+            (error.cause as? MissingSource)?.reason ?: "source_check_failed"
+        internal fun guardedAlreadyPresent(db: SupportSQLiteDatabase, files: File,
+            originals: SyncV2BodyRepository, link: JSONObject,
+            read: (String, Long, Long, Int) -> ByteArray): Boolean {
+            val descriptor = link.getJSONObject("descriptor")
+            val kind = descriptor.optString("kind")
+            if (kind == "bookState") return guardedBookAlreadyPresent(db, originals, link, descriptor, read)
+            if (kind != "noteAsset") return false
+            val metadata = B2Metadata.validate(descriptor)
+            val id = metadata.getString("storageKey")
+            val revision = BookPackageFiles.Revision(metadata.getString("sha256"), metadata.getLong("size"))
+            return NoteAssetFiles.verifiedOriginal(db, files, id, revision) != null
+        }
+
+        private fun guardedBookAlreadyPresent(db: SupportSQLiteDatabase, originals: SyncV2BodyRepository,
+            link: JSONObject, descriptor: JSONObject, read: (String, Long, Long, Int) -> ByteArray): Boolean {
+            val id = B2Metadata.validate(descriptor).getString("bookId")
+            val closure = link.optJSONObject("bookClosure") ?: return false
+            val metadata = closure.optJSONObject("package") ?: return false
+            val size = descriptor.getLong("size")
+            if (size !in 1..com.lightningstudio.watchrss.phone.connection.bluetooth.b2.B2Wire.MAX_OBJECT_BYTES) return false
+            val raw = ByteArray(size.toInt())
+            var offset = 0
+            while (offset < raw.size) {
+                val part = read(link.getString("archiveId"), size, offset.toLong(), minOf(262144, raw.size - offset))
+                part.copyInto(raw, offset)
+                offset += part.size
+            }
+            if (SyncV2Codec.hex(SyncV2Codec.sha(raw)) != descriptor.getString("sha256")) return false
+            val incoming = JSONObject(raw.toString(Charsets.UTF_8)).apply { remove("contentAvailable") }
+            com.lightningstudio.watchrss.phone.data.book.BookSync.validateBinary(incoming)
+            if (incoming.getString("bookId") != id || incoming.getBoolean("deleted") ||
+                incoming.getString("fingerprint") != metadata.getString("fingerprint")) return false
+            val current = db.query("SELECT stateJson FROM imported_books WHERE bookId=?", arrayOf(id)).use {
+                if (it.moveToFirst()) JSONObject(it.getString(0)) else null
+            } ?: return false
+            if (SyncV2Codec.canonical(incoming) != SyncV2Codec.canonical(current)) return false
+            val revision = BookPackageFiles.Revision(metadata.getString("packageSha256"), metadata.getLong("packageBytes"))
+            return originals.committedBook(id, incoming)?.revision == revision
         }
     }
 }

@@ -24,6 +24,17 @@ class PhoneCloudStateStore internal constructor(private val preferences: android
         }
     }
     private fun scoped(key: String): String = scope + key
+
+    // Activation history outlives epoch, device identity and session cleanup.
+    internal fun wasCloudSyncEnabled(scopeId: String): Boolean =
+        preferences.getBoolean("cloud_sync_enabled:$scopeId", false)
+
+    internal fun rememberCloudSyncEnabled(scopeId: String): Boolean = synchronized(preferences) {
+        if (wasCloudSyncEnabled(scopeId)) return@synchronized false
+        check(preferences.edit().putBoolean("cloud_sync_enabled:$scopeId", true).commit())
+        true
+    }
+
     private val failedCycleScopes=mutableSetOf<String>()
     internal data class CycleAdmission(val scope:String,val version:Long,val checkpoint:CloudCycleCheckpoint?)
     private fun invalidationVersion()=preferences.getLong(scoped("cycle_invalidation_version"),0)
@@ -56,6 +67,35 @@ class PhoneCloudStateStore internal constructor(private val preferences: android
         check(edit.commit())
         failedCycleScopes.remove(scope)
         true
+    }
+    internal fun resetPause(scopeId: String): String? = preferences.getString("reset_pause_$scopeId", null)
+    internal fun setResetPause(scopeId: String, value: String?) {
+        check(preferences.edit().putString("reset_pause_$scopeId", value).commit())
+    }
+    internal fun resetReady(scopeId: String): String? = preferences.getString("reset_ready_$scopeId", null)
+    internal fun setResetReady(scopeId: String, epoch: String) {
+        check(preferences.edit().putString("reset_ready_$scopeId", epoch).commit())
+    }
+    internal val appliedResetEpoch: String?
+        get() = preferences.getString(scoped("applied_reset_epoch"), null)
+
+    internal fun isResetInitialized(scopeId: String, epoch: String): Boolean =
+        resetReady(scopeId) == epoch || appliedResetEpoch == epoch
+
+    internal fun completeResetSync(scopeId: String, epoch: String) = synchronized(preferences) {
+        if (resetReady(scopeId) == epoch) {
+            check(preferences.edit().putString(scoped("applied_reset_epoch"), epoch)
+                .remove("reset_ready_$scopeId").commit())
+        }
+    }
+
+    internal fun clearResetAuthorization(scopeId: String) {
+        check(preferences.edit().remove("reset_ready_$scopeId").remove("reset_pause_$scopeId").commit())
+    }
+
+    internal fun resetRateLimit(scopeId: String): Long = preferences.getLong("reset_rate_limit_$scopeId", 0L)
+    internal fun setResetRateLimit(scopeId: String, until: Long) {
+        check(preferences.edit().putLong("reset_rate_limit_$scopeId", until).commit())
     }
     var libraryEpoch: String?
         get() = preferences.getString(scoped("library_epoch"), null)

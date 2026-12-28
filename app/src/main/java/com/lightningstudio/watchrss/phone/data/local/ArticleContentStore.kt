@@ -1,9 +1,12 @@
 package com.lightningstudio.watchrss.phone.data.local
 
 import android.content.Context
+import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -55,25 +58,39 @@ class FileArticleContentStore internal constructor(
                 output.fd.sync()
             }
             check(temporary.length() == encoded.size.toLong()) { "正文临时文件校验失败" }
-            CloudExportFileWitness.changing(target) { try {
-                Files.move(
-                    temporary.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING
-                )
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(
-                    temporary.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING
-                )
-            }
-            }
+            CloudExportFileWitness.changing(target) { ConditionalBodyFile.install(target,temporary) }
             check(target.matchesContent(encoded.size.toLong(), contentHash)) { "正文文件校验失败" }
         } finally {
             runCatching { temporary.delete() }
         }
+        return marker
+    }
+
+    internal fun openTextFile(marker: String): File? = fileFor(marker)?.takeIf { it.isFile }
+
+    /** Publish the decoded temporary file before the transaction writes its marker. */
+    internal fun publishTextFile(articleId: String, source: File): String {
+        check(directory.isDirectory || directory.mkdirs()) { "无法创建正文存储目录" }
+        val digest = MessageDigest.getInstance(SHA_256)
+        source.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        val hash = digest.digest().toHex()
+        val marker = buildV2Marker(articleId, hash)
+        val target = checkNotNull(fileFor(marker))
+        if (!target.matchesContent(source.length(), hash)) {
+            FileChannel.open(source.toPath(), StandardOpenOption.WRITE).use { it.force(true) }
+            CloudExportFileWitness.changing(target) {
+                Files.move(source.toPath(), target.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
+        FileChannel.open(directory.toPath(), StandardOpenOption.READ).use { it.force(true) }
         return marker
     }
 
@@ -86,7 +103,13 @@ class FileArticleContentStore internal constructor(
     override fun textChunkHandle(marker: String, chunkBytes: Int): StoredTextChunkHandle? {
         if (chunkBytes <= 0) return null
         val file = fileFor(marker)?.takeIf { it.isFile } ?: return null
-        val byteLength = file.length()
+        val byteLength = try {
+            RandomAccessFile(file, "r").use { it.length() }
+        } catch (_: java.io.IOException) {
+            return null
+        } catch (_: SecurityException) {
+            return null
+        }
         return StoredTextChunkHandle(
             marker = marker,
             byteLength = byteLength,
@@ -125,7 +148,8 @@ class FileArticleContentStore internal constructor(
             val managedFile = isArticleContentFileName(file.name) ||
                 (file.name.startsWith(".write-") && file.name.endsWith(".part"))
             if (file.isFile && managedFile && file.name !in retainedFileNames) {
-                CloudExportFileWitness.changing(file) { runCatching { file.delete() } }
+                val expected=ConditionalBodyFile.digest(file)
+                CloudExportFileWitness.changing(file) { runCatching { ConditionalBodyFile.delete(file,expected) } }
             }
         }
     }
@@ -188,6 +212,23 @@ class FileArticleContentStore internal constructor(
 
 fun isArticleContentMarker(value: String?): Boolean {
     return articleContentMarkerFileName(value) != null
+}
+
+internal fun hasReadableArticleBody(
+    url: String,
+    text: String,
+    html: String?,
+    store: ArticleContentStore?
+): Boolean {
+    fun readable(value: String?): Boolean = when {
+        value.isNullOrBlank() -> false
+        isArticleContentMarker(value) -> store?.textChunkHandle(value)?.let { it.byteLength > 0 } == true
+        else -> true
+    }
+
+    // The TXT reader uses this file directly even when the row also has HTML.
+    if (ImportedContentIds.isImportedTextArticleUrl(url) && isArticleContentMarker(text)) return readable(text)
+    return readable(text) || readable(html)
 }
 
 internal fun articleContentMarkerFileName(value: String?): String? {

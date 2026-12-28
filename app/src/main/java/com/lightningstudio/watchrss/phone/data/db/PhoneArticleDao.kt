@@ -6,12 +6,13 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import com.lightningstudio.watchrss.phone.data.local.ARTICLE_CONTENT_MARKER_PREFIX
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 // Full body columns must never share a CursorWindow row. Legacy inline rows can exceed 2 MiB.
-private const val ARTICLE_METADATA_COLUMNS = """articleId, sourceDeviceId, url, title, siteName, excerpt,
+internal const val ARTICLE_METADATA_COLUMNS = """articleId, sourceDeviceId, url, title, siteName, excerpt,
     NULL AS contentHtml, '' AS contentText, imageUrl, contentHash,
     importedAt, updatedAt, independentSaved, independentChangedAt, independentSortOrder,
     rssSourceUrl, rssSourceTitle, favoriteSaved, favoriteChangedAt, favoriteSortOrder,
@@ -19,6 +20,7 @@ private const val ARTICLE_METADATA_COLUMNS = """articleId, sourceDeviceId, url, 
     syncBodyHash, syncBodyByteCount, syncChunkSize, syncChunkHashesJson, syncMetadataHash,
     readingProgress, isRead, readingPositionBytes, readingPositionContentHash, readingPositionChangedAt"""
 private const val BODY_CHUNK_BYTES = 65_536
+private const val SQLITE_IN_CHUNK_SIZE = 500
 
 @Dao
 interface PhoneArticleDao {
@@ -26,7 +28,9 @@ interface PhoneArticleDao {
     @Transaction
     suspend fun upsertRssIdentityRows(articles: List<PhoneArticleEntity>, retiredIds: List<String>) {
         upsertAll(articles)
-        if (retiredIds.isNotEmpty()) deleteByIds(retiredIds)
+        for (batch in retiredIds.chunked(SQLITE_IN_CHUNK_SIZE)) {
+            deleteByIds(batch)
+        }
     }
 
     @Query("""UPDATE phone_articles SET sourceDeviceId=:source,isRead=:read,readingProgress=:progress,
@@ -305,6 +309,9 @@ interface PhoneArticleDao {
     @Query("SELECT articleId FROM phone_articles")
     suspend fun getAllIds(): List<String>
 
+    @Query("SELECT articleId, url FROM phone_articles WHERE url IN (:urls)")
+    suspend fun getArticleIdsByUrls(urls: List<String>): List<ArticleUrlMapping>
+
     @Query("""SELECT articleId, sourceDeviceId, url, title, siteName, excerpt,
                NULL AS contentHtml,
                '' AS contentText,
@@ -328,7 +335,7 @@ interface PhoneArticleDao {
                deleted, deletedAt, syncBodyHash, syncBodyByteCount,
                syncChunkSize, syncChunkHashesJson, syncMetadataHash, readingProgress, isRead,
                readingPositionBytes, readingPositionContentHash, readingPositionChangedAt
-        FROM phone_articles WHERE lower(trim(url)) LIKE 'https://watchrss.local/import-%'
+        FROM phone_articles WHERE (lower(trim(url)) LIKE 'https://watchrss.local/import-%' OR lower(trim(url)) LIKE 'watchrss://import/online-v1/%')
         AND NOT EXISTS(SELECT 1 FROM imported_book_chapters c WHERE c.articleId=phone_articles.articleId)
         ORDER BY articleId""")
     suspend fun unregisteredBookMetadata():List<PhoneArticleEntity>
@@ -439,11 +446,169 @@ interface PhoneArticleDao {
         positionChangedAt: Long
     )
 
+    @Query(
+        """
+        UPDATE phone_articles
+        SET readingProgress = :progress,
+            readingPositionBytes = :positionBytes,
+            readingPositionContentHash = :positionContentHash,
+            readingPositionChangedAt = 0,
+            isRead = CASE WHEN :progress > 0 THEN 1 ELSE isRead END
+        WHERE articleId = :articleId
+          AND readingPositionBytes <= 0
+          AND :positionBytes > 0
+        """
+    )
+    suspend fun migrateLegacyReadingPosition(
+        articleId: String,
+        progress: Float,
+        positionBytes: Long,
+        positionContentHash: String
+    ): Int
+
+    @Query(
+        """SELECT CASE WHEN substr(contentText,1,length(:prefix)) = :prefix THEN contentText END
+        FROM phone_articles WHERE articleId = :articleId"""
+    )
+    suspend fun contentTextMarker(articleId: String, prefix: String = ARTICLE_CONTENT_MARKER_PREFIX): String?
+
+    @Query("SELECT length(CAST(contentText AS BLOB)) FROM phone_articles WHERE articleId = :articleId")
+    suspend fun contentTextByteLength(articleId: String): Long
+
+    @Query(
+        """UPDATE phone_articles SET sourceDeviceId = :source, isRead = :read,
+        readingPositionChangedAt = max(:now, readingPositionChangedAt + 1)
+        WHERE articleId = :articleId"""
+    )
+    suspend fun updateReadState(articleId: String, source: String, read: Boolean, now: Long): Int
+
+    @Transaction
+    suspend fun setReadState(articleId: String, source: String, read: Boolean, now: Long): Long? {
+        if (updateReadState(articleId, source, read, now) == 0) return null
+        return getBodyMetadataById(articleId)?.readingPositionChangedAt
+    }
+
+    @Query(
+        """UPDATE phone_articles SET sourceDeviceId = :source,
+        favoriteSaved = :saved, favoriteChangedAt = :now, favoriteSortOrder = :sortOrder,
+        deleted = :deleted, deletedAt = :deletedAt WHERE articleId = :articleId"""
+    )
+    suspend fun updateFavoriteState(articleId: String, source: String, saved: Boolean, now: Long,
+        sortOrder: Long, deleted: Boolean, deletedAt: Long)
+
+    @Query(
+        """UPDATE phone_articles SET sourceDeviceId = :source,
+        watchLaterSaved = :saved, watchLaterChangedAt = :now, watchLaterSortOrder = :sortOrder,
+        deleted = :deleted, deletedAt = :deletedAt WHERE articleId = :articleId"""
+    )
+    suspend fun updateWatchLaterState(articleId: String, source: String, saved: Boolean, now: Long,
+        sortOrder: Long, deleted: Boolean, deletedAt: Long)
+
+    @Transaction
+    suspend fun toggleSavedState(article: PhoneArticleEntity, source: String, favorite: Boolean, now: Long): PhoneArticleEntity {
+        val existing = getBodyMetadataById(article.articleId)
+        val current = existing ?: article
+        val toggled = if (favorite) current.copy(
+            favoriteSaved = !current.favoriteSaved,
+            favoriteChangedAt = now,
+            favoriteSortOrder = if (current.favoriteSaved) current.favoriteSortOrder else now
+        ) else current.copy(
+            watchLaterSaved = !current.watchLaterSaved,
+            watchLaterChangedAt = now,
+            watchLaterSortOrder = if (current.watchLaterSaved) current.watchLaterSortOrder else now
+        )
+        val deleted = !toggled.favoriteSaved && !toggled.watchLaterSaved &&
+            !toggled.independentSaved && toggled.rssSourceUrl.isNullOrBlank()
+        val updated = toggled.copy(sourceDeviceId = source, deleted = deleted, deletedAt = if (deleted) now else 0)
+        when {
+            existing == null -> upsert(updated)
+            favorite -> updateFavoriteState(article.articleId, source, updated.favoriteSaved, now,
+                updated.favoriteSortOrder, deleted, updated.deletedAt)
+            else -> updateWatchLaterState(article.articleId, source, updated.watchLaterSaved, now,
+                updated.watchLaterSortOrder, deleted, updated.deletedAt)
+        }
+        return updated
+    }
+
+    @Transaction
+    suspend fun saveReadingPosition(
+        articleId: String,
+        progress: Float,
+        now: Long,
+        positionAt: suspend (PhoneArticleEntity) -> Long
+    ): Long? {
+        val article = getBodyMetadataById(articleId) ?: return null
+        val position = positionAt(article)
+        if (article.readingProgress == progress && article.readingPositionBytes == position &&
+            article.readingPositionContentHash == article.contentHash && (progress <= 0 || article.isRead)) return null
+        val clock = maxOf(now, article.readingPositionChangedAt + 1)
+        updateReadingProgress(articleId, progress, position, article.contentHash, clock)
+        return clock
+    }
+
     @Upsert
     suspend fun upsert(article: PhoneArticleEntity)
 
+    @Query("SELECT EXISTS(SELECT 1 FROM phone_articles WHERE independentSaved = 1 AND deleted = 0)")
+    suspend fun hasIndependentSaved(): Boolean
+
+    /** Writes the columns that a channel reorder changes. The article body is not read or written. */
+    @Query(
+        """UPDATE phone_articles SET sourceDeviceId = :sourceDeviceId, independentChangedAt = :changedAt,
+        independentSortOrder = :sortOrder, deleted = 0 WHERE articleId = :articleId"""
+    )
+    suspend fun updateIndependentOrder(articleId: String, sourceDeviceId: String, changedAt: Long, sortOrder: Long)
+
     @Upsert
     suspend fun upsertAll(articles: List<PhoneArticleEntity>)
+
+    @Query(
+        """
+        SELECT articleId,
+               CASE WHEN substr(contentText, 1, length(:markerPrefix)) = :markerPrefix THEN contentText ELSE NULL END AS contentTextMarker,
+               CASE WHEN contentHtml IS NOT NULL AND substr(contentHtml, 1, length(:markerPrefix)) = :markerPrefix THEN contentHtml ELSE NULL END AS contentHtmlMarker,
+               (
+                   length(CAST(articleId AS BLOB)) +
+                   length(CAST(url AS BLOB)) +
+                   length(CAST(title AS BLOB)) +
+                   length(CAST(siteName AS BLOB)) +
+                   length(CAST(excerpt AS BLOB)) +
+                   length(CAST(contentText AS BLOB)) +
+                   COALESCE(length(CAST(contentHtml AS BLOB)), 0) +
+                   COALESCE(length(CAST(imageUrl AS BLOB)), 0) +
+                   length(CAST(syncChunkHashesJson AS BLOB)) +
+                   256
+               ) AS inlineBytes
+        FROM phone_articles
+        WHERE deleted = 0
+          AND rssSourceUrl IS NOT NULL
+          AND trim(rssSourceUrl) != ''
+          AND independentSaved = 0
+          AND favoriteSaved = 0
+          AND watchLaterSaved = 0
+          AND lower(trim(url)) NOT LIKE 'https://watchrss.local/import-content%'
+          AND lower(trim(url)) NOT LIKE 'https://watchrss.local/import-epub%'
+          AND lower(trim(url)) NOT LIKE 'https://watchrss.local/import-txt-novel%'
+          AND lower(trim(url)) NOT LIKE 'watchrss://import/online-v1/%'
+          AND lower(trim(rssSourceUrl)) NOT LIKE 'https://watchrss.local/import-content%'
+          AND lower(trim(rssSourceUrl)) NOT LIKE 'https://watchrss.local/import-epub%'
+          AND lower(trim(rssSourceUrl)) NOT LIKE 'https://watchrss.local/import-txt-novel%'
+          AND lower(trim(rssSourceUrl)) NOT LIKE 'watchrss://import/online-v1/%'
+          AND NOT EXISTS (
+              SELECT 1 FROM imported_book_chapters c
+              WHERE c.articleId = phone_articles.articleId
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM article_register_provenance p
+              WHERE p.articleId = phone_articles.articleId
+                AND (p.raw != '' OR p.pending IS NOT NULL)
+          )
+        ORDER BY COALESCE(NULLIF(updatedAt, 0), importedAt) DESC, importedAt DESC, articleId DESC
+        """
+    )
+    suspend fun getRssRetentionCandidates(
+        markerPrefix: String = ARTICLE_CONTENT_MARKER_PREFIX
+    ): List<RssRetentionCandidate>
 
     @Query("DELETE FROM phone_articles WHERE rssSourceUrl = :rssSourceUrl")
     suspend fun deleteByRssSourceUrl(rssSourceUrl: String)
@@ -454,6 +619,18 @@ interface PhoneArticleDao {
     @Query("DELETE FROM phone_articles")
     suspend fun deleteAll()
 }
+
+data class ArticleUrlMapping(
+    val articleId: String,
+    val url: String
+)
+
+data class RssRetentionCandidate(
+    val articleId: String,
+    val contentTextMarker: String?,
+    val contentHtmlMarker: String?,
+    val inlineBytes: Long
+)
 
 /**
  * Read at most 64 KiB per window, then decode the complete UTF-8 byte sequence.

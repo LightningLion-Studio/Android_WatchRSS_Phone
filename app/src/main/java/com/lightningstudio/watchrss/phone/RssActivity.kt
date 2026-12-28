@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -51,6 +52,7 @@ import com.lightningstudio.watchrss.phone.data.db.PhoneRssSourceEntity
 import com.lightningstudio.watchrss.phone.data.importer.LocalFileImportTarget
 import com.lightningstudio.watchrss.phone.data.importer.classifyLocalFileImport
 import com.lightningstudio.watchrss.phone.data.note.NoteImportExportService
+import com.lightningstudio.watchrss.phone.offline.OfflineItemKey
 import com.lightningstudio.watchrss.phone.platform.PlatformLinkRouter
 import com.lightningstudio.watchrss.phone.ui.AddArticleDialog
 import com.lightningstudio.watchrss.phone.ui.AddRssSourceDialog
@@ -62,6 +64,7 @@ import com.lightningstudio.watchrss.phone.ui.LiquidGlassSegment
 import com.lightningstudio.watchrss.phone.ui.MainTab
 import com.lightningstudio.watchrss.phone.ui.GlassTopBar
 import com.lightningstudio.watchrss.phone.ui.RefreshablePageColumn
+import com.lightningstudio.watchrss.phone.ui.RefreshablePageLazyColumn
 import com.lightningstudio.watchrss.phone.ui.SupportContactBlockingAlert
 import com.lightningstudio.watchrss.phone.ui.SupportContactInlineFooter
 import com.lightningstudio.watchrss.phone.ui.TAB_BAR_HEIGHT
@@ -86,13 +89,18 @@ class RssActivity : ComponentActivity() {
     }
 
     private val viewModel: MainViewModel by viewModels {
+        val container = (application as PhoneCompanionApplication).container
         MainViewModelFactory(
-            (application as PhoneCompanionApplication).container.repository,
-            (application as PhoneCompanionApplication).container.bluetoothSyncManager,
-            (application as PhoneCompanionApplication).container.llmTokenUsageRepository,
-            (application as PhoneCompanionApplication).container.usageTelemetry,
-            (application as PhoneCompanionApplication).container.backupService,
-            (application as PhoneCompanionApplication).container.tipManager
+            container.repository,
+            container.bluetoothSyncManager,
+            container.llmTokenUsageRepository,
+            container.usageTelemetry,
+            container.backupService,
+            container.tipManager,
+            container::requestCloudSyncAfterLocalChange,
+            container.offlineDownloadManager,
+            container.diagnosticLogReporter,
+            container.diagnosticLogCollector
         )
     }
     private val noteImportService by lazy {
@@ -127,7 +135,12 @@ class RssActivity : ComponentActivity() {
 
                 LaunchedEffect(Unit) {
                     viewModel.toastEvent.collect { msg ->
-                        Toast.makeText(this@RssActivity, msg, Toast.LENGTH_SHORT).show()
+                        LatestToast.show(this@RssActivity, msg)
+                    }
+                }
+                LaunchedEffect(Unit) {
+                    viewModel.supportLogCodeEvent.collect { code ->
+                        com.lightningstudio.watchrss.phone.ui.copySupportLogCode(this@RssActivity, code)
                     }
                 }
 
@@ -202,6 +215,9 @@ class RssActivity : ComponentActivity() {
                     },
                     onDismissMessage = viewModel::clearMessage,
                     onDismissSupportAlert = viewModel::dismissSupportAlert,
+                    onUploadDiagnosticLogs = viewModel::uploadDiagnosticLogs,
+                    onDownloadSourceOffline = viewModel::downloadSourceOffline,
+                    onDownloadArticleOffline = viewModel::downloadArticleOffline,
                 )
                 uiState.txtChapterPrompt?.let { prompt ->
                     TxtChapterImportDialog(
@@ -265,7 +281,7 @@ class RssActivity : ComponentActivity() {
         when (classifyLocalFileImport(file.fileName, file.mimeType)) {
             LocalFileImportTarget.MARKDOWN_NOTE -> {
                 val note = noteImportService.importMarkdown(file.fileName, file.mimeType, file.bytes)
-                runCatching { (application as PhoneCompanionApplication).container.cloudSyncService.syncNow() }
+                (application as PhoneCompanionApplication).container.requestCloudSyncAfterLocalChange()
                 viewModel.showContentMessage("已导入备忘录：${note.title}")
             }
             LocalFileImportTarget.LOCAL_CONTENT -> viewModel.importLocalContent(
@@ -313,7 +329,10 @@ fun RssScreen(
     onImportArticle: () -> Unit,
     onImportFile: () -> Unit,
     onDismissMessage: () -> Unit,
-    onDismissSupportAlert: () -> Unit
+    onDismissSupportAlert: () -> Unit,
+    onUploadDiagnosticLogs: () -> Unit = {},
+    onDownloadSourceOffline: (String) -> Unit = {},
+    onDownloadArticleOffline: (String) -> Unit = {}
 ) {
     val backgroundColor = MaterialTheme.colorScheme.background
     val backdrop = rememberLayerBackdrop {
@@ -365,6 +384,8 @@ fun RssScreen(
                         AppCard(
                             interactionModifier = Modifier.roundedClickable(
                                 shape = RoundedCornerShape(16.dp),
+                                onClickLabel = "关闭提示",
+                                role = androidx.compose.ui.semantics.Role.Button,
                                 onClick = onDismissMessage
                             )
                         ) {
@@ -379,6 +400,8 @@ fun RssScreen(
                         AppCard(
                             interactionModifier = Modifier.roundedClickable(
                                 shape = RoundedCornerShape(16.dp),
+                                onClickLabel = "关闭提示",
+                                role = androidx.compose.ui.semantics.Role.Button,
                                 onClick = onDismissMessage
                             )
                         ) {
@@ -392,7 +415,8 @@ fun RssScreen(
                     }
                     if (uiState.error != null || uiState.message?.contains("失败") == true) {
                         SupportContactInlineFooter(
-                            hint = "操作遇到问题？联系客服并提供上方提示"
+                            hint = "操作遇到问题？联系客服并提供上方提示",
+                            topic = com.lightningstudio.watchrss.phone.help.HelpTopic.IMPORT
                         )
                     }
                 }
@@ -404,6 +428,10 @@ fun RssScreen(
                     title = alert.title,
                     message = alert.message,
                     errorDetails = alert.errorDetails,
+                    reportState = alert.reportState,
+                    reportCode = alert.reportCode,
+                    reportDetail = alert.reportDetail,
+                    onUploadDiagnosticLogs = onUploadDiagnosticLogs,
                     onDismiss = onDismissSupportAlert
                 )
             }
@@ -424,25 +452,32 @@ fun RssScreen(
                             onOpenSource = onOpenSource,
                             onMoveToTop = onMoveRssSourceToTop,
                             onTogglePinned = onToggleRssSourcePinned,
-                            onDelete = onDeleteRssSource
+                            onDelete = onDeleteRssSource,
+                            offlineDownloadStates = uiState.offlineDownloadStates,
+                            onDownloadSourceOffline = onDownloadSourceOffline
                         )
                     }
                 }
                 else -> {
-                    RefreshablePageColumn(
+                    RefreshablePageLazyColumn(
                         isRefreshing = false,
                         onRefresh = {},
                         topSpacing = topBarHeight,
                         bottomSpacing = TAB_BAR_HEIGHT
                     ) {
                         if (currentArticles.isEmpty()) {
-                            Text(
-                                text = emptyText,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                            item(key = "empty") {
+                                Text(
+                                    text = emptyText,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
                         } else {
-                            currentArticles.forEach { article ->
+                            items(
+                                items = currentArticles,
+                                key = { it.articleId }
+                            ) { article ->
                                 ArticleRow(
                                     article = article,
                                     onOpenArticle = onOpenArticle,
@@ -450,7 +485,9 @@ fun RssScreen(
                                     onToggleFavorite = onToggleFavorite,
                                     onToggleWatchLater = onToggleWatchLater,
                                     onDeleteArticle = onDeleteArticle,
-                                    canDeleteArticle = canDeleteArticle(article)
+                                    canDeleteArticle = canDeleteArticle(article),
+                                    offlineState = uiState.offlineDownloadStates[OfflineItemKey.article(article.articleId)],
+                                    onDownloadOffline = { onDownloadArticleOffline(article.articleId) }
                                 )
                             }
                         }

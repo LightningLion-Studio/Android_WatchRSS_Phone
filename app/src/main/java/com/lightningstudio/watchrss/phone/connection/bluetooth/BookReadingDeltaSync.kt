@@ -1,6 +1,7 @@
 package com.lightningstudio.watchrss.phone.connection.bluetooth
 
 import com.lightningstudio.watchrss.phone.data.book.*
+import com.lightningstudio.watchrss.phone.cloud.CloudSnapshotCodec
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
@@ -8,7 +9,7 @@ import org.json.JSONObject
 import java.io.IOException
 
 /** The strict transport path calls this before reporting a successful applied ACK. */
-internal suspend fun validateAndWriteAppliedAck(response:JSONObject,validate:(JSONObject)->Unit,write:()->Throwable?):Boolean {
+internal suspend fun validateAndWriteAppliedAck(response:JSONObject,validate:suspend (JSONObject)->Unit,write:()->Throwable?):Boolean {
     currentCoroutineContext().ensureActive()
     validate(response)
     currentCoroutineContext().ensureActive()
@@ -21,7 +22,11 @@ internal class BookReadingDeltaSync(
     private val store:ImportedBookStore,private val deviceId:String,private val peer:String,
     private val exchange:suspend(JSONObject)->JSONObject,
     private val appliedExchange:suspend(JSONObject,(JSONObject)->Unit)->BluetoothSyncExchange,
-    private val onApplied:(Int)->Unit={},private val trace:(String)->Unit={}
+    private val onApplied:(Int)->Unit={},private val trace:(String)->Unit={},
+    private val rollbackWindow: () -> String? = { null },
+    private val checkOwner: () -> Unit = {},
+    private val admitCommit: () -> Unit = {},
+    private val commitOwner: (suspend (suspend () -> Int) -> Int)? = null
 ) {
     private fun request(phase:String)=JSONObject().put("action","syncBooks").put("version",1).put("phase",phase).put("deviceId",deviceId)
     private fun validate(v:JSONObject,phase:String,window:String?=null) {
@@ -32,10 +37,18 @@ internal class BookReadingDeltaSync(
         require(peer.isNotBlank())
         var applied=0
         repeat(3) { round ->
+            val owner = currentCoroutineContext()
+            val generation = rollbackWindow()
+            fun checkWindow() {
+                owner.ensureActive()
+                checkOwner()
+                check(rollbackWindow() == generation) { "choice_stale" }
+            }
+            checkWindow()
             val start=System.nanoTime();val hashes=store.readingHashCounts
             val local=store.readingSummary()
             trace("reading-summary:round=$round:ms=${(System.nanoTime()-start)/1_000_000}:hashes=${store.readingHashCounts.zip(hashes).sumOf{it.first-it.second}}")
-            val p=store.readingPeer(peer)?.takeIf{it.localEpoch==local.epoch}
+            val p=if(round==0) store.readingPeer(peer)?.takeIf{it.localEpoch==local.epoch} else null
             val summary=exchange(request("readingSummary").put("summary",local.json())
                 .put("knownRemote",p?.let{JSONObject().put("epoch",it.remoteEpoch).put("seq",it.remoteSeq)}?:JSONObject.NULL)
                 .put("ackedLocalSeq",p?.localSeq?.takeIf{it<=local.seq}?:0L))
@@ -56,7 +69,7 @@ internal class BookReadingDeltaSync(
                     val page=exchange(request("readingDelta").put("windowId",window).put("batchIndex",batch++)
                         .put("after",after).put("entries",JSONArray(entries.map{it.json()})).put("done",at==outgoing.size))
                     validate(page,"readingDelta",window)
-                    BookSync.integer(page,"applied")
+                    val peerApplied=BookSync.integer(page,"applied")
                     val rows=page.getJSONArray("entries");require(rows.length()<=100)
                     val incoming=(0 until rows.length()).map { i ->
                         val entry=rows.getJSONObject(i);val seq=BookSync.integer(entry,"seq")
@@ -71,12 +84,19 @@ internal class BookReadingDeltaSync(
                     require(!remoteFinished || (!more && incoming.isEmpty()))
                     remoteFinished=!more
                     receivedCount+=incoming.size;require(receivedCount<=remote.count)
-                    val changed=store.mergeReadingBatch(incoming);applied+=changed;onApplied(changed)
+                    val merge: suspend () -> Int = { store.mergeReadingBatch(incoming, ::checkWindow) }
+                    val changed=commitOwner?.invoke(merge) ?: merge();applied+=changed;onApplied(changed)
+                    if (peerApplied > 0 && entries.isNotEmpty()) {
+                        val receipt = entries.map { BookSync.canonical(it.state) }.sorted().joinToString("\n")
+                        currentCoroutineContext()[LibrarySyncRecovery]?.confirmedProgress(
+                            "sendBookReadingPage", "$peer|${CloudSnapshotCodec.sha256(receipt.toByteArray())}"
+                        )
+                    }
                     after=next;sentCount+=entries.size
                 } while(at<outgoing.size || more)
             }
-            trace("reading-window:round=$round:equal=$equal:sent=$sentCount:received=$receivedCount")
             val merged=store.readingSummary()
+            trace("reading-window:round=$round:equal=$equal:sent=$sentCount:received=$receivedCount:localCount=${local.count}:remoteCount=${remote.count}:mergedCount=${merged.count}:localRoot=${local.root.take(8)}:remoteRoot=${remote.root.take(8)}:mergedRoot=${merged.root.take(8)}")
             check(merged.epoch==local.epoch){"本机阅读日志已重建，请重试同步"}
             val commit=request("readingCommit").put("windowId",window).put("receivedSeq",remote.seq).put("sentSeq",local.seq).put("mergedRoot",merged.root)
             val result=appliedExchange(commit) { response ->
@@ -89,7 +109,14 @@ internal class BookReadingDeltaSync(
             check(result.appliedAckWritten){"阅读确认回执未写入，请重试同步"}
             if(result.response.getBoolean("committed")) {
                 currentCoroutineContext().ensureActive()
-                store.acknowledgeReading(peer,local,remote,merged.root)
+                val acknowledge: suspend () -> Int = {
+                    store.acknowledgeReading(peer, local, remote, merged.root, ::checkWindow, admitCommit)
+                    0
+                }
+                if (commitOwner == null) acknowledge() else commitOwner(acknowledge)
+                if (!equal) {
+                    currentCoroutineContext()[LibrarySyncRecovery]?.confirmedProgress("bookReadingCommit", "$peer|${merged.root}")
+                }
                 trace("reading-committed:round=$round")
                 return applied
             }

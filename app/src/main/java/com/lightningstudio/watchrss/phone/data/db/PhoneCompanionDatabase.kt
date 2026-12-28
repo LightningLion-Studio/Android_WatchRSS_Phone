@@ -4,6 +4,8 @@ import androidx.room.Database
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.lightningstudio.watchrss.phone.data.book.bookSourceUrl
+import com.lightningstudio.watchrss.phone.data.book.readStoredBookJson
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
 import com.lightningstudio.watchrss.phone.data.reader.ReaderBackgroundAssetEntity
 import com.lightningstudio.watchrss.phone.data.reader.ReaderDeletionEntity
@@ -31,6 +33,7 @@ import com.lightningstudio.watchrss.phone.data.note.NoteFolderEntity
         NoteEntity::class,
         NoteAssetEntity::class,
         NoteConflictEntity::class,
+        com.lightningstudio.watchrss.phone.data.note.NoteRemoteReceiptEntity::class,
         AppMetaEntity::class,
         ArticleProvenanceEntity::class,
         ArticleOriginalEntity::class,
@@ -49,7 +52,7 @@ import com.lightningstudio.watchrss.phone.data.note.NoteFolderEntity
         com.lightningstudio.watchrss.phone.data.book.BookReadingPeerEntity::class,
         com.lightningstudio.watchrss.phone.data.book.BookCaptureMetaEntity::class
     ],
-    version = 19,
+    version = 21,
     exportSchema = false
 )
 abstract class PhoneCompanionDatabase : RoomDatabase() {
@@ -58,6 +61,7 @@ abstract class PhoneCompanionDatabase : RoomDatabase() {
     abstract fun bookDao():com.lightningstudio.watchrss.phone.data.book.BookDao
     abstract fun phoneSavedItemDao(): PhoneSavedItemDao
     abstract fun phoneArticleDao(): PhoneArticleDao
+    abstract fun b2ArticleDao(): B2ArticleDao
     abstract fun phoneRssSourceDao(): PhoneRssSourceDao
     abstract fun syncChangeLogDao(): SyncChangeLogDao
     abstract fun syncPeerStateDao(): SyncPeerStateDao
@@ -79,12 +83,78 @@ abstract class PhoneCompanionDatabase : RoomDatabase() {
                 db.execSQL("CREATE TRIGGER IF NOT EXISTS article_provenance_freeze_${event.lowercase()} BEFORE $event ON phone_articles BEGIN INSERT OR IGNORE INTO article_register_provenance(articleId,legacySource,legacyReadingClock,raw,pending) VALUES($prefix.articleId,$prefix.sourceDeviceId,$c,'',NULL); END")
             }
         }
+        private fun projectMissingImportedBooks(db: SupportSQLiteDatabase) {
+            runCatching {
+                db.query(
+                    "SELECT bookId, sourceUrl, stateJson FROM imported_books WHERE sourceUrl IS NOT NULL AND sourceUrl != '' AND NOT EXISTS(SELECT 1 FROM phone_rss_sources WHERE url = imported_books.sourceUrl)"
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val source = cursor.getString(1) ?: continue
+                        val state = runCatching { org.json.JSONObject(cursor.getString(2)) }.getOrNull() ?: continue
+                        if (state.optBoolean("deleted", false)) continue
+                        val title = state.optString("title").ifBlank { source }
+                        val chapterCount = state.optInt("chapterCount", 0)
+                        val kindLabel = if (state.optString("kind", "txt") == "epub") "EPUB 导入" else "TXT 导入"
+                        val desc = if (chapterCount > 0) "$kindLabel · $chapterCount 章" else kindLabel
+                        val updatedAt = state.optLong("updatedAt", System.currentTimeMillis())
+                        val deviceId = state.optString("sourceDeviceId", "")
+                        db.execSQL(
+                            "INSERT OR IGNORE INTO phone_rss_sources(url,title,description,siteUrl,imageUrl,sourceDeviceId,createdAt,updatedAt,deleted,deletedAt,isPinned,sortOrder,useOriginalContent,continuePlaybackInBackground) VALUES(?,?,?,NULL,NULL,?,?,?,0,0,0,0,0,0)",
+                            arrayOf<Any?>(source, title, desc, deviceId, updatedAt, updatedAt)
+                        )
+                    }
+                }
+            }
+        }
         val ARTICLE_PROVENANCE_CALLBACK=object:RoomDatabase.Callback() {
             override fun onOpen(db:SupportSQLiteDatabase) {
                 com.lightningstudio.watchrss.phone.syncv2.SyncV2Schema.beforeBusinessOpen(db)
+                try {
+                    com.lightningstudio.watchrss.phone.data.note.normalizeStoredNoteConflicts(db)
+                } catch (error: Throwable) {
+                    runCatching {
+                        android.util.Log.w("PhoneCompanionDatabase", "normalizeStoredNoteConflicts failed on open", error)
+                    }
+                }
                 installArticleProvenanceWitnesses(db)
                 installCloudLocalChanges(db)
                 com.lightningstudio.watchrss.phone.syncv2.SyncV2Schema.onOpen(db)
+                projectMissingImportedBooks(db)
+            }
+        }
+        val MIGRATION_20_21 = object : Migration(20, 21) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                // Remove the old guards before any business write can compile them on Android 11.
+                for (domain in listOf("library", "books")) {
+                    for (op in listOf("INSERT", "UPDATE", "DELETE")) {
+                        database.execSQL("DROP TRIGGER IF EXISTS ble_fast_phone_rss_sources_${domain}_$op")
+                    }
+                }
+                database.execSQL("ALTER TABLE imported_books ADD COLUMN sourceUrl TEXT DEFAULT NULL")
+                var after: String? = null
+                while (true) {
+                    val where = if (after == null) "" else "WHERE bookId>?"
+                    val ids = database.query("SELECT bookId FROM imported_books $where ORDER BY bookId LIMIT 64",
+                        after?.let { arrayOf(it) } ?: emptyArray<String>()).use { rows ->
+                        buildList { while (rows.moveToNext()) add(rows.getString(0)) }
+                    }
+                    if (ids.isEmpty()) break
+                    for (id in ids) {
+                        val raw = readStoredBookJson(database::query, id, "")
+                        val source = bookSourceUrl(raw)
+                        if (source != null) database.execSQL(
+                            "UPDATE imported_books SET sourceUrl=? WHERE bookId=?", arrayOf(source, id)
+                        )
+                    }
+                    after = ids.last()
+                }
+            }
+        }
+
+        val MIGRATION_19_20=object:Migration(19,20) {
+            override fun migrate(database:SupportSQLiteDatabase) {
+                database.execSQL("CREATE TABLE IF NOT EXISTS note_remote_receipts (snapshotHash TEXT NOT NULL PRIMARY KEY,noteId TEXT NOT NULL)")
+                com.lightningstudio.watchrss.phone.data.note.normalizeStoredNoteConflicts(database)
             }
         }
         val MIGRATION_18_19=object:Migration(18,19) {

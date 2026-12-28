@@ -25,12 +25,21 @@ data class BookCaptureMetaEntity(@PrimaryKey val id:Int=1,val registrationRevisi
     @Insert(onConflict=OnConflictStrategy.REPLACE) suspend fun putMeta(row:BookReadingMetaEntity)
     @Query("SELECT * FROM book_reading_versions WHERE bookId=:id AND chapterIndex=:index") suspend fun version(id:String,index:Int):BookReadingVersionEntity?
     @Insert(onConflict=OnConflictStrategy.REPLACE) suspend fun putVersion(row:BookReadingVersionEntity)
+    @Query("DELETE FROM book_reading_versions WHERE bookId=:id AND chapterIndex=:index") suspend fun deleteVersion(id:String,index:Int)
+    @Query("DELETE FROM book_reading_journal WHERE bookId=:id AND chapterIndex=:index") suspend fun deleteJournal(id:String,index:Int)
     @Insert suspend fun append(row:BookReadingJournalEntity)
-    @Query("""SELECT * FROM book_reading_journal WHERE seq IN
-        (SELECT MAX(seq) FROM book_reading_journal WHERE seq>:from AND seq<=:to GROUP BY bookId,chapterIndex) ORDER BY seq""")
-    suspend fun entries(from:Long,to:Long):List<BookReadingJournalEntity>
+    @Query("SELECT seq,bookId,chapterIndex," + SMALL_BOOK_JSON + " FROM book_reading_journal WHERE seq IN " +
+        "(SELECT MAX(j.seq) FROM book_reading_journal j INNER JOIN book_reading_versions v ON v.bookId=j.bookId AND v.chapterIndex=j.chapterIndex WHERE j.seq>:from AND j.seq<=:to GROUP BY j.bookId,j.chapterIndex) ORDER BY seq")
+    suspend fun entryHeaders(from: Long, to: Long): List<BookReadingJournalEntity>
+    @Query("SELECT substr(stateJson,:offset,65536) FROM book_reading_journal WHERE seq=:seq")
+    suspend fun entryJsonSlice(seq: Long, offset: Int): String
+    @Transaction suspend fun entries(from: Long, to: Long): List<BookReadingJournalEntity> =
+        entryHeaders(from, to).map { row ->
+            if (row.stateJson.isNotEmpty()) row else row.copy(stateJson = readBookJson { entryJsonSlice(row.seq, it) })
+        }
     @Query("SELECT * FROM book_reading_versions WHERE bookId=:id ORDER BY chapterIndex") suspend fun leaves(id:String):List<BookReadingVersionEntity>
     @Insert(onConflict=OnConflictStrategy.REPLACE) suspend fun putRoot(row:BookReadingRootEntity)
+    @Query("DELETE FROM book_reading_roots WHERE bookId=:id") suspend fun deleteRoot(id:String)
     @Query("SELECT * FROM book_reading_roots ORDER BY bookId") suspend fun roots():List<BookReadingRootEntity>
     @Insert(onConflict=OnConflictStrategy.IGNORE) suspend fun dirtyHash(row:BookReadingHashDirtyEntity)
     @Query("SELECT bookId FROM book_reading_hash_dirty ORDER BY bookId") suspend fun dirtyHashes():List<String>
@@ -60,7 +69,63 @@ object BookReadingSchema {
         ).forEach(db::execSQL)
         install(db)
     }
+    fun installBinaryScanWitness(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS b2_book_scan_revision (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)")
+        db.execSQL("INSERT OR IGNORE INTO b2_book_scan_revision VALUES(1,0)")
+        val bump = "UPDATE b2_book_scan_revision SET revision=revision+1 WHERE id=1;"
+        for (op in listOf("insert", "update", "delete")) {
+            db.execSQL("CREATE TRIGGER IF NOT EXISTS b2_book_scan_$op AFTER $op ON imported_books BEGIN $bump END")
+        }
+    }
+
+    fun binaryScanRevision(db: SupportSQLiteDatabase): Long =
+        db.query("SELECT revision FROM b2_book_scan_revision WHERE id=1").use {
+            check(it.moveToFirst())
+            it.getLong(0)
+        }
+
+    private const val INTERACTED_REPAIR_VERSION = 2
+
+    private fun hasObject(db: SupportSQLiteDatabase, type: String, name: String): Boolean =
+        db.query("SELECT 1 FROM sqlite_master WHERE type=? AND name=? LIMIT 1", arrayOf(type, name)).use { it.moveToFirst() }
+
+    private fun hasInitializedMeta(db: SupportSQLiteDatabase): Boolean =
+        hasObject(db, "table", "book_reading_meta") &&
+            db.query("SELECT initialized FROM book_reading_meta WHERE id=1").use { it.moveToFirst() && it.getInt(0) != 0 }
+
+    private fun repairVersion(db: SupportSQLiteDatabase): Int =
+        if (!hasObject(db, "table", "book_reading_schema_meta")) 0
+        else db.query("SELECT repairVersion FROM book_reading_schema_meta WHERE id=1").use {
+            if (it.moveToFirst()) it.getInt(0) else 0
+        }
+
     fun install(db:SupportSQLiteDatabase) {
+        val hadRowTriggers = hasObject(db, "trigger", "book_reading_state_insert") &&
+            hasObject(db, "trigger", "book_reading_state_update") &&
+            hasObject(db, "trigger", "book_reading_state_delete")
+        val currentRepairVersion = repairVersion(db)
+        db.execSQL("CREATE TABLE IF NOT EXISTS book_reading_row_dirty(bookId TEXT NOT NULL,chapterIndex INTEGER NOT NULL,PRIMARY KEY(bookId,chapterIndex))")
+        db.execSQL("CREATE TABLE IF NOT EXISTS book_reading_schema_meta(id INTEGER NOT NULL PRIMARY KEY,repairVersion INTEGER NOT NULL)")
+        db.execSQL("CREATE TRIGGER IF NOT EXISTS book_reading_state_insert AFTER INSERT ON imported_book_reading BEGIN INSERT OR IGNORE INTO book_reading_row_dirty(bookId,chapterIndex) VALUES(NEW.bookId,NEW.chapterIndex); END")
+        db.execSQL("CREATE TRIGGER IF NOT EXISTS book_reading_state_update AFTER UPDATE ON imported_book_reading WHEN OLD.stateJson IS NOT NEW.stateJson BEGIN INSERT OR IGNORE INTO book_reading_row_dirty(bookId,chapterIndex) VALUES(NEW.bookId,NEW.chapterIndex); END")
+        db.execSQL("CREATE TRIGGER IF NOT EXISTS book_reading_state_delete AFTER DELETE ON imported_book_reading BEGIN INSERT OR IGNORE INTO book_reading_row_dirty(bookId,chapterIndex) VALUES(OLD.bookId,OLD.chapterIndex); END")
+        if ((!hadRowTriggers || currentRepairVersion < INTERACTED_REPAIR_VERSION) && hasInitializedMeta(db)) {
+            db.execSQL("""INSERT OR IGNORE INTO book_reading_row_dirty(bookId,chapterIndex)
+                SELECT bookId,chapterIndex FROM imported_book_reading
+                UNION
+                SELECT bookId,chapterIndex FROM book_reading_versions""")
+            db.execSQL("""INSERT OR IGNORE INTO book_reading_hash_dirty(bookId)
+                SELECT bookId FROM book_reading_roots
+                WHERE bookId NOT IN (SELECT DISTINCT bookId FROM imported_book_reading)""")
+            db.execSQL("""DELETE FROM book_reading_journal
+                WHERE NOT EXISTS (SELECT 1 FROM book_reading_versions v WHERE v.bookId=book_reading_journal.bookId AND v.chapterIndex=book_reading_journal.chapterIndex)""")
+        }
+        if (currentRepairVersion < INTERACTED_REPAIR_VERSION) {
+            db.execSQL(
+                "INSERT OR REPLACE INTO book_reading_schema_meta(id,repairVersion) VALUES(1,?)",
+                arrayOf<Any>(INTERACTED_REPAIR_VERSION)
+            )
+        }
         val fields=listOf("sourceDeviceId","isRead","readingProgress","readingPositionBytes","readingPositionContentHash","readingPositionChangedAt",
             "favoriteSaved","favoriteChangedAt","favoriteSortOrder","watchLaterSaved","watchLaterChangedAt","watchLaterSortOrder","deleted","deletedAt")
         val mark="INSERT INTO book_reading_dirty(articleId,revision) VALUES(NEW.articleId,1) ON CONFLICT(articleId) DO UPDATE SET revision=revision+1;"

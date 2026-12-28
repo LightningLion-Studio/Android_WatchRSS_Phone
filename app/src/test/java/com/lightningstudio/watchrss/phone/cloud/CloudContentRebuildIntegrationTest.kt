@@ -11,10 +11,16 @@ import com.lightningstudio.watchrss.phone.data.note.*
 import com.lightningstudio.watchrss.phone.data.reader.ReaderPresetRepository
 import com.lightningstudio.watchrss.phone.data.repo.PhoneCompanionRepository
 import com.lightningstudio.watchrss.phone.testing.MemoryPreferences
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3EntityKey
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3Keys
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3OpCodec
+import com.lightningstudio.watchrss.phone.syncv3.SyncV3RoomStore
 import kotlinx.coroutines.*
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.json.*
 import org.junit.*
 import org.junit.Assert.*
@@ -23,6 +29,8 @@ import org.robolectric.*
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowNetworkInfo
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest=Config.NONE, sdk=[35], application=Application::class, shadows=[CloudContentRebuildIntegrationTest.FixtureResources::class])
@@ -37,10 +45,10 @@ class CloudContentRebuildIntegrationTest {
             org.robolectric.util.ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType,id))
     }
     class FixtureKeyStore : java.security.KeyStoreSpi() {
-        override fun engineGetKey(alias:String?,password:CharArray?)=pair.private
+        override fun engineGetKey(alias:String?,password:CharArray?)=keyPair(alias).private
         override fun engineGetCertificate(alias:String?)=object:java.security.cert.Certificate("fixture") {
-            override fun getPublicKey()=pair.public
-            override fun getEncoded()=pair.public.encoded
+            override fun getPublicKey()=keyPair(alias).public
+            override fun getEncoded()=keyPair(alias).public.encoded
             override fun verify(key:java.security.PublicKey?)=Unit
             override fun verify(key:java.security.PublicKey?,provider:String?)=Unit
             override fun toString()="fixture-certificate"
@@ -62,6 +70,10 @@ class CloudContentRebuildIntegrationTest {
         companion object {
             val pair=java.security.KeyPairGenerator.getInstance("EC").apply{initialize(java.security.spec.ECGenParameterSpec("secp256r1"))}.generateKeyPair()
             var deleted=0
+            var replacementCloudPair: java.security.KeyPair? = null
+
+            fun keyPair(alias: String?) =
+                replacementCloudPair?.takeIf { alias.orEmpty().startsWith("watchrss_cloud_ecdh") } ?: pair
         }
     }
     @Before fun prepareKeyStore() {
@@ -69,6 +81,7 @@ class CloudContentRebuildIntegrationTest {
         try { androidx.work.WorkManager.getInstance(app).cancelAllWork().result.get(5,java.util.concurrent.TimeUnit.SECONDS) }
         catch (_:IllegalStateException) { androidx.work.WorkManager.initialize(app, androidx.work.Configuration.Builder().setMinimumLoggingLevel(android.util.Log.ERROR).build()) }
         FixtureKeyStore.deleted=0
+        FixtureKeyStore.replacementCloudPair = null
         java.security.Security.addProvider(object:java.security.Provider("cloud-r45-fixture",1.0,"in-memory device identity") {
             init {put("KeyStore.AndroidKeyStore",FixtureKeyStore::class.java.name)}
         })
@@ -79,10 +92,14 @@ class CloudContentRebuildIntegrationTest {
     private val session=PhoneAccountSession("rebuild-owner","***","session","refresh",Long.MAX_VALUE)
     private val key=ByteArray(32) {it.toByte()}
     private val fixtures=mutableListOf<Fixture>()
-    private inner class Fixture(val initialEmpty:Boolean=true, val failStage:String?=null, val alwaysFail:Boolean=false, val backend:String="https://test.invalid", val accountSession:PhoneAccountSession=session) {
+    private inner class Fixture(val initialEmpty:Boolean=true, val failStage:String?=null, val alwaysFail:Boolean=false, val backend:String="https://test.invalid", val accountSession:PhoneAccountSession=session, val http: OkHttpClient = OkHttpClient()) {
         val context:Context=RuntimeEnvironment.getApplication()
         val scope=CoroutineScope(SupervisorJob()+Dispatchers.Default)
-        val db=Room.inMemoryDatabaseBuilder(context,PhoneCompanionDatabase::class.java).addCallback(PhoneCompanionDatabase.ARTICLE_PROVENANCE_CALLBACK).allowMainThreadQueries().build()
+        val db = Room.inMemoryDatabaseBuilder(context, PhoneCompanionDatabase::class.java)
+            .addCallback(NoteEditorPreferenceMigration)
+            .addCallback(PhoneCompanionDatabase.ARTICLE_PROVENANCE_CALLBACK)
+            .allowMainThreadQueries()
+            .build()
         val bookDir=java.io.File.createTempFile("cloud-r45-local-books-","",context.cacheDir).apply{delete();mkdirs()}
         val books=com.lightningstudio.watchrss.phone.data.book.ImportedBookStore(db,bookDir,null,"phone")
         val repository=PhoneCompanionRepository(db.phoneSavedItemDao(),db.phoneArticleDao(),db.phoneRssSourceDao(),"phone",syncChangeLogDao=db.syncChangeLogDao(),syncPeerStateDao=db.syncPeerStateDao(),appMetaDao=db.appMetaDao(),cloudBackendBaseUrl="https://test.invalid",books=books)
@@ -99,7 +116,36 @@ class CloudContentRebuildIntegrationTest {
             EncryptedAccountSessionStore::class.java.getDeclaredField("prefsRef").apply{isAccessible=true}.set(store,MemoryPreferences())
         }
         val env=AccountEnvironment(backendBaseUrl=backend)
-        val account=PhoneAccountRepository(env,sessionStore,PhoneInstallationIdentity(context),PhoneAccountClient(env,LicenseDeviceIdentity(context)),"phone")
+        val identity = LicenseDeviceIdentity(context)
+        val appAccess = AppAccessStore(context, preferencesOverride = MemoryPreferences())
+        val authorization = AppAuthorization("test-device-token", Long.MAX_VALUE, "lease", Long.MAX_VALUE,
+            "release-grant", AppAccessSummary(deviceStatus = "authorized"))
+        var expectedDeviceToken = authorization.deviceAccessToken
+        var requireDeviceAuthorization = false
+        var phoneReleased = false
+        var releaseBootstrapStatus: Int? = null
+        var refreshAttempts = 0
+        var networkPaths = emptySet<String>()
+        val account=PhoneAccountRepository(env,sessionStore,PhoneInstallationIdentity(context),PhoneAccountClient(env,identity,httpClient=http.newBuilder().addInterceptor { chain ->
+            val request = chain.request()
+            val path = request.url.encodedPath
+            requestPaths += path
+            if (path in networkPaths) return@addInterceptor chain.proceed(request)
+            val body = when {
+                path.endsWith("/account/logout") -> ""
+                path.endsWith("/phone-authorizations/challenge") -> JSONObject()
+                    .put("challengeId", "test-id").put("nonce", "test-nonce").put("expiresAt", Long.MAX_VALUE).toString()
+                path.endsWith("/phone-authorizations/release") -> {
+                    check(request.header("x-watchrss-device-authorization") == "Bearer ${authorization.deviceAccessToken}")
+                    phoneReleased = true
+                    """{"released":true}"""
+                }
+                else -> error("unexpected account route $path")
+            }
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                .code(if (path.endsWith("/account/logout")) 204 else 200).message("fixture").body(body.toResponseBody()).build()
+        }.build()),"phone")
+        val coordinator = AppAccessCoordinator(context, account, identity, scope, appAccess, environmentOverride = env)
         var generation=after
         var sequence=0L
         var revision=0L
@@ -110,6 +156,7 @@ class CloudContentRebuildIntegrationTest {
         var deduplicateStoredChunks=false
         var failAck=false
         var failBootstrap=false
+        var v3Snapshot: JSONArray? = null
         var failed=false
         var putCount=0
         val requestPaths=mutableListOf<String>()
@@ -134,10 +181,22 @@ class CloudContentRebuildIntegrationTest {
         var reserveAttempts=0
         var omitGeneration=false
         var bootstrapEpoch=epoch
+        var registeredPublicKey = publicKey
+        var revoked = false
+        var offerRecovery = false
+        var restoredAttestation: String? = null
+        var registeredAfterRevocation = 0
+        val recoveryEntropy = ByteArray(32) { 19 }
+        var announceReset = false
         var migrationEnabled=false
-        val client=PhoneCloudClient(env,http=OkHttpClient.Builder().addInterceptor { chain ->
+        val client=PhoneCloudClient(env, deviceSessionRequest = { coordinator },
+            refreshDeviceSession = { token, owner ->
+                refreshAttempts++
+                coordinator.refreshRejectedDeviceSession(token, owner)
+            }, http=http.newBuilder().addInterceptor { chain ->
             synchronized(this) {
                 val request=chain.request();val path=request.url.encodedPath;requestPaths+=path;httpRequests++;requestBodyBytes+=request.body?.contentLength()?.coerceAtLeast(0) ?: 0
+                if (path in networkPaths) return@addInterceptor chain.proceed(request)
                 if(path.startsWith("/r48-fixture-blob/")) {
                     val sha=path.substringAfterLast('/');r48BlobReads+=sha
                     return@addInterceptor Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("fixture").body(r48Blobs.getValue(sha).toResponseBody()).build()
@@ -146,13 +205,50 @@ class CloudContentRebuildIntegrationTest {
                 val body=if(request.method=="POST")JSONObject(buffer.readUtf8())else JSONObject()
                 var code=200
                 fun shouldFail(stage:String)=failStage==stage && (!failed || alwaysFail)
+                if (requireDeviceAuthorization && (phoneReleased ||
+                        request.header("x-watchrss-device-authorization") != "Bearer $expectedDeviceToken")) {
+                    return@addInterceptor Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                        .code(401).message("fixture")
+                        .body("""{"error":"missing_device_authorization"}""".toResponseBody()).build()
+                }
                 val result=if(formatFloor && request.method!="GET" && (path.endsWith("/records") || path.endsWith("/reserve") || path.endsWith("/complete") || path.contains("/uploads/")) && request.header("x-watchrss-r48-write-v1")!="1"){code=426;JSONObject().put("error","cloud_format_upgrade_required")}else if(!omitGeneration&&isCloudContentWrite(request.method,path)&&request.header("x-watchrss-content-generation")!=generation){code=409;JSONObject().put("error","cloud_content_rebuild_required")}else when {
-                    path.endsWith("/bootstrap") -> { if(failBootstrap)throw java.io.IOException("fixture bootstrap crash");bootstrap() }
+                    v3Snapshot != null && path.endsWith("/sync/v3/status") -> JSONObject()
+                        .put("libraryId", after).put("migrationState", "v3_ready").put("headSeq", "1")
+                        .put("activeKeyVersion", 1).put("writable", false)
+                    v3Snapshot != null && path.endsWith("/sync/v3/bootstrap") -> JSONObject()
+                        .put("libraryId", after).put("snapshotSeq", "1").put("entities", v3Snapshot).put("hasMore", false)
+                    v3Snapshot != null && path.endsWith("/sync/v3/updates") -> JSONObject()
+                        .put("libraryId", after).put("nextAfter", "1").put("ops", JSONArray()).put("hasMore", false)
+                    path.endsWith("/bootstrap") -> {
+                        if (failBootstrap) throw java.io.IOException("fixture bootstrap crash")
+                        val status = releaseBootstrapStatus
+                        if (status == null) bootstrap() else {
+                            code = status
+                            JSONObject().put("error", "device_session_expired")
+                        }
+                    }
                     path.endsWith("/ack") -> { if(failAck)throw java.io.IOException("fixture crash after apply before receipt");JSONObject() }
                     path.endsWith("/format-capabilities") -> JSONObject().put("protocol","watchrss-content-evolution").put("version",1)
                         .put("phaseA",JSONObject().put("cloudFormatR48ReadV1",true).put("cloudFormatR48WriteV1",r48WriteEnabled)).put("phaseB",JSONObject().put("cloudFormatMigrationR48V1",migrationEnabled))
-                    path.endsWith("/devices/register") -> JSONObject()
+                    path.endsWith("/devices/register") -> {
+                        val publicKey = body.getString("publicKeySpki")
+                        if (!revoked && registeredPublicKey != publicKey) {
+                            code = 409
+                            JSONObject().put("error", "device_key_conflict")
+                        } else {
+                            if (offerRecovery) {
+                                restoredAttestation = if (revoked) null else body.optString("attestation").takeIf(String::isNotBlank)
+                                registeredAfterRevocation++
+                            }
+                            registeredPublicKey = publicKey
+                            revoked = false
+                            JSONObject()
+                        }
+                    }
+                    path.endsWith("/revoke") -> { revoked = true; JSONObject() }
+                    path.endsWith("/key-envelopes") -> JSONObject()
                     path.endsWith("/records") && request.method=="GET" -> {
+
                         val cursor=request.url.queryParameter("after")!!;afterQueries+=cursor
                         onRecordsGet?.also { onRecordsGet=null;it() }
                         if(mutateDuringPull&&!mutatedDuringPull){mutatedDuringPull=true;runBlocking{repository.setRssSourcePinned("http://127.0.0.1/rss",true)}}
@@ -232,9 +328,26 @@ class CloudContentRebuildIntegrationTest {
         val recordStore get()=(PhoneCloudSyncService::class.java.getDeclaredField("recordStore").apply{isAccessible=true}.get(service) as PhoneCloudRecordStore)
         fun bootstrap()=JSONObject().put("libraryEpoch",bootstrapEpoch).put("contentGeneration",generation).put("contentEmpty",initialEmpty&&ready.isEmpty()&&recordRows.isEmpty())
             .put("member",JSONObject().put("active",true).put("writable",true).put("readable",true).put("quotaBytes",1000000).put("usedBytes",if(completed>0)777 else 0).put("reservedBytes",if(completed>0)0 else 100))
-            .put("keyVersionFloor",0).put("keyCommitments",JSONArray(keys.keyVersions(accountSession.userId).map { version ->
-                JSONObject().put("keyVersion",version).put("commitment",CloudProtocolV2.commitment(requireNotNull(keys.getAccountKey(accountSession.userId,version)),accountSession.userId,epoch,version)) }))
-            .put("keyEnvelopes",JSONArray()).put("devices",JSONArray().put(JSONObject().put("deviceId","phone").put("platform","phone").put("publicKeySpki",publicKey).put("keyVersion",1).put("lastSequence",sequence)))
+            .put("keyVersionFloor",0).put("keyCommitments",JSONArray(
+                (if (offerRecovery) listOf(1) else keys.keyVersions(accountSession.userId)).map { version ->
+                    val material = if (offerRecovery) key else requireNotNull(keys.getAccountKey(accountSession.userId,version))
+                    JSONObject().put("keyVersion",version).put("commitment",CloudProtocolV2.commitment(material,accountSession.userId,epoch,version))
+                }))
+            .put("keyEnvelopes",JSONArray().apply {
+                if (offerRecovery) put(CloudKeyEnvelopeCodec.createRecoveryEnvelope(key,accountSession.userId,1,recoveryEntropy)
+                    .wireJson().put("recipientType","recovery").put("id","recovery-fixture"))
+            })
+            .put("devices", JSONArray().put(JSONObject().put("deviceId","phone").put("platform","phone")
+                .put("publicKeySpki",registeredPublicKey).put("keyVersion",1).put("lastSequence",sequence).apply {
+                    if (revoked) put("revokedAt","2026-01-01T00:00:00Z")
+                    restoredAttestation?.let { put("attestationKeyVersion",1).put("attestation",it) }
+                }))
+            .apply {
+                if (announceReset) {
+                    put("cloudResetAt","2026-01-01T00:00:00Z")
+                    put("syncV2ResetScope",JSONObject().put("repoId","12".repeat(16)).put("libraryEpoch","2").put("contentGeneration","1"))
+                }
+            }
         suspend fun initialize() {
             sessionStore.save(accountSession)
             state.bindScope(env.backendBaseUrl,accountSession.userId);state.ownerUserId=accountSession.userId;state.libraryEpoch=epoch
@@ -256,6 +369,265 @@ class CloudContentRebuildIntegrationTest {
     }
     private suspend fun fixture(stage:String?=null,always:Boolean=false)=Fixture(failStage=stage,alwaysFail=always).also{fixtures+=it;it.initialize()}
     @After fun close(){fixtures.forEach{it.close()};java.security.Security.removeProvider("cloud-r45-fixture")}
+    @Test fun resetReadyLogoutClearsScopeAndAllowsSameAccountRecovery() = runBlocking {
+        val f = fixture()
+        val scope = seedResetAuthorization(f)
+        f.state.completeResetSync(scope, epoch)
+        f.requireDeviceAuthorization = true
+        f.appAccess.save(f.authorization)
+
+        assertTrue(f.coordinator.logout())
+        assertEquals(listOf(
+            "/functions/v1/cloud/bootstrap",
+            "/functions/v1/cloud/devices/phone/revoke",
+            "/functions/v1/account/phone-authorizations/challenge",
+            "/functions/v1/account/phone-authorizations/release",
+            "/functions/v1/account/logout"
+        ), f.requestPaths)
+        assertTrue(f.revoked)
+        assertNull(f.coordinator.deviceAccessToken)
+        assertNull(f.account.session.value)
+        assertResetAuthorizationCleared(f, scope)
+
+        f.account.saveCompletedLogin(LoginProgress("fixture", 1, listOf("sms"), true,
+            session.copy(accessToken = "relogin-session")))
+        f.phoneReleased = false
+        f.appAccess.save(f.authorization.copy(deviceAccessToken = "relogin-device-token"))
+        f.expectedDeviceToken = "relogin-device-token"
+        // AndroidKeyStore generates a new pair when the cloud alias is next used.
+        FixtureKeyStore.replacementCloudPair = java.security.KeyPairGenerator.getInstance("EC")
+            .apply { initialize(java.security.spec.ECGenParameterSpec("secp256r1")) }.generateKeyPair()
+        assertFalse(f.service.hasLocalAccountKey())
+        recoverAfterCleanup(f)
+        assertNotEquals(f.publicKey, f.registeredPublicKey)
+    }
+
+    @Test fun rejectedDeviceTokenDoesNotRefreshOrPreventLocalLogout() = runBlocking {
+        val f = fixture()
+        val scope = seedResetAuthorization(f)
+        f.requireDeviceAuthorization = true
+        f.appAccess.save(f.authorization)
+        f.releaseBootstrapStatus = 403
+
+        withTimeout(5_000) { assertTrue(f.coordinator.logout()) }
+        assertEquals(0, f.refreshAttempts)
+        assertFalse(f.revoked)
+        assertNull(f.coordinator.deviceAccessToken)
+        assertNull(f.account.session.value)
+        assertResetAuthorizationCleared(f, scope)
+    }
+
+    @Test fun offlineCloudReleaseDoesNotPreventLocalLogout() = runBlocking {
+        val f = fixture()
+        val scope = seedResetAuthorization(f)
+        f.requireDeviceAuthorization = true
+        f.appAccess.save(f.authorization)
+        f.failBootstrap = true
+
+        assertTrue(f.coordinator.logout())
+        assertFalse(f.revoked)
+        assertNull(f.coordinator.deviceAccessToken)
+        assertNull(f.account.session.value)
+        assertResetAuthorizationCleared(f, scope)
+    }
+
+    @Test fun slowCloudRevokeCancelsTheHttpCallAndCompletesLocalLogout() = runBlocking {
+        MockWebServer().use { server ->
+            val cancelled = ConcurrentLinkedQueue<String>()
+            val f = networkLogoutFixture(server, cancelled)
+            val scope = seedResetAuthorization(f)
+            val bootstrap = "/functions/v1/cloud/bootstrap"
+            val revoke = "/functions/v1/cloud/devices/phone/revoke"
+            f.networkPaths = setOf(bootstrap, revoke)
+            server.enqueue(MockResponse().setBody(f.bootstrap().toString()))
+            // Every byte arrives before the read timeout. The error body takes about 13 seconds.
+            server.enqueue(slowLogoutResponse(503, "x".repeat(130)))
+
+            val started = System.nanoTime()
+            assertTrue(f.coordinator.logout())
+            val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+
+            assertTrue("local logout took ${elapsed}ms", elapsed < 10_000)
+            assertEquals(listOf(revoke), cancelled.toList())
+            assertEquals(listOf(bootstrap, revoke, "/functions/v1/account/phone-authorizations/challenge",
+                "/functions/v1/account/phone-authorizations/release", "/functions/v1/account/logout"), f.requestPaths)
+            assertEquals("Bearer ${f.authorization.deviceAccessToken}",
+                server.takeRequest(1, TimeUnit.SECONDS)?.getHeader("x-watchrss-device-authorization"))
+            assertEquals(revoke, server.takeRequest(1, TimeUnit.SECONDS)?.path)
+            assertNull(f.appAccess.load())
+            assertNull(f.coordinator.deviceAccessToken)
+            assertNull(f.account.session.value)
+            assertResetAuthorizationCleared(f, scope)
+        }
+    }
+
+    @Test fun slowAccountReleaseAndLogoutCancelHttpCallsAndQueueRemoteCleanup() = runBlocking {
+        MockWebServer().use { server ->
+            val cancelled = ConcurrentLinkedQueue<String>()
+            val f = networkLogoutFixture(server, cancelled)
+            val scope = seedResetAuthorization(f)
+            val release = "/functions/v1/account/phone-authorizations/release"
+            val logout = "/functions/v1/account/logout"
+            f.networkPaths = setOf(release, logout)
+            // MockWebServer also throttles reading the signed POST. Allow that short request
+            // through quickly while keeping each response body in flight past the deadline.
+            val padding = "x".repeat(8_000)
+            server.enqueue(slowLogoutResponse(200, """{"released":true,"padding":"$padding"}""", 128))
+            server.enqueue(slowLogoutResponse(503, padding, 128))
+
+            val released = f.coordinator.logout()
+
+            assertEquals(listOf(release, logout), cancelled.toList())
+            assertFalse(released)
+            assertEquals(release, server.takeRequest(1, TimeUnit.SECONDS)?.path)
+            assertEquals(logout, server.takeRequest(1, TimeUnit.SECONDS)?.path)
+            assertTrue(f.revoked)
+            assertEquals(f.identity.deviceId to f.authorization.releaseGrant, f.appAccess.pendingRelease())
+            assertEquals(session.userId, f.sessionStore.pendingRevocation()?.userId)
+            assertNull(f.appAccess.load())
+            assertNull(f.coordinator.deviceAccessToken)
+            assertNull(f.account.session.value)
+            assertResetAuthorizationCleared(f, scope)
+        }
+    }
+
+    private fun slowLogoutResponse(code: Int, body: String, bytesPerPeriod: Long = 1): MockResponse =
+        MockResponse().setResponseCode(code).setBody(body).throttleBody(bytesPerPeriod, 100, TimeUnit.MILLISECONDS)
+
+    private suspend fun networkLogoutFixture(
+        server: MockWebServer,
+        cancelled: ConcurrentLinkedQueue<String>
+    ): Fixture {
+        val http = OkHttpClient.Builder().readTimeout(2, TimeUnit.SECONDS)
+            .eventListener(object : EventListener() {
+                override fun canceled(call: Call) {
+                    cancelled.add(call.request().url.encodedPath)
+                }
+            }).build()
+        return Fixture(backend = server.url("/").toString().trimEnd('/'), http = http).also {
+            fixtures += it
+            it.initialize()
+            it.requireDeviceAuthorization = true
+            it.appAccess.save(it.authorization)
+        }
+    }
+
+    @Test fun resetBootstrapRevocationClearsScopeAndAllowsRecovery() = runBlocking {
+        val f = fixture()
+        val scope = seedResetAuthorization(f)
+        f.revoked = true
+        f.announceReset = true
+        assertTrue(runCatching { f.service.loadBootstrap() }.exceptionOrNull() is CloudTrustException)
+        assertResetAuthorizationCleared(f, scope)
+        assertEquals(CloudSyncPhase.NEEDS_RECOVERY, f.service.state.value.phase)
+        assertNotNull(f.service.loadBootstrap().syncV2ResetScope)
+
+        // The transport fixture below exercises recovery and a complete legacy sync round.
+        f.announceReset = false
+        recoverAfterCleanup(f)
+    }
+
+    @Test fun firstAppliedResetRoundConsumesReadyAndAccountSwitchClearsAppliedEpoch() = runBlocking {
+        val f = fixture()
+        val scope = seedResetAuthorization(f)
+        f.state.completeResetSync(scope, before)
+        assertEquals(epoch, f.state.resetReady(scope))
+        f.state.completeResetSync(scope, epoch)
+        assertNull(f.state.resetReady(scope))
+        assertEquals(epoch, f.state.appliedResetEpoch)
+        f.account.saveCompletedLogin(LoginProgress("fixture", 1, listOf("sms"), true, session.copy(userId="other")))
+        assertResetAuthorizationCleared(f, scope)
+    }
+
+    private fun seedResetAuthorization(f: Fixture): String {
+        val scope = f.client.scopeId(session)
+        f.state.setResetReady(scope, epoch)
+        f.keys.archiveCloudResetKeys(session.userId, before)
+        f.context.getSharedPreferences("watchrss_tus_uploads", Context.MODE_PRIVATE)
+            .edit().putString("$scope:fixture", "https://test.invalid/upload").commit()
+        return scope
+    }
+
+    private fun assertResetAuthorizationCleared(f: Fixture, scope: String) {
+        assertNull(f.state.resetReady(scope))
+        assertNull(f.state.appliedResetEpoch)
+        assertNull(f.state.libraryEpoch)
+        assertFalse(f.keys.hasAccountKey(session.userId))
+        assertTrue(f.keys.syncV2Read(session.userId, "cloud-reset-keys/$before") == null)
+        assertNull(f.cache.loadPendingManifest(scope))
+        assertEquals("0", f.recordStore.cursor(scope))
+        assertFalse(f.context.getSharedPreferences("watchrss_tus_uploads", Context.MODE_PRIVATE).contains("$scope:fixture"))
+        assertTrue(FixtureKeyStore.deleted > 0)
+    }
+
+    private suspend fun recoverAfterCleanup(f: Fixture) {
+        val wasRevoked = f.revoked
+        f.offerRecovery = true
+        f.service.recoverWithEntropy(f.recoveryEntropy.copyOf())
+        assertTrue(f.service.hasLocalAccountKey())
+        assertFalse(f.revoked)
+        assertEquals(if (wasRevoked) 2 else 1, f.registeredAfterRevocation)
+        assertTrue(f.service.syncNow(manual = true).completed)
+        assertTrue(f.completed > 0)
+    }
+
+    private suspend fun assertDeviceSessionFailureKeepsCloudScope(code:String, refreshed:Boolean) {
+        val f=fixture();f.recordStore.close()
+        var requests=0;var refreshes=0
+        val headers=mutableListOf<String?>()
+        val client=PhoneCloudClient(f.env,deviceAccessToken={if(refreshed&&refreshes>0)"fresh-test-device-token"else"stale-test-device-token"},
+            http=OkHttpClient.Builder().addInterceptor { chain ->
+                requests++;headers+=chain.request().header("x-watchrss-device-authorization")
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(403).message("fixture")
+                    .body(JSONObject().put("error",code).toString().toResponseBody("application/json".toMediaType())).build()
+            }.build(),refreshDeviceSession={_,_->refreshes++;refreshed})
+        f.service=PhoneCloudSyncService(f.context,f.account,f.backup,f.repository,notes(f),"phone",client,
+            keyManager=f.keys,settings=f.state,cache=f.cache)
+        val owner=client.scopeId(session)
+        assertTrue(f.keys.hasAccountKey(session.userId));assertEquals(epoch,f.state.libraryEpoch)
+        assertEquals("900",f.recordStore.cursor(owner))
+        val error=runCatching{f.service.syncNow(manual=true)}.exceptionOrNull()
+        assertTrue(error is CloudDeviceSessionRefreshException)
+        val canRefresh=isRefreshableCloudDeviceSessionError(code)
+        assertEquals(if(canRefresh&&refreshed)2 else 1,requests);assertEquals(if(canRefresh)1 else 0,refreshes)
+        if(canRefresh&&refreshed)assertEquals(listOf("Bearer stale-test-device-token","Bearer fresh-test-device-token"),headers)
+        assertTrue("failed device-session refresh is not proof of a cloud epoch reset",f.keys.hasAccountKey(session.userId))
+        assertArrayEquals(key,f.keys.getAccountKey(session.userId))
+        assertEquals(epoch,f.state.libraryEpoch);assertEquals(900,f.state.appliedSequence("old-phone",true))
+        assertEquals("900",f.recordStore.cursor(owner));assertEquals(0,f.completed)
+        assertEquals(CloudSyncPhase.NEEDS_RECOVERY,f.service.state.value.phase)
+        val presentation=cloudDashboardPresentation(true,true,false,f.service.state.value.phase,CloudMemberState("free",true,true,true,1000,0,0,30,null,null))
+        assertEquals("验证设备身份",presentation.actionLabel);assertFalse(presentation.status.contains("未授权"))
+    }
+    @Test fun staleDeviceSessionRefreshFailureMustKeepAccountKeyAndCloudState()=runBlocking {
+        assertDeviceSessionFailureKeepsCloudScope("device_session_revoked",false)
+    }
+    @Test fun secondDeviceSessionRotationAfterRefreshMustKeepKeyAndNeverLoop()=runBlocking {
+        assertDeviceSessionFailureKeepsCloudScope("device_session_revoked",true)
+        assertDeviceSessionFailureKeepsCloudScope("device_session_expired",true)
+    }
+    @Test fun invalidDeviceSessionMustPreserveKeysWithoutReclaimingOrPublishing()=runBlocking {
+        assertDeviceSessionFailureKeepsCloudScope("device_session_invalid",false)
+    }
+    @Test fun explicitDeviceRevocationOrMismatchStillInvalidatesCloudAuthorization()=runBlocking {
+        for(code in listOf("device_revoked","device_mismatch")) {
+            val f=fixture();f.recordStore.close();var refreshes=0
+            val client=PhoneCloudClient(f.env,deviceAccessToken={"revoked-test-token"},http=OkHttpClient.Builder().addInterceptor{chain->
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(403).message("fixture")
+                    .body(JSONObject().put("error",code).toString().toResponseBody("application/json".toMediaType())).build()
+            }.build(),refreshDeviceSession={_,_->refreshes++;true})
+            f.service=PhoneCloudSyncService(f.context,f.account,f.backup,f.repository,notes(f),"phone",client,keyManager=f.keys,settings=f.state,cache=f.cache)
+            assertTrue(runCatching{f.service.syncNow(manual=true)}.exceptionOrNull()is CloudDeviceAuthorizationException)
+            assertEquals(0,refreshes);assertFalse(f.keys.hasAccountKey(session.userId));assertNull(f.state.libraryEpoch)
+            assertEquals("0",f.recordStore.cursor(client.scopeId(session)));assertEquals(0,f.completed)
+        }
+    }
+    @Test fun ordinaryNetworkFailureBeforeBootstrapKeepsExistingCloudScope()=runBlocking {
+        val f=fixture();f.failBootstrap=true
+        assertTrue(runCatching{f.service.syncNow(manual=true)}.exceptionOrNull()is java.io.IOException)
+        assertArrayEquals(key,f.keys.getAccountKey(session.userId));assertEquals(epoch,f.state.libraryEpoch)
+        assertEquals(900,f.state.appliedSequence("old-phone",true));assertEquals("900",f.recordStore.cursor(f.client.scopeId(session)))
+    }
     @Test fun reviewAssetOnlyRemoteHydrationMustPublishNewLocalBytes()=runBlocking {
         val f=fixture(); val repo=notes(f)
         val imageFile=java.io.File(f.context.filesDir,"notes/assets/review-hydrate.png")
@@ -682,6 +1054,20 @@ class CloudContentRebuildIntegrationTest {
         assertEquals(row.contentHtml,f.repository.getArticle(row.articleId)!!.contentHtml)
         assertEquals(row.contentText,f.repository.getArticle(row.articleId)!!.contentText)
     }
+    @Test fun cloudRebuildPreservesEditorPreferenceUntilOwnerReplacement() = runBlocking {
+        val f = fixture()
+        val notes = notes(f)
+        val saved = notes.save("editor-note", "Title", "legacy\r\nbody\r\n", editorSourceMode = true)
+
+        assertTrue(f.service.syncNow(manual = true).snapshotUploaded)
+        assertEquals(saved, f.db.noteDao().note(saved.noteId))
+        assertEquals(true, notes.editorSourceMode(saved.noteId))
+
+        f.service.resolveLibraryOwner(merge = false)
+        assertNull(f.db.noteDao().note(saved.noteId))
+        assertNull(notes.editorSourceMode(saved.noteId))
+    }
+
     @Test fun clearedServerRebuildsRealRecordsAndEncryptedSnapshotWithoutLosingIdentityOrLocalLibrary()=runBlocking {
         val f=fixture();val result=f.service.syncNow(manual=true);assertTrue(result.snapshotUploaded);assertEquals(1,f.completed);assertTrue(f.recordsPosted>0)
         assertEquals(CloudSyncPhase.COMPLETE,f.service.state.value.phase);assertEquals(777,f.service.state.value.member!!.usedBytes);assertEquals(0,f.service.state.value.member!!.reservedBytes)
@@ -720,21 +1106,23 @@ class CloudContentRebuildIntegrationTest {
         assertTrue(androidx.work.WorkManager.getInstance(f.context).getWorkInfosForUniqueWork("watchrss-cloud-follow-up").get(5,java.util.concurrent.TimeUnit.SECONDS).any{!it.state.isFinished})
         val second=f.service.syncNow(manual=true);assertFalse(second.snapshotUploaded);assertEquals(1,f.plans.size);assertEquals(CloudSyncPhase.COMPLETE,f.service.state.value.phase)
     }
-    @Test fun formatFloorHaltsAutomaticRetriesAndPreservesPendingRecordsKeysAndArchive()=runBlocking {
+    @Test fun legacyFormatFloorPreservesPendingRecordsKeysAndArchiveWithoutHaltingBootstrap()=runBlocking {
         val f=fixture();f.formatFloor=true
         val pending=f.cache.loadPendingManifest(f.client.scopeId(session))!!
         val result=runCatching{f.service.syncNow(manual=true)}
         assertTrue(result.exceptionOrNull() is CloudHttpException)
-        assertEquals("cloud_format_upgrade_required",f.service.state.value.errorCode)
-        assertEquals("请升级到最新版本以继续同步",f.service.state.value.message)
-        assertTrue(f.service.formatStatus.value.upgradeRequired)
+        assertNull(f.service.state.value.errorCode)
+        assertEquals("旧同步通道已关闭，请等待可用的 Sync v2 服务",f.service.state.value.message)
+        assertFalse(f.service.formatStatus.value.upgradeRequired)
+        assertEquals(0,f.state.formatUpgradeRequiredVersion)
         assertTrue(f.db.phoneRssSourceDao().getAllForSync().isNotEmpty())
         assertTrue(f.keys.hasAccountKey(session.userId));assertEquals(session.userId,f.account.session.value!!.userId)
         // The fixture includes an obsolete-generation cache, legitimately cleared by R45. Create a
-        // current-generation pending archive and verify 426's halt never clears it or sends IO.
+        // current-generation pending archive. The next authenticated bootstrap is still allowed.
         f.cache.storePendingManifest(f.client.scopeId(session),pending.first,pending.second,emptyList())
         val requests=f.httpRequests
-        f.service.syncNow();assertEquals(requests,f.httpRequests)
+        assertTrue(runCatching{f.service.syncNow()}.exceptionOrNull() is CloudHttpException);assertTrue(f.httpRequests>requests)
+        assertEquals(0,f.state.formatUpgradeRequiredVersion)
         assertArrayEquals(pending.second,f.cache.loadPendingManifest(f.client.scopeId(session))!!.second)
     }
     @Test fun localReadOnlyArticleDoesNotHaltLaterBackgroundReadsAndNeverPublishesADowngrade()=runBlocking {
@@ -745,7 +1133,7 @@ class CloudContentRebuildIntegrationTest {
         val first=runCatching{f.service.syncNow(manual=true)}
         assertTrue(first.exceptionOrNull() is CloudFormatUpgradeRequired)
         assertEquals(0,f.completed);assertEquals(0,f.state.formatUpgradeRequiredVersion)
-        assertEquals("请升级到最新版本以继续同步",f.service.state.value.message)
+        assertEquals("该资料格式暂不受支持，本机资料已保留",f.service.state.value.message)
         val requests=f.httpRequests
         val second=runCatching{f.service.syncNow()}
         assertTrue(second.exceptionOrNull() is CloudFormatUpgradeRequired);assertTrue(f.httpRequests>requests)
@@ -1005,14 +1393,23 @@ class CloudContentRebuildIntegrationTest {
 
     @Test fun notesArchiveThreeDistinctForeignArchivesRetireAfterAllNotesStatesMerge()=runBlocking {
         val f=fixture();val repo=notes(f)
-        val live=repo.save("last","Last","text")
-        val deleted=live.copy(deleted=true,deletedAt=2000,updatedAt=2000,modifiedBy="mini")
-        val heads=(1..3).map { i -> seedNotesHead(f,"peer-$i",NoteCloudStateCodec.encode(listOf(deleted)),assetZip(text="peer-$i")) }
-        assertEquals(3,heads.map { it.objects.single{d->d.name=="notes-assets.zip"}.toRawString() }.distinct().size)
-        assertTrue(f.service.syncNow(manual=true).snapshotUploaded)
-        assertFalse(completedNotesObjects(f).containsKey("notes-assets.zip"))
-        assertEquals(heads.map{it.sourceDeviceId}.toSet(),completedNotesManifest(f).parentHeads.keys)
+        val local = repo.delete(repo.save("last", "Last", "text").noteId)
+        // A deletion racing a live branch is a conflict on this line. Each foreign
+        // tombstone here must apply before the phone can retire the asset archive.
+        val remote = (1..3).map { i -> local.copy(noteId = "note-$i", modifiedBy = "peer-$i") }
+        val heads = remote.map { note ->
+            seedNotesHead(f, note.modifiedBy, NoteCloudStateCodec.encode(listOf(note)), assetZip(text = note.modifiedBy))
+        }
+        assertEquals(3, heads.map { it.objects.single { d -> d.name == "notes-assets.zip" }.toRawString() }.distinct().size)
+        assertTrue(f.service.syncNow(manual = true).snapshotUploaded)
+
+        val objects = completedNotesObjects(f)
+        val expected = (remote + local).toSet()
+        assertFalse(objects.containsKey("notes-assets.zip"))
+        assertEquals(heads.map { it.sourceDeviceId }.toSet(), completedNotesManifest(f).parentHeads.keys)
         assertTrue(repo.note("last")!!.deleted)
+        assertEquals(expected, repo.allNotes().toSet())
+        assertEquals(expected, NoteCloudStateCodec.decode(objects.getValue("notes-state.json")).toSet())
     }
 
     @Test fun notesArchiveSingleForeignArchiveAlsoRetiresWithEmptyRepository()=runBlocking {
@@ -1552,6 +1949,167 @@ class CloudContentRebuildIntegrationTest {
             println("FIX5_CLEANUP ${step.first}: ${checkpoint.localMaxSeq} -> ${next.localMaxSeq}")
             checkpoint=next
         }
+    }
+
+
+    private suspend fun liveFixture(): Fixture {
+        val f = Fixture(accountSession = session.copy(userId = before))
+        fixtures += f
+        f.initialize()
+        f.recordStore.close()
+        f.service = PhoneCloudSyncService(f.context, f.account, f.backup, f.repository, notes(f), "phone", f.client,
+            keyManager = f.keys, settings = f.state, cache = f.cache, syncV2Database = { f.db },
+            migrationPreferences = CloudMigrationPreferences(null, f.migrationPreferences))
+        // Exercise the production track even when the default debug build disables it.
+        val product = PhoneCloudSyncService::class.java.getDeclaredField("syncV2Product\$delegate")
+            .apply { isAccessible = true }.get(f.service) as Lazy<*>
+        org.robolectric.util.ReflectionHelpers.setField(product.value, "enabled", { true })
+        f.keys.syncV2Write(before, "sync-v3-active", "1")
+        f.v3Snapshot = JSONArray()
+        return f
+    }
+
+    @Test fun foregroundRetriesFailedBootstrapOnlyWhileAutomaticSyncAllowed() = runBlocking {
+        val f = liveFixture()
+        val poller = PhoneCloudHeadPoller({ 0L }, { 0L })
+        f.failBootstrap = true
+        assertTrue(runCatching { f.service.syncNow() }.isFailure)
+        assertFalse(f.service.hasCloudHeadRuntime())
+        val paths = f.requestPaths.toList()
+        assertTrue(paths.any { it.endsWith("/cloud/bootstrap") })
+        assertFalse(f.service.pollCloudHead(poller) { false })
+        f.sessionStore.save(f.accountSession.copy(expiresAtMillis = 1L))
+        assertFalse(f.service.pollCloudHead(poller) { true })
+        f.sessionStore.save(f.accountSession)
+        val scope = f.client.scopeId(f.accountSession)
+        f.state.setResetPause(scope, "recovery")
+        assertFalse(f.service.pollCloudHead(poller) { true })
+        f.state.setResetPause(scope, null)
+        f.service.setSyncPaused(true, before)
+        assertFalse(f.service.pollCloudHead(poller) { true })
+        f.service.setSyncPaused(false, before)
+        f.service.setBluetoothSyncActive(true)
+        assertFalse(f.service.pollCloudHead(poller) { true })
+        f.service.setBluetoothSyncActive(false)
+        f.state.ownerUserId = "another-account"
+        assertFalse(f.service.pollCloudHead(poller) { true })
+        f.state.ownerUserId = before
+        assertEquals(paths, f.requestPaths)
+        f.failBootstrap = false
+        assertTrue(f.service.pollCloudHead(poller) { true })
+        assertTrue(f.service.hasCloudHeadRuntime())
+        assertTrue(f.service.pollCloudHead(poller) { true })
+        assertTrue(poller.available.value)
+    }
+
+    @Test fun unchangedV3HeadCompensatesForRecoverableNotesOnly() = runBlocking {
+        val f = liveFixture()
+        val scope = f.client.scopeId(f.accountSession)
+        val ring = SyncV3Keys(before) { key }
+        val store = SyncV3RoomStore(f.db, scope, ring, "phone", {})
+        var now = 0L
+        val poller = PhoneCloudHeadPoller({ now }, { 0L })
+        assertTrue(f.service.syncNow().completed)
+        assertTrue(f.service.pollCloudHead(poller) { true })
+        val bad = SyncV3EntityKey("note", "corrupt")
+        val good = SyncV3EntityKey("note", "recoverable")
+        store.quarantinePull(bad, "1", "client_aead_invalid", 1)
+        val snapshot = requireNotNull(f.v3Snapshot)
+        snapshot.put(JSONObject().put("entityType", "note").put("entityId", bad.id).put("revision", "1"))
+        fun snapshots() = f.requestPaths.count { it.endsWith("/sync/v3/bootstrap") }
+        val initial = snapshots()
+        now += 600_000
+        assertTrue(f.service.pollCloudHead(poller) { true })
+        assertEquals(initial, snapshots())
+        snapshot.put(SyncV3OpCodec(ring).seal("note", good.id, 1, "1735689600000-0000-watch",
+            JSONObject().put("noteId", good.id).put("title", "Recovered").put("contentBytes", 0)
+                .put("contentSha256", com.lightningstudio.watchrss.phone.syncv3.v3Cid(byteArrayOf())), false)
+            .put("revision", "1").put("deleted", false))
+        store.quarantinePull(good, "1", "client_key_unavailable", 1)
+        now += 600_000
+        assertTrue(f.service.pollCloudHead(poller) { true })
+        assertEquals(initial + 1, snapshots())
+        assertEquals("Recovered", notes(f).note(good.id)?.title)
+        assertEquals(listOf(bad), store.pullQuarantined().map { it.key })
+        now += 600_000
+        assertTrue(f.service.pollCloudHead(poller) { true })
+        assertEquals(initial + 1, snapshots())
+    }
+
+    @Test fun legacyCleanupRequiresLocalAdoptionAndGuardsEntireScope() = runBlocking {
+        val f = fixture()
+        val user = f.accountSession.userId
+        val scope = f.client.scopeId(f.accountSession)
+        f.client.useEpoch(f.accountSession, epoch)
+        f.state.observeContentGeneration(f.generation, false) {}
+        f.client.useContentGeneration(f.accountSession, f.generation)
+        f.recordStore.close()
+        f.service = PhoneCloudSyncService(f.context, f.account, f.backup, f.repository, notes(f), "phone", f.client,
+            keyManager = f.keys, settings = f.state, cache = f.cache, syncV2Database = { f.db },
+            formatWritePolicy = CloudFormatWritePolicy(true, false),
+            migrationPreferences = CloudMigrationPreferences(null, f.migrationPreferences))
+        val db = f.db.openHelper.writableDatabase
+        val store = com.lightningstudio.watchrss.phone.syncv3.SyncV3RoomStore(f.db, scope,
+            com.lightningstudio.watchrss.phone.syncv3.SyncV3Keys("11111111-2222-4333-8444-555555555555") { ByteArray(32) },
+            "phone", {})
+        assertNull(store.cursor())
+        db.execSQL("INSERT INTO syncv3_cursor(scope,library,seq) VALUES(?,?,'0')", arrayOf(scope, "fixture-library"))
+        val cacheName = "a".repeat(64)
+        val root = java.io.File(f.context.filesDir, "syncv2")
+        val local = root.resolve("$cacheName/blob").apply { parentFile!!.mkdirs(); writeText("local") }
+        val foreign = root.resolve("${"b".repeat(64)}/blob").apply { parentFile!!.mkdirs(); writeText("foreign") }
+        f.keys.syncV2Write(user, "sync-v3-active", "1")
+        val receipt = JSONObject().put("scope", scope).put("epoch", epoch).put("generation", f.generation)
+            .put("cacheName", cacheName).put("libraryId", "fixture-library").put("needsReview", false)
+        f.cache.clearPendingManifest(scope, "11111111-1111-4111-8111-111111111119")
+        f.recordStore.release(scope, "old-quarantine")
+        for (invalid in listOf(null, JSONObject(receipt.toString()).put("epoch", "other"),
+            JSONObject(receipt.toString()).put("scope", "other"),
+            JSONObject(receipt.toString()).put("generation", "other"),
+            JSONObject(receipt.toString()).put("libraryId", "previous-library"),
+            JSONObject(receipt.toString()).put("needsReview", true))) {
+            f.keys.syncV2Write(user, "sync-v3-adopted", invalid?.toString())
+            assertEquals(0L, f.service.cleanRetiredLegacyCache())
+            assertTrue(local.exists())
+            assertNotNull(f.recordStore.record(scope, "stale-cas"))
+        }
+        f.keys.syncV2Write(user, "sync-v3-adopted", receipt.toString())
+        f.recordStore.pending(scope, "draft", "keep")
+        assertEquals(0L, f.service.cleanRetiredLegacyCache())
+        assertEquals("keep", f.recordStore.pendingValue(scope, "draft"))
+        assertTrue(local.exists())
+        f.recordStore.pending(scope, "draft", null)
+        f.recordStore.quarantine(scope, QuarantinedCloudRecord("q", "7", 3, "isolated", "{}"))
+        assertEquals(0L, f.service.cleanRetiredLegacyCache())
+        assertTrue(local.exists())
+        assertEquals("q", f.recordStore.quarantined(scope).single().id)
+        f.recordStore.release(scope, "q")
+        for ((table, fields) in mapOf(
+            "syncv3_pending_body" to "'note','hash'",
+            "syncv3_pending_hlc" to "'note','id','token','hlc'",
+            "sync3_quarantine" to "'note','id','1','isolated',1,0",
+            "sync3_publish_quarantine" to "'note','id','token','isolated',1,0,1,0,''"
+        )) {
+            db.execSQL("INSERT INTO $table VALUES(?,$fields)", arrayOf(scope))
+            assertEquals(table, 0L, f.service.cleanRetiredLegacyCache())
+            assertTrue(table, local.exists())
+            assertNotNull(table, f.recordStore.record(scope, "stale-cas"))
+            db.execSQL("DELETE FROM $table WHERE scope=?", arrayOf(scope))
+        }
+        f.recordStore.save("another-account", "row", "1", "hash")
+        for (name in listOf("oid.part", "oid.object.bad", "oid.local2-0", "metadata.next")) {
+            val unfinished = local.parentFile!!.resolve(name).apply { writeText("held") }
+            assertEquals(0L, f.service.cleanRetiredLegacyCache())
+            assertEquals("held", unfinished.readText())
+            assertNotNull(f.recordStore.record(scope, "stale-cas"))
+            unfinished.delete()
+        }
+        assertTrue(f.service.cleanRetiredLegacyCache() >= 5)
+        assertFalse(local.exists())
+        assertEquals("foreign", foreign.readText())
+        assertNotNull(f.recordStore.record("another-account", "row"))
+        assertNull(f.recordStore.record(scope, "stale-cas"))
+        assertEquals(0L, f.service.cleanRetiredLegacyCache())
     }
 
 }

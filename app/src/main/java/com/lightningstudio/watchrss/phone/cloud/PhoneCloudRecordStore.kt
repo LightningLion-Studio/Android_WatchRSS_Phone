@@ -35,10 +35,74 @@ internal interface CloudRecordState {
     fun save(owner: String, id: String, revision: String, hash: String)
     fun advance(owner: String, cursor: String)
     fun clear(owner: String)
+    fun compact(): Long = 0L
 }
 
 /** Dedicated app-private SQLite, never the unbounded shared-preferences XML. */
-internal class PhoneCloudRecordStore(context: Context) : SQLiteOpenHelper(context, "cloud-records-v1.db", null, 7), CloudRecordState {
+internal class PhoneCloudRecordStore(private val appContext: Context) : SQLiteOpenHelper(
+    appContext,
+    "cloud-records-v1.db",
+    null,
+    7,
+    com.lightningstudio.watchrss.phone.data.db.NonDestructiveDatabaseErrorHandler.quarantine("cloud-records-v1.db")
+), CloudRecordState {
+    init {
+        setWriteAheadLoggingEnabled(true)
+    }
+    private fun isNestedTransactionError(error: Throwable): Boolean {
+        var cur: Throwable? = error
+        while (cur != null) {
+            if (cur.message?.contains("cannot start a transaction within a transaction") == true) return true
+            cur = cur.cause
+        }
+        return false
+    }
+    private inline fun <T> runSafeTransaction(block: (SQLiteDatabase) -> T): T {
+        var db: SQLiteDatabase? = null
+        for (attempt in 0..1) {
+            val candidate = writableDatabase
+            try {
+                candidate.beginTransaction()
+                db = candidate
+                break
+            } catch (error: RuntimeException) {
+                if (attempt == 0 && isNestedTransactionError(error)) {
+                    // Never call close() on the shared SQLiteOpenHelper while other threads
+                    // may be reading; unwind any dangling transaction on the connection instead.
+                    runCatching {
+                        if (candidate.inTransaction()) {
+                            candidate.endTransaction()
+                        } else {
+                            candidate.execSQL("ROLLBACK")
+                        }
+                    }
+                    continue
+                }
+                throw error
+            }
+        }
+        val active = db!!
+        var bodyFailure: Throwable? = null
+        return try {
+            val result = block(active)
+            active.setTransactionSuccessful()
+            result
+        } catch (failure: Throwable) {
+            bodyFailure = failure
+            throw failure
+        } finally {
+            try {
+                if (active.inTransaction()) {
+                    active.endTransaction()
+                }
+            } catch (endFailure: Throwable) {
+                // Best-effort rollback on the connection without calling close() on the shared
+                // SQLiteOpenHelper, which would throw IllegalStateException on concurrent readers.
+                runCatching { active.execSQL("ROLLBACK") }
+                if (bodyFailure != null) bodyFailure.addSuppressed(endFailure) else throw endFailure
+            }
+        }
+    }
     override fun onOpen(db:SQLiteDatabase) {
         super.onOpen(db)
         db.execSQL("CREATE INDEX IF NOT EXISTS raw_documents_owner_access ON raw_documents(owner,access)")
@@ -60,8 +124,7 @@ internal class PhoneCloudRecordStore(context: Context) : SQLiteOpenHelper(contex
     private fun createVersions(db:SQLiteDatabase) {db.execSQL("CREATE TABLE IF NOT EXISTS raw_document_versions(owner TEXT NOT NULL,id TEXT NOT NULL,revision TEXT NOT NULL,raw TEXT NOT NULL,envelope TEXT NOT NULL,PRIMARY KEY(owner,id,revision))")}
     internal fun historicalDocuments(owner:String,id:String):List<String> = readableDatabase.rawQuery("SELECT raw FROM raw_document_versions WHERE owner=? AND id=? ORDER BY revision",arrayOf(owner,id)).use{c->buildList{while(c.moveToNext())add(c.getString(0))}}
     override fun acceptDocument(owner:String,id:String,revision:String,raw:String,access:CloudFormatAccess,envelope:String) {
-        val db=writableDatabase;db.beginTransaction()
-        try {
+        runSafeTransaction { db ->
             val previous=db.rawQuery("SELECT revision FROM raw_documents WHERE owner=? AND id=?",arrayOf(owner,id)).use{if(it.moveToFirst())it.getString(0).toLong()else -1L}
             if(access!=CloudFormatAccess.WRITABLE) {
                 val count=db.rawQuery("SELECT COUNT(*) FROM raw_document_versions WHERE owner=? AND id=? AND revision!=?",arrayOf(owner,id,revision)).use{it.moveToFirst();it.getInt(0)}
@@ -70,8 +133,7 @@ internal class PhoneCloudRecordStore(context: Context) : SQLiteOpenHelper(contex
             }
             saveDocument(owner,id,revision,raw,access)
             if(revision.toLong()>=previous)saveRawEnvelope(owner,id,envelope)
-            db.setTransactionSuccessful()
-        }finally{db.endTransaction()}
+        }
     }
     private fun createDocuments(db:SQLiteDatabase) {
         db.execSQL("CREATE TABLE IF NOT EXISTS raw_documents(owner TEXT NOT NULL,id TEXT NOT NULL,revision TEXT NOT NULL,raw TEXT NOT NULL,access TEXT NOT NULL,PRIMARY KEY(owner,id))")
@@ -84,14 +146,12 @@ internal class PhoneCloudRecordStore(context: Context) : SQLiteOpenHelper(contex
     override fun document(owner:String,id:String):String?=readableDatabase.rawQuery("SELECT raw FROM raw_documents WHERE owner=? AND id=?",arrayOf(owner,id)).use{if(it.moveToFirst())it.getString(0)else null}
     override fun saveDocument(owner:String,id:String,revision:String,raw:String,access:CloudFormatAccess) {
         // Android 8's bundled SQLite predates UPSERT ... DO UPDATE.
-        val db=writableDatabase;db.beginTransaction()
-        try {
+        runSafeTransaction { db ->
             val previous=db.rawQuery("SELECT revision FROM raw_documents WHERE owner=? AND id=?",arrayOf(owner,id)).use{if(it.moveToFirst())it.getString(0).toLong()else -1L}
             if(revision.toLong()>=previous)db.insertWithOnConflict("raw_documents",null,ContentValues().apply {
                 put("owner",owner);put("id",id);put("revision",revision);put("raw",raw);put("access",access.name)
             },SQLiteDatabase.CONFLICT_REPLACE)
-            db.setTransactionSuccessful()
-        }finally{db.endTransaction()}
+        }
     }
     override fun pending(owner:String,id:String,value:String?) {
         if(value==null)writableDatabase.delete("pending_records","owner=? AND id=?",arrayOf(owner,id))
@@ -101,9 +161,10 @@ internal class PhoneCloudRecordStore(context: Context) : SQLiteOpenHelper(contex
     override fun restrictedRecordIds(owner:String):Set<String> = readableDatabase.rawQuery("SELECT id FROM raw_documents WHERE owner=? AND access!='WRITABLE' AND id NOT LIKE 'snapshot:%' AND id NOT LIKE 'object:%'",arrayOf(owner)).use{c->buildSet{while(c.moveToNext())add(c.getString(0))}}
     override fun resetCursor(owner:String) {
         // A stale pagination cursor is not permission to discard authenticated future data or drafts.
-        writableDatabase.beginTransaction()
-        try {writableDatabase.delete("records","owner=?",arrayOf(owner));writableDatabase.delete("cursors","owner=?",arrayOf(owner));writableDatabase.setTransactionSuccessful()}
-        finally{writableDatabase.endTransaction()}
+        runSafeTransaction { db ->
+            db.delete("records","owner=?",arrayOf(owner))
+            db.delete("cursors","owner=?",arrayOf(owner))
+        }
     }
     override fun markHeads(owner:String,ids:Set<String>) {
         val rows=readableDatabase.rawQuery("SELECT id FROM raw_documents WHERE owner=? AND (id LIKE 'snapshot:%' OR id LIKE 'object:%')",arrayOf(owner)).use{c->buildList{while(c.moveToNext())add(c.getString(0))}}
@@ -125,10 +186,26 @@ internal class PhoneCloudRecordStore(context: Context) : SQLiteOpenHelper(contex
         buildList { while(c.moveToNext()) add(c.getString(0) to c.getString(1)) } }
     override fun saveRssState(owner: String, value: JSONObject) {
         val source = value.getString("sourceId"); val hash = value.getString("articleIdHash")
-        val old = readableDatabase.rawQuery("SELECT value FROM rss_states WHERE owner=? AND source_id=? AND article_hash=?", arrayOf(owner,source,hash)).use {
-            if(it.moveToFirst()) JSONObject(it.getString(0)) else null }
-        val merged = CloudRssInteraction.merge(old, value)
-        writableDatabase.insertWithOnConflict("rss_states",null,ContentValues().apply { put("owner",owner); put("source_id",source); put("article_hash",hash); put("value",merged.toString()) },SQLiteDatabase.CONFLICT_REPLACE)
+        runSafeTransaction { db ->
+            val old = db.rawQuery(
+                "SELECT value FROM rss_states WHERE owner=? AND source_id=? AND article_hash=?",
+                arrayOf(owner, source, hash)
+            ).use {
+                if (it.moveToFirst()) JSONObject(it.getString(0)) else null
+            }
+            val merged = CloudRssInteraction.merge(old, value)
+            db.insertWithOnConflict(
+                "rss_states",
+                null,
+                ContentValues().apply {
+                    put("owner", owner)
+                    put("source_id", source)
+                    put("article_hash", hash)
+                    put("value", merged.toString())
+                },
+                SQLiteDatabase.CONFLICT_REPLACE
+            )
+        }
     }
     override fun rssStates(owner: String): List<JSONObject> = readableDatabase.rawQuery("SELECT value FROM rss_states WHERE owner=?",arrayOf(owner)).use { c ->
         buildList { while(c.moveToNext()) add(JSONObject(c.getString(0))) } }
@@ -153,5 +230,40 @@ internal class PhoneCloudRecordStore(context: Context) : SQLiteOpenHelper(contex
     override fun advance(owner: String, cursor: String) {
         writableDatabase.insertWithOnConflict("cursors", null, ContentValues().apply { put("owner", owner); put("revision", cursor) }, SQLiteDatabase.CONFLICT_REPLACE)
     }
-    override fun clear(owner: String) { writableDatabase.delete("raw_document_versions","owner=?",arrayOf(owner)); writableDatabase.delete("raw_documents","owner=?",arrayOf(owner));writableDatabase.delete("pending_records","owner=?",arrayOf(owner)); writableDatabase.delete("rss_states", "owner=?", arrayOf(owner)); writableDatabase.delete("raw_records", "owner=?", arrayOf(owner)); writableDatabase.delete("quarantine", "owner=?", arrayOf(owner)); writableDatabase.delete("records", "owner=?", arrayOf(owner)); writableDatabase.delete("cursors", "owner=?", arrayOf(owner)) }
+    override fun clear(owner: String) {
+        runSafeTransaction { db ->
+            val args = arrayOf(owner)
+            db.delete("raw_document_versions", "owner=?", args)
+            db.delete("raw_documents", "owner=?", args)
+            db.delete("pending_records", "owner=?", args)
+            db.delete("rss_states", "owner=?", args)
+            db.delete("raw_records", "owner=?", args)
+            db.delete("quarantine", "owner=?", args)
+            db.delete("records", "owner=?", args)
+            db.delete("cursors", "owner=?", args)
+        }
+    }
+    /** Serialize the blocker check with record writers throughout retired-cache maintenance. */
+    internal fun pruneRetired(owner: String, clearRecords: Boolean, prune: () -> Long): Long {
+        var deleted = 0
+        val freed = runSafeTransaction { db ->
+            if (hasCycleBlockers(owner)) return@runSafeTransaction 0L
+            val bytes = prune()
+            if (clearRecords) {
+                for (table in listOf("raw_document_versions", "raw_documents", "rss_states", "raw_records", "records", "cursors"))
+                    deleted += db.delete(table, "owner=?", arrayOf(owner))
+            }
+            bytes
+        }
+        return freed + if (deleted > 0) compact() else 0L
+    }
+
+    override fun compact(): Long {
+        val file = appContext.getDatabasePath("cloud-records-v1.db")
+        val before = if (file.isFile) file.length() else 0L
+        if (before <= 0L) return 0L
+        runCatching { writableDatabase.execSQL("VACUUM") }
+        val after = if (file.isFile) file.length() else 0L
+        return (before - after).coerceAtLeast(0L)
+    }
 }

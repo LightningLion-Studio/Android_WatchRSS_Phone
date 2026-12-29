@@ -153,7 +153,7 @@ class PhoneBluetoothRolloutRoutingTest {
 
     @Test fun hundredPercentKeepsRfcommForAValidatedOfferWhenIpIsAvailable() = runBlocking<Unit> {
         runRoute(Start.OPEN, percent = 100, expectedCohort = "b2_on")
-        val enabled = BuildConfig.B2_ENABLED
+        val enabled = BuildConfig.B2_ENABLED && BuildConfig.SYNC_V2
         assertEquals(if (enabled) listOf("rfcomm") else listOf("ip"), businessTransports())
         assertEquals(listOf(true), opens)
         val offers = seen.filter { it.request.has("supportedGuardedLibraryVersions") }
@@ -162,19 +162,24 @@ class PhoneBluetoothRolloutRoutingTest {
     }
 
     @Test fun hundredPercentKeepsAnAlreadyLeasedIpSessionOnV1() = runBlocking<Unit> {
-        runRoute(Start.IP, percent = 100, expectedCohort = "ineligible")
+        runRoute(Start.IP, percent = 100, expectedCohort = cohortBeforeLegacyAccount())
         assertEquals(listOf("ip"), businessTransports())
         assertTrue(opens.isEmpty())
         assertNoGuardedOffer()
     }
 
     @Test fun olderWatchWithoutGuardedCapabilityUsesLegacyBusinessFrame() = runBlocking<Unit> {
-        runRoute(Start.OPEN, percent = 100, oldPeer = true, expectedCohort = "ineligible")
+        runRoute(Start.OPEN, percent = 100, oldPeer = true, expectedCohort = cohortBeforeLegacyAccount())
         assertEquals(listOf("rfcomm"), businessTransports())
         assertEquals(listOf(true), opens)
-        assertEquals(if (BuildConfig.B2_ENABLED) 1 else 0,
+        assertEquals(if (BuildConfig.B2_ENABLED && BuildConfig.SYNC_V2) 1 else 0,
             seen.count { it.request.has("supportedGuardedLibraryVersions") })
     }
+
+    // The fixture stops at syncAccount. Only a guarded offer can exclude the peer
+    // before that frame. Bare B2 checks the capability after account confirmation.
+    private fun cohortBeforeLegacyAccount() =
+        if (BuildConfig.B2_ENABLED && !BuildConfig.SYNC_V2) "b2_on" else "ineligible"
 
     @Test fun ordinaryDiscoveryOmitsB2WhenRolloutIsOff() = runBlocking<Unit> {
         assertDiscoveryOmitsB2(percent = 0, forced = null, cohort = "b2_off")
@@ -208,8 +213,9 @@ class PhoneBluetoothRolloutRoutingTest {
         manager.probeDevices = { _, _, _ ->
             val request = directProbe(discovery)
             val versions = request.remove("supportedLibraryBinaryVersions")
-            assertEquals(if (BuildConfig.B2_ENABLED && !BuildConfig.SYNC_V2) "[2]" else null,
-                versions?.toString())
+            val bare = BuildConfig.B2_ENABLED && !BuildConfig.SYNC_V2
+            assertEquals(if (bare) "[2]" else null, versions?.toString())
+            assertEquals(if (bare) 1 else null, request.remove("b2BookStateVersion"))
             assertLegacyProbe(request, persistent = true)
             PhoneBluetoothWatchProbeBatch(listOf(PhoneBluetoothWatchProbeResult(watch, true)))
         }

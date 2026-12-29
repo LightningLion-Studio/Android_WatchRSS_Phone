@@ -103,8 +103,9 @@ class BookSessionIsolationTest {
 
     @Test fun legacyPeerNeedsNoAuthenticatedProjectionWindow() = runBlocking<Unit> {
         var windowCalls = 0
+        val generation = B2AccountFence()
         runSession(false) { manager ->
-            manager.b2AccountFence = { B2AccountFence() }
+            manager.b2AccountFence = { generation }
             manager.captureBinaryWindow = { windowCalls++; null }
         }
         assertEquals(0, windowCalls)
@@ -113,8 +114,9 @@ class BookSessionIsolationTest {
 
     @Test fun legacyPeerWithAProjectionKeepsTheOriginalAppliedBookAck() = runBlocking<Unit> {
         val version = B2CommitWindow.Version(B2CommitWindow.Head("scope", "head", "1", "0"), "1", "business")
+        val generation = B2AccountFence()
         runSession(false) { manager ->
-            manager.b2AccountFence = { B2AccountFence() }
+            manager.b2AccountFence = { generation }
             manager.captureBinaryWindow = { B2CommitWindow { version } }
         }
         assertLegacyBookAcks()

@@ -45,6 +45,8 @@ data class BookCaptureMetaEntity(@PrimaryKey val id:Int=1,val registrationRevisi
     @Query("SELECT bookId FROM book_reading_hash_dirty ORDER BY bookId") suspend fun dirtyHashes():List<String>
     @Query("DELETE FROM book_reading_hash_dirty WHERE bookId=:id") suspend fun cleanHash(id:String)
     @Query("SELECT * FROM book_reading_dirty ORDER BY articleId LIMIT 100") suspend fun dirty():List<BookReadingDirtyEntity>
+    @Query("SELECT * FROM book_reading_dirty WHERE articleId > :after ORDER BY articleId LIMIT 100")
+    suspend fun dirtyAfter(after:String):List<BookReadingDirtyEntity>
     @Query("DELETE FROM book_reading_dirty WHERE articleId=:id AND revision=:revision") suspend fun clean(id:String,revision:Long)
     @Query("DELETE FROM book_reading_dirty WHERE articleId=:id") suspend fun cleanProjection(id:String)
     @Query("SELECT * FROM book_reading_peers WHERE peer=:peer") suspend fun peer(peer:String):BookReadingPeerEntity?

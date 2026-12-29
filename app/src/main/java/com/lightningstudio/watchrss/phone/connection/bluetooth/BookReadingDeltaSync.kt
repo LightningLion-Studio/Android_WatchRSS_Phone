@@ -99,12 +99,14 @@ internal class BookReadingDeltaSync(
             trace("reading-window:round=$round:equal=$equal:sent=$sentCount:received=$receivedCount:localCount=${local.count}:remoteCount=${remote.count}:mergedCount=${merged.count}:localRoot=${local.root.take(8)}:remoteRoot=${remote.root.take(8)}:mergedRoot=${merged.root.take(8)}")
             check(merged.epoch==local.epoch){"本机阅读日志已重建，请重试同步"}
             val commit=request("readingCommit").put("windowId",window).put("receivedSeq",remote.seq).put("sentSeq",local.seq).put("mergedRoot",merged.root)
+            checkWindow()
             val result=appliedExchange(commit) { response ->
                 validate(response,"readingCommit",window)
                 require(response.get("committed") is Boolean)
                 require(BookSync.integer(response,"applied")==0L)
                 if(response.getBoolean("committed"))require(response.getString("root")==merged.root)
                 else {require(response.opt("retry")==true);BookReadingSummary.read(response.getJSONObject("summary"))}
+                checkWindow()
             }
             check(result.appliedAckWritten){"阅读确认回执未写入，请重试同步"}
             if(result.response.getBoolean("committed")) {

@@ -58,13 +58,37 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
         fun group(row:PhoneArticleEntity)=if(ImportedContentIds.isImportedTextArticleUrl(row.url))row.url else row.rssSourceUrl?.takeIf {ImportedContentIds.isImportedContentUrl(it)}?:row.url.substringBefore("/chapter/")
         fun ordinal(row:PhoneArticleEntity)=Regex("/chapter/(\\d+)").find(row.url)?.groupValues?.get(1)?.toIntOrNull()?:0
     }
+    private fun BookEntity.parsedState(): JSONObject? = try {
+        JSONObject(stateJson)
+    } catch (_: JSONException) {
+        null
+    }
+
+    /** Registration and journal capture must never rewrite an unreadable original. */
+    private fun BookEntity.captureState(): JSONObject? {
+        val state = parsedState() ?: return null
+        if (state.opt("bookId") != bookId) return null
+        return try {
+            validateBookPackage { state.also(BookSync::validateBinary) }
+        } catch (_: InvalidBookPackageException) {
+            null
+        }
+    }
+
+    private suspend fun registeredSources(): Set<String> = buildSet {
+        for (row in dao.all()) {
+            row.sourceUrl?.takeIf { it.isNotBlank() }?.let(::add)
+            (row.parsedState()?.opt("sourceUrl") as? String)?.takeIf { it.isNotBlank() }?.let(::add)
+        }
+    }
+
     suspend fun ensureRegistered(forceScan: Boolean = false)=withContext(Dispatchers.IO) { registrationLock.withLock {
         db.withTransaction {readingJournal.initialize()}
         val revision=requireNotNull(db.bookReadingDao().registration())
         if(forceScan || revision.checkedRevision!=revision.registrationRevision) {
             val started=System.nanoTime()
             val rows=articles.unregisteredBookMetadata().filter(::isBookChapter)
-            val existing=dao.all().map{JSONObject(it.stateJson).optString("sourceUrl")}.toSet()
+            val existing=registeredSources()
             var transientFailure=false
             for((source,group) in rows.groupBy(::group)) {
                 if(source in existing)continue
@@ -79,8 +103,10 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
             }
             diagnostic("registration:unmapped=${rows.size}:ms=${(System.nanoTime()-started)/1_000_000}")
         }
-        for(book in dao.all().filter { availablePackage(it) == null && !JSONObject(it.stateJson).getBoolean("deleted") })try {
-            val mappings=dao.chapters(book.bookId);val state=JSONObject(book.stateJson)
+        for(book in dao.all())try {
+            val state = book.captureState() ?: continue
+            if (state.getBoolean("deleted") || availablePackage(book) != null) continue
+            val mappings=dao.chapters(book.bookId)
             if(mappings.size!=state.getInt("chapterCount"))continue
             val original=mappings.map {requireNotNull(articles.getById(it.articleId))}
             register(state.optString("sourceUrl"),original,book.bookId);migrationWarnings.remove(book.bookId)
@@ -128,6 +154,7 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
                 }
             } else {
                 // Same immutable sequence imported under a new filename: one identity, merge deletion state.
+                if (existing.captureState() == null) throw IncompleteOriginal("已有书籍登记异常，已保留原件")
                 if(availablePackage(existing) == null){directory.mkdirs();com.lightningstudio.watchrss.phone.data.local.CloudExportFileWitness.changing(file(id)){com.lightningstudio.watchrss.phone.data.local.ConditionalBodyFile.installPrivateBook(file(id),temporary)};dao.put(existing.copy(packageSha256=sha(file(id)),packageBytes=file(id).length()))}
                 merge(state)
                 db.withTransaction {
@@ -169,11 +196,35 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
         } finally {temporary.delete()}
     }
     suspend fun manifests():List<JSONObject> {ensureRegistered();return dao.all().map{JSONObject(it.stateJson).put("contentAvailable", availablePackage(it) != null)}}
+    /** Only v1 can isolate a bad local row this way. Cloud and binary snapshots keep their own rules. */
+    internal suspend fun legacyBluetoothManifests(
+        readingOnly: Boolean = false,
+        onInvalid: (id: String, title: String?, reason: String) -> Unit
+    ): List<JSONObject> {
+        if (!readingOnly) ensureRegistered()
+        return dao.all().mapNotNull { row ->
+            currentCoroutineContext().ensureActive()
+            val state = row.parsedState() ?: run {
+                onInvalid(row.bookId, null, "manifest_not_object")
+                return@mapNotNull null
+            }
+            try {
+                validateBookPackage { BookSync.validateBluetooth(state) }
+                if (state.getString("bookId") != row.bookId)
+                    throw InvalidBookPackageException("manifest_local_identity_conflict")
+            } catch (failure: InvalidBookPackageException) {
+                onInvalid(row.bookId, state.opt("title") as? String, failure.reason)
+                return@mapNotNull null
+            }
+            if (readingOnly) return@mapNotNull null
+            state.put("contentAvailable", !state.getBoolean("deleted") && availablePackage(row) != null)
+        }
+    }
     suspend fun states():List<JSONObject> {ensureRegistered();return dao.all().map{JSONObject(it.stateJson)}}
     /** Caller has already captured the R46 dirty journal for this window. Do not prepare it twice. */
     internal suspend fun bluetoothExclusions():Pair<Set<String>,Set<String>> =
         dao.chapters().mapTo(hashSetOf()){it.articleId} to
-            (dao.all().map{JSONObject(it.stateJson).optString("sourceUrl")}+dao.sourceUrls()).filter{it.isNotBlank()}.toHashSet()
+            (registeredSources()+dao.sourceUrls()).filter{it.isNotBlank()}.toHashSet()
     suspend fun chapterIds():Set<String> {ensureRegistered();return dao.chapters().mapTo(hashSetOf()){it.articleId}}
     suspend fun bookForArticle(id:String,url:String?=null):BookChapterEntity? {
         dao.chapterByArticle(id)?.let{return it}
@@ -534,8 +585,13 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
         val changedSources=sourceState!=registration.sourceStateJson
         val aliases=if(changedSources)dao.mappedSources().groupBy{it.bookId}else emptyMap()
         val changedByBook=changedRows.groupBy{it.first.bookId}
+        var heldSource = false
         for(book in dao.all()) {
-            val state=JSONObject(book.stateJson)
+            val state=book.captureState()
+            if (state == null) {
+                heldSource = true
+                continue
+            }
             val rows=changedByBook[book.bookId].orEmpty()
             val source=sources[state.optString("sourceUrl")] ?: rows.firstNotNullOfOrNull{sources[it.second.rssSourceUrl]}
                 ?: aliases[book.bookId]?.firstNotNullOfOrNull{sources[it.sourceUrl]}
@@ -574,7 +630,7 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
             }
             if (capturedJson != book.stateJson) dao.put(book.copy(stateJson = capturedJson))
         }
-        if(changedSources)db.bookReadingDao().putRegistration(requireNotNull(db.bookReadingDao().registration()).copy(sourceStateJson=sourceState))
+        if(changedSources && !heldSource)db.bookReadingDao().putRegistration(requireNotNull(db.bookReadingDao().registration()).copy(sourceStateJson=sourceState))
         diagnostic("capture:items=${changedRows.size}:ms=${(System.nanoTime()-started)/1_000_000}")
     }
     /** The transaction is the dirty revision witness: local writers cannot race projection cleanup. */
@@ -583,8 +639,11 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
         val deletions = mutableMapOf<String, MutableSet<Int>>()
         val clocks = mutableMapOf<String, Long>()
         val changed=mutableListOf<Pair<BookChapterEntity,PhoneArticleEntity>>()
+        val readable = mutableMapOf<String, Boolean>()
+        var afterHeld: String? = null
         while(true) {
-            val dirty=db.bookReadingDao().dirty();if(dirty.isEmpty())break
+            val dirty=afterHeld?.let { db.bookReadingDao().dirtyAfter(it) } ?: db.bookReadingDao().dirty()
+            if(dirty.isEmpty())break
             val ids=dirty.map{it.articleId}
             val mappings=dao.chaptersForArticles(ids).associateBy{it.articleId}
             val oldRows=dao.readingForArticles(ids).associateBy{it.bookId to it.chapterIndex}
@@ -592,6 +651,11 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
             for(item in dirty) {
                 val mapping=mappings[item.articleId];val row=rows[item.articleId]
                 if(mapping!=null && row!=null) {
+                    if (!readable.getOrPut(mapping.bookId) { dao.get(mapping.bookId)?.captureState() != null }) {
+                        // Keep this local edit dirty and visit later pages in the same transaction.
+                        afterHeld = item.articleId
+                        continue
+                    }
                     if (collect) changed+=mapping to row
                     if (row.deleted && !deferBookWrites) {
                         deletions.getOrPut(mapping.bookId) { mutableSetOf() }.add(mapping.chapterIndex)

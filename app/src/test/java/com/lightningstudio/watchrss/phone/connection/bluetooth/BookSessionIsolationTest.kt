@@ -45,12 +45,14 @@ class BookSessionIsolationTest {
     private fun reply(action:String,phase:String)=JSONObject().put("success",true).put("action",action).put("phase",phase).put("version",if(action=="syncDomains")2 else if(action=="syncBooks")1 else 14).put("deviceId","watch")
     @After fun close(){scope.cancel();db.close();root.deleteRecursively()}
     private suspend fun runSession(invalid:Boolean,fatalLibrary:Boolean=false,onPull:()->Unit={},owner:()->String?={"owner"},
-        transportOwner: String = "test", invalidManifest: Boolean = false, configure: (PhoneBluetoothSyncManager) -> Unit = {}):PhoneBluetoothSyncResult {
+        transportOwner: String = "test", invalidManifest: Boolean = false, syncReading: Boolean = false,
+        configure: (PhoneBluetoothSyncManager) -> Unit = {}):PhoneBluetoothSyncResult {
         books.manifests()
         repo.markLibrarySyncSuccess("watch",0,0,14,true,true,domains.libraryDefinition())
         val initial=domains.roots("account");val remote=BleDomainStore.DOMAINS.associateWith{"b".repeat(64)}
         domains.publish("scope","watch",initial.mapValues{it.value to remote.getValue(it.key)})
         for(domain in listOf("books","library","notes"))db.openHelper.writableDatabase.execSQL("DELETE FROM ble_fast_receipts WHERE domain=?",arrayOf(domain))
+        if (syncReading) db.openHelper.writableDatabase.execSQL("DELETE FROM ble_fast_receipts WHERE domain='bookReading'")
         val bytes=fixture.getString("packageUtf8").let{if(invalid)it.replace(fixture.getString("sourceUrl"),"javascript:bad")else it}.toByteArray()
         val incoming=ArrayDeque<Byte>()
         val output=object:ByteArrayOutputStream() {
@@ -140,7 +142,8 @@ class BookSessionIsolationTest {
         }
     }
     @Test fun invalidBookContinuesLibraryNotesAndFinalAckWithoutABooksDomainReceipt()=runBlocking<Unit> {
-        val result=runSession(true)
+        val result=runSession(true, syncReading = true)
+        assertTrue(frames.any { it.optString("phase") == "reading" })
         val diagnostic=com.lightningstudio.watchrss.phone.diagnostics.SyncDiagnostics.open(context).last(1).getJSONObject(0)
         assertEquals("partial",diagnostic.getString("result"));assertTrue(diagnostic.getLong("totalBytes")>0)
         val rejected=diagnostic.getJSONArray("items").getJSONObject(0)
@@ -153,9 +156,19 @@ class BookSessionIsolationTest {
         assertFalse(frames.any{it.optString("phase")=="abort"})
         val commit=frames.single{it.optString("action")=="syncDomains"&&it.optString("phase")=="commit"}
         assertFalse(commit.getJSONArray("completedDomains").toString().contains("\"books\""))
+        assertFalse(commit.getJSONArray("completedDomains").toString().contains("\"bookReading\""))
+        assertFalse(domains.receipts("scope","watch").containsKey("bookReading"))
         assertFalse(domains.receipts("scope","watch").containsKey("books"));assertTrue(db.bookDao().chapters().isEmpty())
         assertTrue(log.snapshot().contains("sync.book.isolated"));assertFalse(log.snapshot().contains("javascript:"))
     }
+    @Test fun rejectedBookKeepsPreviouslyNegotiatedReadingSkip() = runBlocking<Unit> {
+        runSession(true)
+        val commit = frames.single { it.optString("action") == "syncDomains" && it.optString("phase") == "commit" }
+        assertTrue(commit.getJSONArray("completedDomains").toString().contains("\"bookReading\""))
+        assertTrue(domains.receipts("scope","watch").containsKey("bookReading"))
+        assertFalse(frames.any { it.optString("phase").startsWith("reading") })
+    }
+
     @Test fun isolatedBookDoesNotDowngradeFatalLibraryToWarningOrPublishDomainReceipts()=runBlocking<Unit> {
         val failure=runCatching{runSession(true,fatalLibrary=true)}.exceptionOrNull()
         assertTrue("fatal library must fail even after isolated book: $failure",failure is IllegalArgumentException)

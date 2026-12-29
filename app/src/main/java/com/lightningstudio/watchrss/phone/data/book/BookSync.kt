@@ -166,6 +166,11 @@ object BookSync {
     /** Fixed subcodes only. Never include peer values or parser exception text. */
     fun validate(value: JSONObject) = validate(value, binary = false)
     internal fun validateBinary(value: JSONObject) = validate(value, binary = true)
+    /** The legacy peer validates optional generation fields too, but cannot accept instance identities. */
+    internal fun validateBluetooth(value: JSONObject) {
+        validate(value)
+        if (value.has("lifecycle") || value.has("instanceId")) validateBinary(value)
+    }
     private fun validate(value:JSONObject, binary: Boolean) {
         fun check(ok:Boolean,reason:String){if(!ok)throw InvalidBookPackageException(reason)}
         fun number(key:String,reason:String):Long {

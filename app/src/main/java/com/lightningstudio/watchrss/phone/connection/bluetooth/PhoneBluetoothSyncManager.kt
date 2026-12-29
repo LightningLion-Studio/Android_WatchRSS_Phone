@@ -1126,8 +1126,10 @@ class PhoneBluetoothSyncManager(
                     }
                     booksApplied += bookSync.sync(syncBooks=!skipped("books"),syncReading=!skipped("bookReading"))
                     bookSyncIssues=bookSync.issues
-                    if(bookSync.booksComplete)completedDomains.add("books")
-                    completedDomains.add("bookReading")
+                    if (bookSync.booksComplete) {
+                        completedDomains.add("books")
+                        completedDomains.add("bookReading")
+                    }
                     reportProgress(onProgress,PhoneBluetoothSyncStage.SYNCING_BOOKS,100)
                 }
             }
@@ -3097,6 +3099,11 @@ internal fun watchBluetoothFailureMessage(response: JSONObject): String {
         return requireNotNull(watchAccountConflictMessage("library_owner_mismatch"))
     if (response.isArticleMetadataMismatch())
         return "文章清单与正文信息不一致，请更新手机端后重新同步。"
+    if (response.opt("action") == "syncBooks") {
+        return if (response.opt("reason") == "book_conflict")
+            "书籍记录有冲突，已保留两端数据。请核对书籍版本。"
+        else "手表未确认书籍同步，请核对两端的书籍记录。"
+    }
     if (response.optBoolean("fatalSession", false) || code == "library_exchange_failed") {
         return "手表资料库同步失败，可直接点“同步”重试。"
     }

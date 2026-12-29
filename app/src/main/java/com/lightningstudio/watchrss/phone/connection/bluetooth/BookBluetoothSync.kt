@@ -55,8 +55,18 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
         put("sourceUrl",value.optString("sourceUrl"));put("kind",value.optString("kind"))
     })
     private fun request(phase:String)=JSONObject().put("action","syncBooks").put("version",1).put("deviceId",deviceId).put("phase",phase)
-    private suspend fun send(request:JSONObject):JSONObject=exchange(request).also {
-        require(it.optBoolean("success")&&it.optString("action")=="syncBooks"&&it.optInt("version")==1) {"手表书籍同步失败"}
+    private suspend fun send(request:JSONObject):JSONObject {
+        currentCoroutineContext().ensureActive()
+        checkOwner()
+        return exchange(request).also {
+            currentCoroutineContext().ensureActive()
+            checkOwner()
+            require(it.optBoolean("success")&&it.optString("action")=="syncBooks"&&it.optInt("version")==1) {"手表书籍同步失败"}
+        }
+    }
+    private suspend fun localManifests(readingOnly: Boolean = false) = store.legacyBluetoothManifests(readingOnly) { id, title, reason ->
+        BookSyncIssue.displayTitle(title)?.let { titles[id] = it }
+        reject(id, "book_manifest_invalid", reason)
     }
     suspend fun sync(syncBooks:Boolean=true,syncReading:Boolean=true):Int {
         rejected.clear();itemIssues.clear();titles.clear()
@@ -77,7 +87,7 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
         }
         if(syncBooks) {
         var started=System.nanoTime()
-        val local=store.manifests()
+        val local=localManifests()
         local.forEach{state->BookSyncIssue.displayTitle(state.opt("title"))?.let{titles[state.getString("bookId")]=it}}
         trace("manifest-prepared:books=${local.size}:ms=${(System.nanoTime()-started)/1_000_000}")
         val response=send(request("manifest").put("books",JSONArray(local)).put("supportsBookSyncV1",true).put("supportsBookReadingDeltaV1",true))
@@ -88,7 +98,7 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
             val raw=a.optJSONObject(index)
             val id=raw?.optString("bookId").orEmpty()
             BookSyncIssue.displayTitle(raw?.opt("title"))?.let{titles.putIfAbsent(id,it)}
-            try {validateBookPackage{if(raw==null)throw InvalidBookPackageException("manifest_not_object");raw.also(BookSync::validate)}}
+            try {validateBookPackage{if(raw==null)throw InvalidBookPackageException("manifest_not_object");raw.also(BookSync::validateBluetooth)}}
             catch(e:InvalidBookPackageException){reject(id,"book_manifest_invalid",e.reason);null}
         }}
         candidates.groupBy{it.getString("bookId")}.filterValues{it.size>1}.keys.forEach{reject(it,"book_manifest_invalid","manifest_duplicate_book_id")}
@@ -97,6 +107,10 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
         val sentMetadata=local.associateBy { it.getString("bookId") }
         remote.forEach { state ->
             sentMetadata[state.getString("bookId")]?.let { sent ->
+                if (sent.optJSONObject("lifecycle")?.let(BookSync::canonical) != state.optJSONObject("lifecycle")?.let(BookSync::canonical)) {
+                    reject(state.getString("bookId"), "book_manifest_invalid", "manifest_lifecycle_mismatch")
+                    return@forEach
+                }
                 val receipt = metadataReceipt(sent)
                 if (metadataReceipt(state) == receipt) currentCoroutineContext()[LibrarySyncRecovery]
                     ?.confirmedProgress("sendBookMetadata", CloudSnapshotCodec.sha256(receipt.toByteArray()))
@@ -252,7 +266,7 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
 
         }
         if (domainFastPath && booksComplete && missing.length() > 0) {
-            val confirmed = send(request("manifest").put("books", JSONArray(store.manifests()))
+            val confirmed = send(request("manifest").put("books", JSONArray(localManifests()))
                 .put("supportsBookSyncV1", true).put("supportsBookReadingDeltaV1", true))
             require(confirmed.optString("phase") == "manifest" &&
                 confirmed.getJSONArray("missingBookIds").length() == 0) { "手表未确认书籍落盘" }
@@ -265,19 +279,23 @@ internal class BookBluetoothSync(private val store:ImportedBookStore,private val
             reportStageProgress(100)
             return applied
         }
-        if(deltaPeer!=null && peerReadingDelta) {
+        // A filtered reading set cannot acknowledge a full peer root. Keep the journal intact for repair.
+        if (!syncBooks) localManifests(readingOnly = true)
+        if(deltaPeer!=null && peerReadingDelta && booksComplete) {
             return (applied+BookReadingDeltaSync(store,deviceId,requireNotNull(deltaPeer),::send,requireNotNull(appliedExchange),onApplied,trace,
                 rollbackWindow, checkOwner, admitOwnerCommit, commitOwner).sync()).also {
                 reportStageProgress(100)
             }
         }
-        val localReading=store.readingStates();var localOffset=0;var remoteOffset=0L;var more=true
+        val localReading=store.readingStates().filterNot { it.getString("bookId") in rejected }
+        var localOffset=0;var remoteOffset=0L;var more=true
         do {
             val batch=localReading.drop(localOffset).take(100);localOffset+=batch.size
             val page=send(request("reading").put("states",JSONArray(batch)).put("after",remoteOffset))
             require(page.getString("phase")=="reading")
             val rows=page.getJSONArray("states");require(rows.length()<=100)
-            val incoming=(0 until rows.length()).map{rows.getJSONObject(it).also(BookSync::validateReading)}
+            val incoming=(0 until rows.length()).map { rows.getJSONObject(it) }
+                .filterNot { it.optString("bookId") in rejected }.onEach(BookSync::validateReading)
             more=page.getBoolean("hasMore");val next=BookSync.integer(page,"nextAfter");require(next>=remoteOffset&&(!more||next>remoteOffset))
             write { store.mergeReadingBatch(incoming, checkOwner) }.let{applied+=it;recordApplied(it)};remoteOffset=next
         }while(localOffset<localReading.size||more)

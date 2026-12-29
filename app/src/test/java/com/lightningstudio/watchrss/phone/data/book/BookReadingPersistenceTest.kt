@@ -43,6 +43,33 @@ class BookReadingPersistenceTest {
     }
     @After fun close(){dbs.forEach{if(it.isOpen)it.close()}}
 
+    @Test fun aFullPageOfHeldEditsKeepsItsChangesAndLetsTheNextBookSync()=runBlocking<Unit> {
+        val db = db()
+        mapped(db,100)
+        val valid = requireNotNull(db.bookDao().get(id))
+        val good = BookSync.id("b".repeat(64))
+        db.bookDao().put(BookEntity(good, JSONObject(valid.stateJson).put("bookId",good)
+            .put("chapterCount",1).put("fingerprint","b".repeat(64)).toString()))
+        val last = article(101).copy(articleId = "z-good")
+        db.phoneArticleDao().upsertAll(listOf(last))
+        db.bookDao().putChapters(listOf(BookChapterEntity(good,1,last.articleId)))
+        val s = store(db)
+        s.readingSummary()
+        db.bookDao().upsertBook(valid.copy(stateJson = "{"))
+        db.openHelper.writableDatabase.execSQL("UPDATE phone_articles SET favoriteSaved=1,favoriteChangedAt=77")
+        s.captureLocalChanges()
+        assertEquals(100,db.bookReadingDao().dirty().size)
+        assertTrue(db.bookReadingDao().dirtyAfter("chapter-99").isEmpty())
+        assertEquals("{",db.bookDao().get(id)?.stateJson)
+        assertTrue(JSONObject(requireNotNull(db.bookDao().reading(good,1)).stateJson).getBoolean("favoriteSaved"))
+        db.bookDao().put(valid)
+        s.captureLocalChanges()
+        assertTrue(db.bookReadingDao().dirty().isEmpty())
+        val released = db.bookDao().readingForBook(id)
+        assertEquals(100,released.size)
+        assertTrue(released.all { JSONObject(it.stateJson).getBoolean("favoriteSaved") })
+    }
+
     @Test fun everySharedLeafBookAndRootVectorMatches() {
         val vectors=JSONObject(javaClass.getResource("/book/book-reading-delta.json")!!.readText()).getJSONArray("cases")
         for(i in 0 until vectors.length()) {

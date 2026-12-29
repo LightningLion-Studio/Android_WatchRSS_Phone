@@ -91,6 +91,20 @@ class BookReadingDeltaSyncTest {
             BookReadingDeltaSync(s, "phone", "watch", ::exchange, ::applied, rollbackWindow = generation)
         fun client(s:ImportedBookStore,onApplied:(Int)->Unit={})=BookReadingDeltaSync(s,"phone","watch",::exchange,::applied,onApplied)
     }
+    @Test fun ownerChangesWhileCommitIsInFlightMustNotAcknowledgeTheOldWindow()=runBlocking<Unit> {
+        val s = store()
+        val peer = Peer(emptyList())
+        var generation = "first"
+        peer.mutate = { response ->
+            if (response.getString("phase") == "readingCommit") generation = "second"
+            response
+        }
+        val result = runCatching { peer.scopedClient(s) { generation }.sync() }
+        assertEquals("choice_stale", result.exceptionOrNull()?.message)
+        assertEquals(0, peer.ackWrites)
+        assertNull(s.readingPeer("watch"))
+    }
+
     @Test fun equalRootsSendOnlySummaryCommitAndPersistBothWatermarksAfterAck()=runBlocking<Unit> {
         val s=store();s.mergeReading(state());val initial=s.readingSummary();val peer=Peer(listOf(state()))
         assertEquals(0,peer.client(s).sync())

@@ -89,6 +89,23 @@ private fun requireLibraryFrameAccepted(response: JSONObject) {
     }
 }
 
+private fun requireBookFrameAccepted(request: JSONObject, response: JSONObject) {
+    if (request.opt("action") != "syncBooks") return
+    // A terminal rejection closes the watch connection. A positive ACK here hides
+    // the actual failure behind an IOException and falsely confirms application.
+    requireAccountAccepted(response)
+    // A pull returns a package chunk, with the same body envelope as a push.
+    val expectedPhase = when (val phase = request.optString("phase")) {
+        "pull" -> "body"
+        else -> phase
+    }
+    if (response.opt("success") != true || response.optBoolean("fatalSession") ||
+        response.opt("action") != "syncBooks" || response.optInt("version") != 1 ||
+        expectedPhase.isBlank() || response.opt("phase") != expectedPhase) {
+        throw LibrarySyncRejectedException(response)
+    }
+}
+
 private data class LibraryFrameStats(
     val frameCount: Int,
     val totalBytes: Long,
@@ -1013,6 +1030,7 @@ class PhoneBluetoothSyncClient(
                     readFrameLogged(transport.inputStream, sessionId, "sessionResponse")
                 }
                 constrainOptionalBleCapabilities(wireRequest, response)
+                requireBookFrameAccepted(wireRequest, response)
                 val guardedBook = transport.guardedLibrarySelected &&
                     action == "syncBooks" && transport.legacyResponseAdmission != null
                 if (guardedBook) transport.legacyResponseAdmission?.invoke()
@@ -1449,6 +1467,7 @@ class PhoneBluetoothSyncClient(
             connectLogged(socket, sessionId, device)
             writeFrameLogged(socket, sessionId, "request", request)
             val response = readFrameLogged(socket, sessionId, "response")
+            requireBookFrameAccepted(request, response)
             if (request.optString("action") == BluetoothSyncProtocol.ACTION_CLEAR_LIBRARY) requireWatchLibraryCleared(response)
             writeResponseAck(socket, sessionId, success = true, applied = true)
             if (rememberDeviceOnSuccess) {
@@ -1513,6 +1532,7 @@ class PhoneBluetoothSyncClient(
                 readFrameLogged(ipSession.inputStream, sessionId, "response")
             }
             if (request.optString("action") == BluetoothSyncProtocol.ACTION_CLEAR_LIBRARY) requireWatchLibraryCleared(response)
+            requireBookFrameAccepted(request, response)
             writeResponseAck(ipSession.outputStream, sessionId, success = true, applied = true)
             debugLog.appendEvent(
                 event = "ip.exchange.complete",

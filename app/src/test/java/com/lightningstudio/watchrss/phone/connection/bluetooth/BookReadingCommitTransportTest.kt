@@ -24,6 +24,39 @@ class BookReadingCommitTransportTest {
         return PhoneSyncSession(client,PhoneBluetoothWatchDevice("watch","00:11:22:33:44:55",1),"phone",
             PhoneSyncSession.Transport(input,output,"test",false){},true,false,false)
     }
+    @Test fun rejectedManifestIsNotAcknowledgedOrReportedAsASocketFailure()=runBlocking<Unit> {
+        val failure=JSONObject().put("success",false).put("action","syncBooks").put("version",14)
+            .put("fatalSession",true).put("errorCode","library_exchange_failed").put("message","private detail")
+        val out=ByteArrayOutputStream()
+        val s=session(ByteArrayInputStream(framed(failure)),out)
+        val manifest=JSONObject().put("action","syncBooks").put("version",1).put("phase","manifest")
+        val error=runCatching { s.exchange(manifest,"manifest") }.exceptionOrNull()
+        assertTrue(error is LibrarySyncRejectedException)
+        assertFalse(error?.message.orEmpty().contains("private detail"))
+        assertTrue(runCatching { s.requireTransport() }.isFailure)
+        val sent=ByteArrayInputStream(out.toByteArray())
+        assertEquals("manifest",BluetoothSyncProtocol.readFrame(sent).getString("phase"))
+        assertEquals(0,sent.available())
+    }
+
+    @Test fun malformedBookReplyNeverConfirmsApplication()=runBlocking<Unit> {
+        val manifest=JSONObject().put("action","syncBooks").put("version",1).put("phase","manifest")
+        val ok=JSONObject(manifest.toString()).put("success",true)
+        for ((field, badValue) in listOf(
+            "action" to "syncLibrary", "version" to 2, "phase" to "body",
+            "success" to false, "success" to JSONObject.NULL, "fatalSession" to true
+        )) {
+            val reply=JSONObject(ok.toString()).put(field,badValue)
+            val out=ByteArrayOutputStream()
+            val s=session(ByteArrayInputStream(framed(reply)),out)
+            assertTrue(field,runCatching { s.exchange(manifest,"manifest") }.exceptionOrNull() is LibrarySyncRejectedException)
+            val sent=ByteArrayInputStream(out.toByteArray())
+            BluetoothSyncProtocol.readFrame(sent)
+            assertEquals(field,0,sent.available())
+            assertNull(s.transport)
+        }
+    }
+
     @Test fun actualSessionValidatesBeforeWritingAckAndReturnsExplicitWriteEvidence()=runBlocking<Unit> {
         val out=ByteArrayOutputStream();val s=session(ByteArrayInputStream(framed(response())),out)
         var checked=false

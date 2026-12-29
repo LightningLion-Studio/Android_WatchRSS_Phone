@@ -9,6 +9,9 @@ import com.lightningstudio.watchrss.phone.data.db.*
 import com.lightningstudio.watchrss.phone.data.log.BluetoothDebugLog
 import com.lightningstudio.watchrss.phone.data.note.*
 import com.lightningstudio.watchrss.phone.data.reader.ReaderPresetRepository
+import com.lightningstudio.watchrss.phone.data.telemetry.BtSyncError
+import com.lightningstudio.watchrss.phone.data.telemetry.BtSyncStage
+import com.lightningstudio.watchrss.phone.data.telemetry.mapBtSyncFailure
 import com.lightningstudio.watchrss.phone.data.repo.PhoneCompanionRepository
 import kotlinx.coroutines.*
 import org.json.*
@@ -179,6 +182,27 @@ class LibraryFatalResponseTest {
             }finally{s?.close();ip?.close()}
         }
     }
+    @Test fun rejectedV14FramesHaveStableDiagnosticsWithoutGuessingFromMessages()=runBlocking<Unit>{
+        for ((response, expected) in listOf(
+            fatal() to BtSyncError.BUSINESS_REJECTED,
+            fatal().put("reason","article_metadata_mismatch") to BtSyncError.HASH_MISMATCH,
+            fatal().put("reason","not_a_known_reason").put("message","article_metadata_mismatch") to BtSyncError.BUSINESS_REJECTED,
+            fatal().put("errorCode","library_busy") to BtSyncError.BUSY
+        )) {
+            val out = ByteArrayOutputStream()
+            val failure = runCatching {
+                session(listOf(ok("cursor"),manifest(),response),out).exchangeLibrary(
+                    LibrarySyncPayload.buildCursorRequest("phone",LibrarySyncCursor(0,0,0)),
+                    {_,_->manifest()},{_,_->listOf(LibrarySyncPayload.buildEmptyArticlesProbeRequest("phone"))},
+                    "reason",{}, {fail("Rejected batch was applied")})
+            }.exceptionOrNull()!!
+            assertEquals(BtSyncStage.TRANSFER to expected, mapBtSyncFailure(failure,BtSyncStage.TRANSFER))
+            assertEquals(expected == BtSyncError.HASH_MISMATCH, failure.message.orEmpty().contains("清单与正文"))
+            assertFalse(failure.message.orEmpty().contains("not_a_known_reason"))
+            assertFalse(frames(out).any { it.optString("action") == "ack" && it.optBoolean("success") })
+        }
+    }
+
     @Test fun persistentTransportRejectsFalseOrFatalOnCursorAndEveryManifestOrBodyFrame()=runBlocking<Unit>{rejectAtEveryFrame()}
     @Test fun legacyIpTransportRejectsFalseOrFatalOnCursorAndEveryManifestOrBodyFrame()=runBlocking<Unit>{rejectAtEveryFrame(true)}
 

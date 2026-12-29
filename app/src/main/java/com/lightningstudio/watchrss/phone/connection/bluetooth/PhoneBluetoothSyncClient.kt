@@ -75,8 +75,12 @@ data class BluetoothLibrarySyncExchange(
 )
 
 /** A protocol rejection is not a reconnectable IO error and cannot confirm any cursor. */
-private class LibrarySyncRejectedException(response: JSONObject) :
-    IllegalArgumentException(watchBluetoothFailureMessage(response))
+internal class LibrarySyncRejectedException(response: JSONObject) :
+    IllegalArgumentException(watchBluetoothFailureMessage(response)) {
+    // Keep only the classification. A peer's message, IDs or payload are not diagnostic codes.
+    val metadataMismatch = response.isArticleMetadataMismatch()
+    val busy = response.optString("errorCode") == "library_busy"
+}
 
 private fun requireLibraryFrameAccepted(response: JSONObject) {
     requireAccountAccepted(response)
@@ -1114,14 +1118,17 @@ class PhoneBluetoothSyncClient(
         failed:Boolean = false,
         handoff: Boolean = false
     ) = withContext(Dispatchers.IO) {
-        if (session.legacyFallback || session.transport == null) {
+        val completing = phase == BluetoothSyncProtocol.SESSION_PHASE_COMPLETE
+        if (session.legacyFallback || (!completing && session.transport == null)) {
             session.close()
             return@withContext
         }
         val cancellationHandle = installSessionCancellationLogger(session, sessionId, BluetoothSyncProtocol.ACTION_SYNC_SESSION)
         try {
             connectionMutex.withLock {
-                val transport = session.transport ?: return@withLock
+                val transport = session.transport ?: if (completing) {
+                    throw EOFException("同步连接已断开，未确认完成，请重新同步")
+                } else return@withLock
                 val request = session.requestForExchange(
                     BluetoothSyncProtocol.buildSessionControlRequest(
                         version = LibrarySyncPayload.PROTOCOL_VERSION,
@@ -1148,8 +1155,9 @@ class PhoneBluetoothSyncClient(
                     "手表返回了错误的同步会话结束响应"
                 }
                 require(response.optString("phase") == phase) { "手表同步会话结束阶段不匹配" }
-                if (phase == BluetoothSyncProtocol.SESSION_PHASE_COMPLETE) transport.legacyResponseAdmission?.invoke()
-                writeResponseAck(transport.outputStream, sessionId, success = true, applied = true)
+                if (completing) transport.legacyResponseAdmission?.invoke()
+                val ackFailure = writeResponseAck(transport.outputStream, sessionId, success = true, applied = true)
+                if (completing && ackFailure != null) throw IOException("未能确认同步完成，请重新同步", ackFailure)
                 session.recordNegotiation(response)
             }
         } catch (failure: Throwable) {

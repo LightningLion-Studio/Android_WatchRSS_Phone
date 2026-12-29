@@ -38,6 +38,7 @@ internal class NotePartsSync(
     private val peerId: String,
     private val staging: File,
     private val check: () -> Unit = {},
+    private val pendingNoteIds: Set<String> = emptySet(),
     private val exchange: suspend (JSONObject) -> JSONObject
 ) {
     private data class ObjectVersion(val noteId: String, val hash: String, val size: Int) {
@@ -92,9 +93,13 @@ internal class NotePartsSync(
         if (receivePending.isFile) {
             require(receivePending.length() in 1..32768)
             val row = JSONObject(receivePending.readText())
+            // Keep the staged body and its receipt until the local version can be compared.
+            check(row.getString("noteId") !in pendingNoteIds) { "笔记正文正在下载，请稍后重新同步" }
             applyDownload(ObjectVersion(row.getString("noteId"),row.getString("sha256"),row.getInt("totalBytes")),receive)
         }
-        val byId = local().associateBy { it.noteId }
+        // Metadata queries intentionally omit Markdown, even for complete notes.
+        val deferred = pendingNoteIds.toMutableSet()
+        val byId = local().filterNot { it.noteId in deferred }.associateBy { it.noteId }
         val changed = byId.toMutableMap()
         pages { rows ->
             for (i in 0 until rows.length()) {
@@ -112,27 +117,35 @@ internal class NotePartsSync(
             val note = pending?.optString("noteId")?.let(byId::get)
             if (note != null && NoteSyncPayload.stateHash(note) == pending?.optString("stateHash")) changed[note.noteId] = note
         }
+        var sent = 0
         var applied = 0
         for (summary in changed.values) {
             val note = read(summary.noteId)
             check(note != null && NoteSyncPayload.stateHash(note) == NoteSyncPayload.stateHash(summary)) {
                 "备忘录版本已变化，请重新同步"
             }
+            if (NoteSyncPayload.isUnhydratedPlaceholder(note)) {
+                deferred += note.noteId
+                continue
+            }
             savePending(pendingFile,JSONObject().put("noteId",note.noteId).put("stateHash",NoteSyncPayload.stateHash(note)))
             applied += upload(note)
             check()
+            sent++
             pendingFile.delete()
         }
         pages { rows ->
             for (i in 0 until rows.length()) {
                 val row = rows.getJSONObject(i)
-                val note = byId[row.getString("noteId")]
+                val id = row.getString("noteId")
+                if (id in deferred) continue
+                val note = byId[id]
                 if (note == null || NoteSyncPayload.differingNotes(listOf(note), JSONArray().put(row)).isNotEmpty()) {
                     download(row, receive)
                 }
             }
         }
-        return changed.size to applied
+        return sent to applied
     }
 
     suspend fun complete() {

@@ -44,7 +44,7 @@ class ReconnectMainSessionTest {
     private fun ok(action: String, phase: String) = JSONObject().put("success", true).put("version", 14)
         .put("deviceId", "watch").put("action", action).put("phase", phase)
     private fun session(dropAt: String? = null, blockComplete: Boolean = false,
-        changeOwner: Boolean = false, checkpoints: Boolean = false): PhoneSyncSession {
+        changeOwner: Boolean = false, checkpoints: Boolean = false, loseFinalAck: Boolean = false): PhoneSyncSession {
         val pending = ArrayDeque<Byte>()
         var blocking = false
         val releaseRead = CountDownLatch(1)
@@ -60,6 +60,9 @@ class ReconnectMainSessionTest {
                 val q = BluetoothSyncProtocol.readFrame(toByteArray().inputStream()); reset()
                 val action = q.optString("action"); val phase = q.optString("phase")
                 if (action == "ack") {
+                    if (loseFinalAck && requests.lastOrNull() == "syncSession:complete") {
+                        throw IOException("lost final acknowledgement")
+                    }
                     if (phase == "libraryBatch") {
                         LibrarySyncPayload.requireArticleBatchAck(q, "watchToPhone", 0, 0)
                         requests += "ack:libraryBatch"
@@ -110,6 +113,27 @@ class ReconnectMainSessionTest {
         }
         return PhoneSyncSession(client, device, "phone", PhoneSyncSession.Transport(input, output, "rfcomm", false,
             closeTransport = { closed++; releaseRead.countDown() }), true, false, false)
+    }
+
+    @Test fun fullTransferCannotClaimCompletionAfterFinalAckWriteFailed() = runBlocking<Unit> {
+        manager.reconnectSession = { _, _ -> throw IOException("unavailable") }
+        val result = runCatching {
+            manager.syncAll(device, forceFull = true, reusableSession = session(loseFinalAck = true))
+        }
+        assertTrue(requests.contains("syncSession:complete"))
+        assertTrue("phone incorrectly confirmed a failed write", result.isFailure)
+        assertTrue(closed > 0)
+        manager.syncAll(device, forceFull = true, reusableSession = session())
+        assertTrue(requests.count { it == "syncSession:complete" } >= 2)
+    }
+
+    @Test fun missingPersistentTransportCannotConfirmButLegacyDoesNotRequireFinalAck() = runBlocking<Unit> {
+        val interrupted = session()
+        interrupted.transport?.close()
+        interrupted.transport = null
+        assertTrue(runCatching { interrupted.complete("lost") }.isFailure)
+        interrupted.abort("cleanup")
+        session().apply { legacyFallback = true }.complete("legacy")
     }
 
     @Test fun interruptedManifestReconnectsSameSessionAndStartsFreshCursor() = runBlocking<Unit> {

@@ -1976,6 +1976,9 @@ class PhoneBluetoothSyncManager(
                 if (useParts) captureProjection()
             } else legacyCommit.commit(::applyNotes)
         }
+        val pendingSyncV3Notes = b2Database()?.let {
+            com.lightningstudio.watchrss.phone.syncv3.pendingSyncV3NoteIds(it.openHelper.readableDatabase)
+        }.orEmpty()
         if (useParts) {
             checkNoteParts()
             val peer = enclosing.device.remoteDeviceId
@@ -1983,13 +1986,16 @@ class PhoneBluetoothSyncManager(
             val scope = com.lightningstudio.watchrss.phone.cloud.CloudSnapshotCodec.sha256(
                 com.lightningstudio.watchrss.phone.cloud.CloudProtocolV2.lp(requireNotNull(noteAccount?.owner), peer)
             )
-            val parts = NotePartsSync(deviceId, peer, File(appContext.filesDir, "$BLE_PRIVATE_STAGING_DIRECTORY/notes/$scope"), ::checkNoteParts) { request ->
+            val parts = NotePartsSync(deviceId, peer, File(appContext.filesDir, "$BLE_PRIVATE_STAGING_DIRECTORY/notes/$scope"),
+                ::checkNoteParts, pendingNoteIds = pendingSyncV3Notes) { request ->
                 val phase = request.getString("phase")
                 val timeout = if (phase == "noteInfo" || phase == "noteApply") READER_EXCHANGE_TIMEOUT_MS else QUICK_EXCHANGE_TIMEOUT_MS
                 exchange(request, timeoutMs = timeout, sessionId = "$sessionId-$phase", deviceAddress = deviceAddress,
                     syncSession = enclosing).response
             }
-            val localAssets = if (syncAssets) noteAssetInventory(noteRepository.syncNoteMetadata(), noteRepository::syncNote) else emptyList()
+            val localAssets = if (syncAssets) noteAssetInventory(
+                noteRepository.syncNoteMetadata().filterNot { it.noteId in pendingSyncV3Notes }, noteRepository::syncNote
+            ) else emptyList()
             val (sent, appliedOnWatch) = parts.sync(noteRepository::syncNoteMetadata, noteRepository::syncNote, ::acceptNotes)
             checkNoteParts()
             onLocalApplied(applied)
@@ -1997,9 +2003,6 @@ class PhoneBluetoothSyncManager(
             parts.complete()
             return@withContext NoteSyncStats(sent, received, appliedOnWatch, conflicts, applied)
         }
-        val pendingSyncV3Notes = b2Database()?.let {
-            com.lightningstudio.watchrss.phone.syncv3.pendingSyncV3NoteIds(it.openHelper.readableDatabase)
-        }.orEmpty()
         val localNotes = NoteSyncPayload.excludePendingNotes(noteRepository.allNotes(), pendingSyncV3Notes)
         val localAssets = if (syncAssets) noteAssetInventory(localNotes) else emptyList()
         val changed=if(capabilities.noteManifest) {
@@ -3074,10 +3077,15 @@ internal fun watchDebugLogForegroundRestricted(response: JSONObject): Boolean {
         response.optString("message").contains("当前前台自动同步不支持此操作")
 }
 
+internal fun JSONObject.isArticleMetadataMismatch(): Boolean =
+    opt("errorCode") == "library_exchange_failed" && opt("reason") == "article_metadata_mismatch"
+
 internal fun watchBluetoothFailureMessage(response: JSONObject): String {
     val code = response.optString("error").ifBlank { response.optString("errorCode") }
     if (code == "library_owner_mismatch" || response.optString("errorCode") == "library_owner_mismatch")
         return requireNotNull(watchAccountConflictMessage("library_owner_mismatch"))
+    if (response.isArticleMetadataMismatch())
+        return "文章清单与正文信息不一致，请更新手机端后重新同步。"
     if (response.optBoolean("fatalSession", false) || code == "library_exchange_failed") {
         return "手表资料库同步失败，可直接点“同步”重试。"
     }

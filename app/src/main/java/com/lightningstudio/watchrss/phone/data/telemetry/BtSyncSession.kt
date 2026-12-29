@@ -3,6 +3,7 @@ package com.lightningstudio.watchrss.phone.data.telemetry
 import com.lightningstudio.watchrss.phone.connection.bluetooth.LibraryBluetoothUnavailable
 import com.lightningstudio.watchrss.phone.connection.bluetooth.LibraryDisconnectLimit
 import com.lightningstudio.watchrss.phone.connection.bluetooth.LibraryReconnectLimit
+import com.lightningstudio.watchrss.phone.connection.bluetooth.LibrarySyncRejectedException
 import com.lightningstudio.watchrss.phone.connection.bluetooth.LibraryTransportFailure
 import com.lightningstudio.watchrss.phone.connection.bluetooth.ProbeTransportException
 import com.lightningstudio.watchrss.phone.connection.bluetooth.WatchLibraryClearException
@@ -311,6 +312,13 @@ internal fun mapBtSyncFailure(error: Throwable, stage: BtSyncStage): Pair<BtSync
         return BtSyncStage.ACCOUNT to code
     }
     chain.filterIsInstance<WatchLibraryClearException>().firstOrNull()?.let { return mapProbeFailure(it.errorCode) }
+    chain.filterIsInstance<LibrarySyncRejectedException>().firstOrNull()?.let {
+        return stage to when {
+            it.metadataMismatch -> BtSyncError.HASH_MISMATCH
+            it.busy -> BtSyncError.BUSY
+            else -> BtSyncError.BUSINESS_REJECTED
+        }
+    }
     val observed = chain.filterIsInstance<ProbeTransportException>().firstOrNull()?.let {
         if (it.stage == "connect") BtSyncStage.CONNECT else BtSyncStage.READY
     } ?: stage

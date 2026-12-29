@@ -46,8 +46,16 @@ class BookSessionIsolationTest {
     @After fun close(){scope.cancel();db.close();root.deleteRecursively()}
     private suspend fun runSession(invalid:Boolean,fatalLibrary:Boolean=false,onPull:()->Unit={},owner:()->String?={"owner"},
         transportOwner: String = "test", invalidManifest: Boolean = false, syncReading: Boolean = false,
-        heldArticles: Any? = null, configure: (PhoneBluetoothSyncManager) -> Unit = {}):PhoneBluetoothSyncResult {
+        heldArticles: Any? = null, protectedCount: Any? = null, offerProtection: Boolean = true,
+        configure: (PhoneBluetoothSyncManager) -> Unit = {}):PhoneBluetoothSyncResult {
         books.manifests()
+        if (protectedCount != null) {
+            val body = "article"
+            repo.mergeArticlesFromSync(listOf(PhoneArticleEntity("7".repeat(64), "phone",
+                "https://entry.test/item", "title", "site", "summary", null, body, null,
+                CloudSnapshotCodec.sha256(body.toByteArray()), 1, 10, false, 0, 0,
+                "https://feed.test/rss", "feed", true, 10, 0, false, 0, 0, false, 0)))
+        }
         repo.markLibrarySyncSuccess("watch",0,0,14,true,true,domains.libraryDefinition())
         val initial=domains.roots("account");val remote=BleDomainStore.DOMAINS.associateWith{"b".repeat(64)}
         domains.publish("scope","watch",initial.mapValues{it.value to remote.getValue(it.key)})
@@ -65,12 +73,21 @@ class BookSessionIsolationTest {
                         "probe"->reply(action,phase).asLegacyPodJsProbe(readerResources = false).put("account",JSONObject().put("bound",true).put("userIdHash",CloudSnapshotCodec.sha256("owner".toByteArray())))
                             .put("supportsPersistentSession",true).put("persistentSessionAccepted",true).advertiseBleSyncV2()
                         "cursor"->LibrarySyncPayload.buildCursorResponse("watch",LibrarySyncCursor(0,0,0))
-                            .put("supportsArticleHolds", heldArticles != null)
+                            .put("supportsArticleHolds", heldArticles != null || protectedCount != null)
+                            .put("supportsProtectedArticleHolds", protectedCount != null && offerProtection)
                         "manifest"->if(fatalLibrary)reply(action,phase).put("success",false).put("fatalSession",true).put("errorCode","library_exchange_failed")
                             else LibrarySyncPayload.buildManifestRequestFromEntries("watch",emptyList(),emptyList()).put("success",true).apply {
                                 if (heldArticles != null) put("stats", JSONObject().put("heldArticleGroups",heldArticles))
+                                if (protectedCount != null) {
+                                    val row = q.getJSONArray("articleManifest").getJSONObject(0)
+                                    put("bodyRequests", JSONArray().put(JSONObject()
+                                        .put("articleId", row.getString("articleId")).put("bodyHash", row.getString("bodyHash"))
+                                        .put("chunkIndexes", JSONArray().put(0))))
+                                }
                             }
-                        "articles","complete"->reply(action,"complete").put("articles",JSONArray())
+                        "articles","complete"->reply(action,"complete").put("articles",JSONArray()).apply {
+                            if (protectedCount != null) put("stats", JSONObject().put("heldProtectedArticles", protectedCount))
+                        }
                         else->error("unexpected library phase $phase")
                     }.put("supportsReaderPresets",false).put("supportsNoteManifestV2",false).put("supportsNoteAssetInventory",false).put("supportsBookReadingDeltaV1",phase=="probe")
                     "syncDomains"->reply(action,phase).put("windowId","window").put("roots",JSONObject(remote)).put("projectionVersions",JSONObject().apply{domains.projectionVersions().forEach{(d,p)->put(d,p.json())}}).apply {
@@ -129,10 +146,42 @@ class BookSessionIsolationTest {
         assertFalse(frames.any { it.optString("action") == "syncSession" && it.optString("phase") == "complete" })
     }
 
+    @Test fun blockedBodyAtCommitDoesNotAdvanceTheCursorOrStopNotes() = runBlocking<Unit> {
+        val result = runSession(false, protectedCount = 1) {
+            db.openHelper.writableDatabase.execSQL("UPDATE sync_peer_state SET updatedAt=1 WHERE peerDeviceId='watch'")
+        }
+        assertTrue(result.hasArticleHolds)
+        assertEquals(1, result.heldProtectedArticles)
+        assertTrue(frames.any { it.optString("phase") == "manifest" && it.opt("supportsProtectedArticleHolds") == true })
+        assertTrue(frames.any { it.optString("phase") == "articles" && it.getJSONArray("articles").length() == 1 })
+        assertEquals(1L, db.syncPeerStateDao().get("watch")!!.updatedAt)
+        assertTrue(frames.any { it.optString("action") == "syncNotes" })
+        assertFalse(domains.receipts("scope","watch").containsKey("library"))
+        val diagnostic = com.lightningstudio.watchrss.phone.diagnostics.SyncDiagnostics.open(context).last(1).getJSONObject(0)
+        assertEquals("partial", diagnostic.getString("result"))
+        // The same session imports a book chapter. Check both originals by identity.
+        val rows = repo.getArticlesForSync()
+        assertEquals(2, rows.size)
+        assertEquals("article", rows.single { it.articleId == "7".repeat(64) }.contentText)
+        assertEquals(fixture.getJSONObject("chapter").getString("contentText"),
+            rows.single { it.articleId != "7".repeat(64) }.contentText)
+    }
+
+    @Test fun unnegotiatedBodyHoldCannotConfirmAnExchange() = runBlocking<Unit> {
+        assertTrue(runCatching { runSession(false, protectedCount = 1, offerProtection = false) }.isFailure)
+        assertFalse(domains.receipts("scope","watch").containsKey("library"))
+    }
+
+    @Test fun countLargerThanTheOutgoingBodySetIsRejected() = runBlocking<Unit> {
+        assertTrue(runCatching { runSession(false, protectedCount = 2) }.isFailure)
+        assertFalse(domains.receipts("scope","watch").containsKey("library"))
+    }
+
     @Test fun oldPeerDoesNotReceiveThePartialInventoryExtension() = runBlocking<Unit> {
         val result = runSession(false)
         assertEquals(0, result.heldArticleGroups)
         assertFalse(frames.any { it.has("supportsArticleHolds") })
+        assertFalse(frames.any { it.has("supportsProtectedArticleHolds") })
         val commit = frames.single { it.optString("action") == "syncDomains" && it.optString("phase") == "commit" }
         assertTrue(commit.getJSONArray("completedDomains").toString().contains("\"library\""))
     }

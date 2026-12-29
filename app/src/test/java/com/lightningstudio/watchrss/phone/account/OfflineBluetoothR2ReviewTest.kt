@@ -15,6 +15,7 @@ import java.io.*
 import okio.buffer
 import com.lightningstudio.watchrss.phone.cloud.CloudKeyManager
 import kotlinx.coroutines.*
+import kotlin.concurrent.withLock
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.MediaType.Companion.toMediaType
@@ -264,14 +265,19 @@ class OfflineBluetoothR2ReviewTest {
         val dispatcher=object:CoroutineDispatcher() {
             override fun dispatch(context:kotlin.coroutines.CoroutineContext,block:Runnable) { tasks.put(block) }
         }
-        // Suspend at the real withContext(IO) return. The grant has been read, but
-        // validBluetoothGrant has not executed its final owner/refusal predicates.
-        val read=scope.async(dispatcher,start=CoroutineStart.UNDISPATCHED) {
-            repo.cachedBluetoothAccount("watch",System.currentTimeMillis())
+        // A fast IO read can finish before withContext suspends, in which case
+        // there is no queued continuation. Hold the store's reentrant lock only
+        // through the undispatched start. The IO worker must now wait until
+        // the caller has suspended, and its result must resume via tasks.
+        val storeLock = ReflectionHelpers.getField<java.util.concurrent.locks.ReentrantLock>(sessionStore, "mutex")
+        val read = storeLock.withLock {
+            scope.async(dispatcher,start=CoroutineStart.UNDISPATCHED) {
+                repo.cachedBluetoothAccount("watch",System.currentTimeMillis())
+            }
         }
-        val resume=withContext(Dispatchers.IO) { tasks.poll(5,java.util.concurrent.TimeUnit.SECONDS) }
-        assertNotNull("cached read must suspend at the IO return",resume)
         try {
+            val resume=withContext(Dispatchers.IO) { tasks.poll(5,java.util.concurrent.TimeUnit.SECONDS) }
+            assertNotNull("cached read must suspend at the IO return",resume)
             repo.recordAuthenticationResponse("owner",401,"{}")
             assertNull(sessionStore.bluetoothGrant(grantKey()))
             assertTrue(repo.offlineAuthorizationBlocked("owner"))

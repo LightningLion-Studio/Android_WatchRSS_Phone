@@ -30,6 +30,7 @@ class ConflictDecisionSessionTest {
     private var watch=PhoneArticleEntity("a","watch","https://example.org/a","title","site","",null,"watch-body",null,"hash",1,9_000_000_000_000L,false,0,0,null,null,true,9_000_000_000_000L,1,false,0,0,false,0)
     private var round=0;private var refuseReturn=false;private var loseReturnAck=false
     private var prompts=0
+    private var strictWatchDeletion: PhoneSyncConflictResolution? = null
     @After fun close(){scope.cancel();db.close()}
     private fun session():PhoneSyncSession {
         val incoming=ArrayDeque<Byte>()
@@ -40,16 +41,23 @@ class ConflictDecisionSessionTest {
             val phase=q.optString("phase")
             if(q.optString("action")=="ack") {if(loseReturnAck&&round==2)throw IOException("bt socket closed after decision applied");return}
             when(phase){
-                "cursor"->{round++;enqueue(LibrarySyncPayload.buildCursorResponse("watch",LibrarySyncCursor(0,0,0)).put("supportsRssCanonicalIds",false))}
+                "cursor"->{round++;enqueue(LibrarySyncPayload.buildCursorResponse("watch",LibrarySyncCursor(0,0,0))
+                    .put("supportsRssCanonicalIds",false).apply {
+                        if (strictWatchDeletion != null) put("supportsArticleHolds",true)
+                            .put("supportsProtectedArticleHolds",true).put("supportsPendingArticleHolds",true)
+                    })}
                 "manifest"->{val m=ArticleSyncBody.metadataFor(watch);watch=watch.copy(syncBodyHash=m.bodyHash,syncBodyByteCount=m.bodyByteCount,syncChunkSize=m.chunkSize,syncChunkHashesJson=org.json.JSONArray(m.chunkHashes).toString())
                     enqueue(LibrarySyncPayload.buildManifestResponse("watch",listOf(watch)).put("supportsRssCanonicalIds",false).apply{if(refuseReturn&&round==2)put("success",false).put("message","peer refused decision")})}
                 "articles"->{
                     val items=LibrarySyncPayload.parseChunkedArticles(q)
+                    if (strictWatchDeletion != null) {
+                        assertTrue("The watch never requested the resolved article", items.isEmpty())
+                    }
                     if(items.isNotEmpty()) {
                         val p=items.single();val body=ArticleSyncBody.rebuildBody(null,p)
                         watch=p.article.copy(contentHtml=body.first,contentText=body.second)
                     }
-                    val responses=LibrarySyncPayload.buildChunkedResponseFrames("watch",if(round==1)listOf(watch) else emptyList(),emptyList(),useBatches=false)
+                    val responses=LibrarySyncPayload.buildChunkedResponseFrames("watch",if(round==1 && strictWatchDeletion==null)listOf(watch) else emptyList(),emptyList(),useBatches=false)
                     responses.forEach(::enqueue)
                 }
                 else->error("unexpected phase $phase")
@@ -61,8 +69,33 @@ class ConflictDecisionSessionTest {
     }
     private suspend fun runSync()=session().use { s->withContext(AccountDataSession(s)) { manager.syncLibrary(syncSession=s,syncAuxiliary=false,booksPrepared=true,
         binding=BleSyncBindingSnapshot(s.device.address,null,s,JSONObject().put("supportsRssCanonicalIds",false)),
-        resolveDeleteConflicts={ conflicts->prompts++;conflicts.associate{it.articleId to PhoneSyncConflictResolution.KEEP_WATCH}}) } }
+        resolveDeleteConflicts={ conflicts->prompts++;conflicts.associate{it.articleId to (strictWatchDeletion ?: PhoneSyncConflictResolution.KEEP_WATCH)}}) } }
     private suspend fun seed(){db.phoneArticleDao().upsert(watch.copy(sourceDeviceId="phone",updatedAt=100,favoriteSaved=false,favoriteChangedAt=100,deleted=true,deletedAt=100))}
+
+    private suspend fun decideAfterWatchDeletion(answer: PhoneSyncConflictResolution) {
+        strictWatchDeletion = answer
+        db.phoneArticleDao().upsert(watch.copy(sourceDeviceId="phone",updatedAt=100,favoriteChangedAt=100))
+        watch = watch.copy(deleted=true,deletedAt=watch.updatedAt,favoriteSaved=false,favoriteSortOrder=0)
+        val result = runSync()
+        assertEquals(1,prompts)
+        assertTrue(result.hasArticleHolds)
+        assertEquals(1,result.heldPendingArticles)
+        assertEquals(0,result.libraryStats!!.sent)
+        assertTrue(watch.deleted)
+        val local = checkNotNull(db.phoneArticleDao().getById("a"))
+        assertEquals(answer==PhoneSyncConflictResolution.DELETE_CONTENT,local.deleted)
+        assertEquals("watch-body",local.contentText)
+        assertNotNull(db.appMetaDao().getString("article_conflict_decision_v1:a"))
+        assertEquals(1,frames.count { it.optString("action")=="ack" })
+    }
+
+    @Test fun keepPhoneAfterWatchDeletionWaitsForNewManifest() = runBlocking<Unit> {
+        decideAfterWatchDeletion(PhoneSyncConflictResolution.KEEP_PHONE)
+    }
+
+    @Test fun acceptWatchDeletionDoesNotInsertUnrequestedTombstone() = runBlocking<Unit> {
+        decideAfterWatchDeletion(PhoneSyncConflictResolution.DELETE_CONTENT)
+    }
     @Test fun selectingWatchBodyPersistsThenReturnsNewDecisionAndWaitsForAppliedAck()=runBlocking<Unit>{
         seed();runSync()
         assertEquals(1,prompts);assertEquals(2,round)

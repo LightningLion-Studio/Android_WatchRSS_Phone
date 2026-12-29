@@ -1646,8 +1646,19 @@ class PhoneBluetoothSyncManager(
                                 throw IllegalArgumentException("读取同步正文检查点失败", failure)
                             }
                         }
+                        val requestedIds = watchRequests.mapTo(linkedSetOf()) { identityProjection.local(it.articleId) }
+                        // A choice about a watch deletion can update the phone after our
+                        // manifest has already been sent. Never append an unrequested body
+                        // to a strict v14 exchange. Keep the decision and its change record
+                        // for a fresh manifest without acknowledging this library window.
+                        val defer = if (allowPendingHolds && conflictPlan.outgoingArticleIds.isNotEmpty()) {
+                            remoteManifest.asSequence().filter { it.deleted }
+                                .map { identityProjection.local(it.articleId) }
+                                .filter { it in conflictPlan.outgoingArticleIds && it !in requestedIds }.toSet()
+                        } else emptySet()
+                        heldPendingArticles += defer.size
                         sentArticles = repository.getArticlesForSync(
-                            (watchRequests.map { identityProjection.local(it.articleId) } + conflictPlan.outgoingArticleIds).filterNot {it in bookChapterIds}
+                            (requestedIds + (conflictPlan.outgoingArticleIds - defer)).filterNot {it in bookChapterIds}
                         ).map(identityProjection::outgoing)
                         checkpoint?.allowResponseChanges(sentArticles.mapTo(mutableSetOf()) { it.articleId })
                         debugLog.appendEvent(
@@ -1803,7 +1814,11 @@ class PhoneBluetoothSyncManager(
             // Choosing a live watch copy is resolved only after its verified body arrives.
             // Return the newly persisted decision in this same user sync, before success.
             // On lost ACK the durable row/change journal is replayed idempotently next sync.
-            if (conflictMergeResolutions.isNotEmpty()) {
+            val heldProtectedArticles = protectedCount(exchange.response)
+            // A held retraction can also have returned the verified surviving copy.
+            // Its new phone clocks require another ordinary manifest. A forced
+            // conflict-return exchange would send them even if not requested.
+            if (conflictMergeResolutions.isNotEmpty() && !(allowPendingHolds && heldProtectedArticles > 0)) {
                 val resolved = repository.getArticlesForSync(conflictMergeResolutions.keys.toList()).map(identityProjection::outgoing)
                 check(resolved.size == conflictMergeResolutions.size) { "冲突正文尚未完整保存，请直接重试同步" }
                 val returnedDecision = exchangeLibrary(
@@ -1838,7 +1853,6 @@ class PhoneBluetoothSyncManager(
             // Rejections must never publish cursor/known-manifest/echo or global domain proofs.
             requireSuccess(exchange.manifestResponse)
             requireSuccess(exchange.response)
-            val heldProtectedArticles = protectedCount(exchange.response)
             legacyCommit?.check()
             onLibraryManifest(exchange.manifestResponse)
             val window = syncWindow ?: error("同步窗口尚未准备")

@@ -65,11 +65,18 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
     }
 
     /** Registration and journal capture must never rewrite an unreadable original. */
-    private fun BookEntity.captureState(): JSONObject? {
+    private fun BookEntity.captureState(forRepair: Boolean = false): JSONObject? {
         val state = parsedState() ?: return null
         if (state.opt("bookId") != bookId) return null
         return try {
-            validateBookPackage { state.also(BookSync::validateBinary) }
+            validateBookPackage {
+                // Old v1 rows can carry a partial lifecycle. Capture local edits against
+                // the v1 identity, but require the full extension for repair or transfer.
+                if (forRepair || state.has("instanceId") || BookSync.usesBinaryCapture(state))
+                    BookSync.validateBinary(state)
+                else BookSync.validate(state)
+                state
+            }
         } catch (_: InvalidBookPackageException) {
             null
         }
@@ -104,7 +111,7 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
             diagnostic("registration:unmapped=${rows.size}:ms=${(System.nanoTime()-started)/1_000_000}")
         }
         for(book in dao.all())try {
-            val state = book.captureState() ?: continue
+            val state = book.captureState(forRepair = true) ?: continue
             if (state.getBoolean("deleted") || availablePackage(book) != null) continue
             val mappings=dao.chapters(book.bookId)
             if(mappings.size!=state.getInt("chapterCount"))continue
@@ -154,7 +161,7 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
                 }
             } else {
                 // Same immutable sequence imported under a new filename: one identity, merge deletion state.
-                if (existing.captureState() == null) throw IncompleteOriginal("已有书籍登记异常，已保留原件")
+                if (existing.captureState(forRepair = true) == null) throw IncompleteOriginal("已有书籍登记异常，已保留原件")
                 if(availablePackage(existing) == null){directory.mkdirs();com.lightningstudio.watchrss.phone.data.local.CloudExportFileWitness.changing(file(id)){com.lightningstudio.watchrss.phone.data.local.ConditionalBodyFile.installPrivateBook(file(id),temporary)};dao.put(existing.copy(packageSha256=sha(file(id)),packageBytes=file(id).length()))}
                 merge(state)
                 db.withTransaction {
@@ -595,6 +602,7 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
             val rows=changedByBook[book.bookId].orEmpty()
             val source=sources[state.optString("sourceUrl")] ?: rows.firstNotNullOfOrNull{sources[it.second.rssSourceUrl]}
                 ?: aliases[book.bookId]?.firstNotNullOfOrNull{sources[it.sourceUrl]}
+            if (source == null && rows.isEmpty()) continue
             val removed = rows.filter { it.second.deleted }
             val deleted = BookSync.deletions(state) + removed.map { it.first.chapterIndex }
             val capturedJson = if (removed.isEmpty()) book.stateJson else {

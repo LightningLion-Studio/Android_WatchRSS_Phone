@@ -81,6 +81,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.asImageBitmap
@@ -110,6 +111,8 @@ import com.lightningstudio.watchrss.phone.account.RegisteredPasskey
 import com.lightningstudio.watchrss.phone.account.TotpEnrollment
 import com.lightningstudio.watchrss.phone.account.TotpFactor
 import com.lightningstudio.watchrss.phone.account.accountLoginErrorMessage
+import com.lightningstudio.watchrss.phone.account.loginPhoneDigitCount
+import com.lightningstudio.watchrss.phone.account.requestLoginSms
 import com.lightningstudio.watchrss.phone.account.accountSecurityErrorMessage
 import com.lightningstudio.watchrss.phone.cloud.CloudAccountPanel
 import com.lightningstudio.watchrss.phone.tips.TipEvents
@@ -316,6 +319,7 @@ internal fun AccountScreen(
     var paneTransition by remember { mutableStateOf<AccountPaneTransition?>(null) }
     var paneTransitionProgress by remember { mutableStateOf(1f) }
     var phone by remember { mutableStateOf("") }
+    var phoneError by remember(phone) { mutableStateOf<String?>(null) }
     var otp by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
@@ -641,6 +645,8 @@ internal fun AccountScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             if (loginProgress == null) {
+                val digitCount = loginPhoneDigitCount(phone)
+                val inputError = phoneError
                 OutlinedTextField(
                     value = phone,
                     onValueChange = {
@@ -649,6 +655,9 @@ internal fun AccountScreen(
                         otpResendAvailableAt = 0L
                     },
                     label = { Text("手机号") },
+                    isError = inputError != null,
+                    supportingText = if (inputError == null) null else ({ Text(inputError) }),
+                    suffix = if (phone.isBlank() || digitCount == null) null else ({ Text("$digitCount/11") }),
                     singleLine = true,
                     enabled = !busy,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
@@ -767,9 +776,14 @@ internal fun AccountScreen(
                     }
                 }
                 LoginMethod.OTP -> {
+                    val keyboard = LocalSoftwareKeyboardController.current
+                    var sendError by remember(phone) { mutableStateOf<String?>(null) }
                     OutlinedTextField(
                         value = otp,
-                        onValueChange = { otp = it.filter(Char::isDigit).take(6) },
+                        onValueChange = {
+                            otp = it.filter(Char::isDigit).take(6)
+                            sendError = null
+                        },
                         label = { Text("验证码") },
                         singleLine = true,
                         enabled = !busy,
@@ -778,21 +792,31 @@ internal fun AccountScreen(
                             TextButton(
                                 onClick = {
                                     runAction {
+                                        if (busy) return@runAction
                                         busy = true
                                         error = null
+                                        message = null
+                                        sendError = null
                                         authorizationFailure = null
-                                        runCatching {
-                                            val progress = loginProgress ?: accountRepository.startLogin(phone)
-                                            loginProgress = progress
-                                            accountRepository.requestPhoneOtpFactor(progress.transactionId)
-                                        }.onSuccess {
-                                            otpResendAvailableAt = SystemClock.elapsedRealtime() + 60_000L
-                                            message = "验证码已发送"
-                                        }.onFailure {
-                                            Log.w(ACCOUNT_LOG_TAG, "Phone OTP request failed", it)
-                                            error = accountLoginErrorMessage(AccountLoginAction.REQUEST_OTP, it)
+                                        try {
+                                            val result = requestLoginSms(
+                                                phone, loginProgress,
+                                                accountRepository::startLogin,
+                                                accountRepository::requestPhoneOtpFactor
+                                            )
+                                            if (loginProgress != null && result.progress == null) otp = ""
+                                            loginProgress = result.progress
+                                            if (result.error == null) {
+                                                otpResendAvailableAt = SystemClock.elapsedRealtime() + 60_000L
+                                                message = "验证码已发送"
+                                            } else {
+                                                if (result.invalidPhone) phoneError = result.error
+                                                else sendError = result.error
+                                                keyboard?.hide()
+                                            }
+                                        } finally {
+                                            busy = false
                                         }
-                                        busy = false
                                     }
                                 },
                                 enabled = !busy && (phone.isNotBlank() || loginProgress != null) && otpResendSecondsRemaining == 0L
@@ -802,6 +826,7 @@ internal fun AccountScreen(
                             .fillMaxWidth()
                             .semantics { contentType = ContentType.SmsOtpCode }
                     )
+                    if (sendError != null) AccountFeedback(message = null, error = sendError)
                     Text(
                         "发送验证码，请输入来自杭州绳匠科技有限公司的短信验证码。",
                         style = MaterialTheme.typography.bodySmall,

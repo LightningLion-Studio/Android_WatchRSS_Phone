@@ -46,7 +46,7 @@ class BookSessionIsolationTest {
     @After fun close(){scope.cancel();db.close();root.deleteRecursively()}
     private suspend fun runSession(invalid:Boolean,fatalLibrary:Boolean=false,onPull:()->Unit={},owner:()->String?={"owner"},
         transportOwner: String = "test", invalidManifest: Boolean = false, syncReading: Boolean = false,
-        configure: (PhoneBluetoothSyncManager) -> Unit = {}):PhoneBluetoothSyncResult {
+        heldArticles: Any? = null, configure: (PhoneBluetoothSyncManager) -> Unit = {}):PhoneBluetoothSyncResult {
         books.manifests()
         repo.markLibrarySyncSuccess("watch",0,0,14,true,true,domains.libraryDefinition())
         val initial=domains.roots("account");val remote=BleDomainStore.DOMAINS.associateWith{"b".repeat(64)}
@@ -65,8 +65,11 @@ class BookSessionIsolationTest {
                         "probe"->reply(action,phase).asLegacyPodJsProbe(readerResources = false).put("account",JSONObject().put("bound",true).put("userIdHash",CloudSnapshotCodec.sha256("owner".toByteArray())))
                             .put("supportsPersistentSession",true).put("persistentSessionAccepted",true).advertiseBleSyncV2()
                         "cursor"->LibrarySyncPayload.buildCursorResponse("watch",LibrarySyncCursor(0,0,0))
+                            .put("supportsArticleHolds", heldArticles != null)
                         "manifest"->if(fatalLibrary)reply(action,phase).put("success",false).put("fatalSession",true).put("errorCode","library_exchange_failed")
-                            else LibrarySyncPayload.buildManifestRequestFromEntries("watch",emptyList(),emptyList()).put("success",true)
+                            else LibrarySyncPayload.buildManifestRequestFromEntries("watch",emptyList(),emptyList()).put("success",true).apply {
+                                if (heldArticles != null) put("stats", JSONObject().put("heldArticleGroups",heldArticles))
+                            }
                         "articles","complete"->reply(action,"complete").put("articles",JSONArray())
                         else->error("unexpected library phase $phase")
                     }.put("supportsReaderPresets",false).put("supportsNoteManifestV2",false).put("supportsNoteAssetInventory",false).put("supportsBookReadingDeltaV1",phase=="probe")
@@ -101,6 +104,37 @@ class BookSessionIsolationTest {
         manager.reconnectDelay={};manager.reconnectSession={_,_->error("must not reconnect for invalid items")}
         configure(manager)
         return manager.syncAll(device,reusableSession=session)
+    }
+
+    @Test fun heldArticlesStillSyncNotesWithoutAcknowledgingTheLibrary() = runBlocking<Unit> {
+        val result = runSession(false, heldArticles = 5) {
+            db.openHelper.writableDatabase.execSQL("UPDATE sync_peer_state SET updatedAt=1 WHERE peerDeviceId='watch'")
+        }
+        assertEquals(5, result.heldArticleGroups)
+        assertTrue(frames.any { it.optString("action") == "syncLibrary" && it.opt("supportsArticleHolds") == true })
+        assertTrue(frames.any { it.optString("action") == "syncNotes" })
+        assertTrue(frames.any { it.optString("action") == "syncSession" && it.optString("phase") == "complete" })
+        val commit = frames.single { it.optString("action") == "syncDomains" && it.optString("phase") == "commit" }
+        assertFalse(commit.getJSONArray("completedDomains").toString().contains("\"library\""))
+        assertFalse(domains.receipts("scope","watch").containsKey("library"))
+        assertEquals(1L, db.syncPeerStateDao().get("watch")!!.updatedAt)
+        val diagnostic = com.lightningstudio.watchrss.phone.diagnostics.SyncDiagnostics.open(context).last(1).getJSONObject(0)
+        assertEquals("partial", diagnostic.getString("result"))
+        assertTrue(log.snapshot().contains("sync.library.isolated"))
+    }
+
+    @Test fun malformedHeldCountCannotAdvanceLibraryReceipts() = runBlocking<Unit> {
+        assertTrue(runCatching { runSession(false, heldArticles = "5") }.isFailure)
+        assertFalse(domains.receipts("scope","watch").containsKey("library"))
+        assertFalse(frames.any { it.optString("action") == "syncSession" && it.optString("phase") == "complete" })
+    }
+
+    @Test fun oldPeerDoesNotReceiveThePartialInventoryExtension() = runBlocking<Unit> {
+        val result = runSession(false)
+        assertEquals(0, result.heldArticleGroups)
+        assertFalse(frames.any { it.has("supportsArticleHolds") })
+        val commit = frames.single { it.optString("action") == "syncDomains" && it.optString("phase") == "commit" }
+        assertTrue(commit.getJSONArray("completedDomains").toString().contains("\"library\""))
     }
 
     @Test fun legacyPeerNeedsNoAuthenticatedProjectionWindow() = runBlocking<Unit> {

@@ -79,7 +79,8 @@ data class PhoneBluetoothSyncResult(
     val accountSyncWarning: String? = null,
     val readerSyncWarning: String? = null,
     val tokenUsageSyncWarning: String? = null,
-    val bookSyncIssues: List<BookSyncIssue> = emptyList()
+    val bookSyncIssues: List<BookSyncIssue> = emptyList(),
+    val heldArticleGroups: Int = 0
 ) {
     val bookSyncWarning:String? get()=BookSyncWarningText.format(bookSyncIssues)
 }
@@ -1146,7 +1147,7 @@ class PhoneBluetoothSyncManager(
                     resolveDeleteConflicts = resolveDeleteConflicts,
                     articleCheckpoint = articleCheckpoint,
                     bindCheckpointLocalArticle = { checkpointLocalArticle = it }).also {
-                        completedDomains.add("library")
+                        if (it.heldArticleGroups == 0) completedDomains.add("library")
                         it.libraryStats?.let { stats ->
                             telemetry?.legacyObjects(stats.sent + stats.received, stats.sourcesSent + stats.sourcesReceived, 0)
                         }
@@ -1256,6 +1257,7 @@ class PhoneBluetoothSyncManager(
         if (changed) runCatching { onLibrarySyncCompleted() }.onFailure {
             debugLog.appendEvent("sync.cloud.schedule.failed", sessionId, fields = failureFields(it), throwable = it)
         }
+        if (completed.heldArticleGroups > 0) trace.item("article", null, "rejected", "peer_rejected")
         if(completed.readerSyncWarning!=null)trace.item("reader",null,"rejected","unknown")
         if(completed.tokenUsageSyncWarning!=null)trace.item("unknown",null,"rejected","unknown")
         if(completed.accountSyncWarning!=null)trace.item("account",null,"rejected","unknown")
@@ -1402,6 +1404,8 @@ class PhoneBluetoothSyncManager(
         var conflictMergeResolutions = emptyMap<String, PhoneSyncConflictResolution>()
         var syncWindow: PhoneLibrarySyncWindow? = null
         var remoteFullManifest = emptyList<ArticleSyncManifestEntry>()
+        var allowArticleHolds = false
+        var heldArticleGroups = 0
         debugLog.appendEvent(
             event = "sync.library.start",
             sessionId = sessionId,
@@ -1462,6 +1466,9 @@ class PhoneBluetoothSyncManager(
                 ),
                 buildManifestRequest = { peerDeviceId, cursorResponse ->
                     activePeerDeviceId = peerDeviceId
+                    allowArticleHolds = !splitLibrary && mode == LibrarySyncMode.MERGE &&
+                        cursorResponse?.opt("supportsArticleHolds") == true &&
+                        cursorResponse.optInt("version") == LibrarySyncPayload.PROTOCOL_VERSION
                     canonicalIds=cursorResponse?.let { activeBinding.capabilities.withDeclarations(it).canonicalRssIds }?:activeBinding.capabilities.canonicalRssIds
                     identityProjection=repository.bluetoothIdentityProjection(canonicalIds)
                     val identityChanged=repository.bluetoothIdentityModeChanged(peerDeviceId,canonicalIds)
@@ -1545,6 +1552,7 @@ class PhoneBluetoothSyncManager(
                         ).apply {
                             put("forceFull", splitLibrary || forceFull || mode != LibrarySyncMode.MERGE)
                             put("libraryMode", mode.protocolValue)
+                            if (allowArticleHolds) put("supportsArticleHolds", true)
                         }
                     }
                 },
@@ -1553,6 +1561,14 @@ class PhoneBluetoothSyncManager(
                     if (splitLibrary && LibrarySyncPayload.parseChangeSequence(manifestResponse) !=
                         LibraryChangeSequence(0L, 0L, false, "binarySubset")) throw B2Exception("CAPABILITY_MISMATCH")
                     val remoteProtocolVersion = manifestResponse.optInt("version", 0)
+                    val held = manifestResponse.optJSONObject("stats")?.opt("heldArticleGroups")
+                    heldArticleGroups = if (held == null) 0 else {
+                        require(allowArticleHolds && remoteProtocolVersion == LibrarySyncPayload.PROTOCOL_VERSION &&
+                            (held is Int || held is Long) && (held as Number).toLong() in 1L..32768L) {
+                            "手表返回的暂缓文章分组数无效"
+                        }
+                        (held as Number).toInt()
+                    }
                     legacyCommit?.rejectIfAffected(activePeerDeviceId, remoteProtocolVersion, "libraryManifest", manifestResponse)
                     require(remoteProtocolVersion >= LibrarySyncPayload.MIN_SUPPORTED_WATCH_PROTOCOL_VERSION) {
                         "手表资料库同步协议为 v$remoteProtocolVersion，至少需要 v${LibrarySyncPayload.MIN_SUPPORTED_WATCH_PROTOCOL_VERSION}；请先升级手表端"
@@ -1810,7 +1826,11 @@ class PhoneBluetoothSyncManager(
             onLibraryManifest(exchange.manifestResponse)
             val window = syncWindow ?: error("同步窗口尚未准备")
             // Only a successful library response ACK may publish peer cursors/echo proof.
-            if (!splitLibrary) {
+            if (heldArticleGroups > 0) {
+                // Both copies and any offer for the shared ID stayed out of the
+                // exchange. Their change sequence must survive the next retry.
+                debugLog.appendEvent("sync.library.isolated", sessionId, fields = mapOf("count" to heldArticleGroups))
+            } else if (!splitLibrary) {
                 suspend fun publishCursors() {
                     repository.rememberBluetoothReceipts(activePeerDeviceId,remoteFullManifest.map(identityProjection::localManifest))
                     repository.markLibrarySyncSuccess(
@@ -1902,6 +1922,7 @@ class PhoneBluetoothSyncManager(
                     sourcesMerged = mergedSources
                 ),
                 noteStats = noteStats,
+                heldArticleGroups = heldArticleGroups,
                 readerSyncWarning = readerSyncWarning
             )
         }.onFailure { throwable ->

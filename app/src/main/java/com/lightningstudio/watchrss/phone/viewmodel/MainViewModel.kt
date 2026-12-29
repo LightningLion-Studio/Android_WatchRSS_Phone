@@ -1456,8 +1456,11 @@ class MainViewModel(
             val accountWarning = result.accountSyncWarning
             val tokenWarning = result.tokenUsageSyncWarning
             val bookWarning = result.bookSyncWarning
+            val held = result.heldArticleGroups
             clearSmoothedSyncProgress()
-            val message = if (
+            val message = if (held > 0) {
+                "部分同步完成，${held} 组文章网址重复" + if (bookWarning == null) "" else "，部分书籍待处理"
+            } else if (
                 readerWarning == null && accountWarning == null && tokenWarning == null && bookWarning == null
             ) {
                 "已与 $deviceName 同步完成"
@@ -1473,9 +1476,10 @@ class MainViewModel(
                 syncProgress = null
             )
             _toastEvent.tryEmit(
-                if (accountWarning != null || readerWarning != null || tokenWarning != null || bookWarning != null) {
+                if (held > 0 || accountWarning != null || readerWarning != null || tokenWarning != null || bookWarning != null) {
                     buildString {
                         append(message)
+                        if (held > 0) append("。手表已保留每份原文，未合并或覆盖")
                         accountWarning?.let { append("；账号授权同步失败：$it") }
                         readerWarning?.let { append("；阅读器资源同步失败：$it") }
                         tokenWarning?.let { append("；词元用量同步失败：$it") }

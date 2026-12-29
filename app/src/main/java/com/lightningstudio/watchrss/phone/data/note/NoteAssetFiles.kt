@@ -16,7 +16,7 @@ import kotlinx.coroutines.flow.update
 /** B2 durably stages originals in a private directory. Readers can find
  * them only through a committed reference. Existing local files use their old path. */
 internal object NoteAssetFiles {
-    private const val TABLE = "note_asset_file_references"
+    const val TABLE = "note_asset_file_references"
     // A null slot preserves the digest-only path used by existing references.
     data class Reference(val revision: BookPackageFiles.Revision, val slot: String? = null)
     private val _publication = MutableStateFlow(0L)
@@ -70,6 +70,26 @@ internal object NoteAssetFiles {
 
     private fun exists(db: SupportSQLiteDatabase): Boolean =
         db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", arrayOf(TABLE)).use { it.moveToFirst() }
+
+    /** Fast sync must not certify a missing original as a complete inventory.
+     * The regular transfer still verifies the contents before use. */
+    fun originalsPresent(db: SupportSQLiteDatabase, files: File): Boolean {
+        if (!exists(db)) return true
+        db.query("SELECT * FROM $TABLE").use { rows ->
+            val hash = rows.getColumnIndexOrThrow("sha256")
+            val size = rows.getColumnIndexOrThrow("size")
+            val slot = rows.getColumnIndex("file_slot")
+            while (rows.moveToNext()) {
+                val file = try {
+                    candidate(files, rows.getString(hash), if (slot < 0) null else rows.getString(slot))
+                } catch (_: IllegalArgumentException) {
+                    return false
+                }
+                if (rows.getLong(size) <= 0 || !file.isFile || file.length() != rows.getLong(size)) return false
+            }
+        }
+        return true
+    }
 
     fun reference(db: SupportSQLiteDatabase?, key: String): BookPackageFiles.Revision? = selection(db, key)?.revision
 

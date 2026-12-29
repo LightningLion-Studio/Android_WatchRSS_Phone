@@ -4,6 +4,7 @@ import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
+import com.lightningstudio.watchrss.phone.data.note.NoteAssetFiles
 import com.lightningstudio.watchrss.phone.connection.bluetooth.ArticleSyncManifestEntry
 import com.lightningstudio.watchrss.phone.connection.bluetooth.BluetoothArticleIdentityProjection.Identity
 import com.lightningstudio.watchrss.phone.connection.bluetooth.LibrarySyncPayload
@@ -114,6 +115,12 @@ class BleDomainStore(
             trigger("phone_articles","books",listOf("deleted","deletedAt")+futureArticleFields,{a->"EXISTS(SELECT 1 FROM imported_book_chapters WHERE articleId=$a.articleId)"})
             for(table in listOf("reader_presets","reader_font_assets","reader_background_assets","reader_deletions"))trigger(table,"reader")
             for(table in listOf("notes","note_folders","note_assets"))trigger(table,"notes")
+            // Both optional tables are installed lazily. A changed SQLite schema
+            // re-enters initialize(), so existing databases need no new table.
+            for (table in listOf(NoteAssetFiles.TABLE, "syncv3_pending_body")) {
+                val columns = fields(table)
+                if (columns.isNotEmpty()) trigger(table, "notes", columns)
+            }
             trigger("llm_token_usage","usage")
             // Alias writes change the wire projection. Other app_meta/ACK/cache writes are technical.
             trigger("app_meta","library",guard={a->"$a.key LIKE 'rss_identity_alias:%'"})
@@ -173,7 +180,7 @@ class BleDomainStore(
         java.nio.file.Files.readAttributes(file.toPath(),java.nio.file.attribute.BasicFileAttributes::class.java).let { "${it.isDirectory}:${it.size()}:${it.lastModifiedTime()}:${it.fileKey()}" }
     internal val inventoryTraversalsByDomain=mutableMapOf<String,Int>()
     private fun external(domain:String,cache:MutableMap<String,FileInventory>?=null):String? {
-        val folders=when(domain){"library"->listOf("imported_text");"books"->listOf("imported_books");"reader"->listOf("reader_assets");"notes"->listOf("notes/assets");else->return ""}
+        val folders=when(domain){"library"->listOf("imported_text");"books"->listOf("imported_books");"reader"->listOf("reader_assets");"notes"->listOf("notes/assets","notes/.b2-originals");else->return ""}
         cache?.get(domain)?.let {return it.digest}
         inventoryTraversals++;inventoryTraversalsByDomain[domain]=(inventoryTraversalsByDomain[domain]?:0)+1
         val guards=linkedMapOf<File,String>()
@@ -282,6 +289,8 @@ class BleDomainStore(
                 "books"->{val packages=external(domain,inventories);val pending=unregisteredBookFiles();if(packages==null||pending==null)null else "$packages:$registration:$pending"}
                 "bookReading"->registration.toString()
                 "reader"->if(readerFilesPresent())external(domain,inventories) else null
+                "notes" -> if (NoteAssetFiles.originalsPresent(db, files) &&
+                    com.lightningstudio.watchrss.phone.syncv3.pendingSyncV3NoteIds(db).isEmpty()) external(domain, inventories) else null
                 else->external(domain,inventories)
             }
             if(witness!=null)put(domain,versionRoot(domain,hash("$epoch\n$witness").take(32),revision,projections.getValue(domain)))

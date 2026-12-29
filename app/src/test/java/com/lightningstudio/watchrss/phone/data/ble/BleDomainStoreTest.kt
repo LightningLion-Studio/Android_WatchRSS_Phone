@@ -5,6 +5,7 @@ import androidx.room.Room
 import androidx.room.withTransaction
 import com.lightningstudio.watchrss.phone.data.db.*
 import com.lightningstudio.watchrss.phone.data.book.*
+import com.lightningstudio.watchrss.phone.data.note.NoteAssetFiles
 import com.lightningstudio.watchrss.phone.data.repo.PhoneCompanionRepository
 import com.lightningstudio.watchrss.phone.connection.bluetooth.*
 import kotlinx.coroutines.runBlocking
@@ -67,6 +68,49 @@ class BleDomainStoreTest {
         assertTrue(manifest.bodyAvailable);assertEquals(m.bodyHash,manifest.bodyHash)
         assertEquals(full.contentHash,manifest.contentHash)
     }
+    @Test fun versionedNoteOriginalCannotBeSkippedAfterItsFileDisappears() {
+        val before = store.beginRootWindow("account")
+        val original = File(directory, "notes/.b2-originals/" + "a".repeat(64))
+        check(original.parentFile!!.mkdirs())
+        original.writeText("abc")
+        val complete = store.beginRootWindow("account")
+        assertNotNull(complete.initial["notes"])
+        assertNotEquals(before.initial["notes"], complete.initial["notes"])
+        assertEquals(before.initial - "notes", before.current("account"))
+        assertEquals(complete.initial, complete.current("account"))
+        check(original.delete())
+        assertEquals(complete.initial - "notes", complete.current("account"))
+        assertNotEquals(complete.initial["notes"], roots()["notes"])
+    }
+
+    @Test fun switchingExistingOriginalOrWaitingForBodyInvalidatesNotesOnly() {
+        val sql = db.openHelper.writableDatabase
+        NoteAssetFiles.initialize(sql)
+        val a = BookPackageFiles.Revision("a".repeat(64), 3)
+        val b = BookPackageFiles.Revision("b".repeat(64), 3)
+        val first = NoteAssetFiles.candidate(directory, a.sha256)
+        check(first.parentFile!!.mkdirs())
+        first.writeText("one")
+        val second = NoteAssetFiles.candidate(directory, b.sha256)
+        second.writeText("two")
+        db.runInTransaction { NoteAssetFiles.publish(sql, "original", a) }
+        val window = store.beginRootWindow("account")
+        assertNotNull(window.initial["notes"])
+        db.runInTransaction { NoteAssetFiles.publish(sql, "original", b) }
+        assertEquals(window.initial - "notes", window.current("account"))
+        assertNotEquals(window.initial["notes"], roots()["notes"])
+        check(second.delete())
+        assertFalse("notes" in roots())
+        second.writeText("two")
+        sql.execSQL("CREATE TABLE syncv3_pending_body(scope TEXT NOT NULL, noteId TEXT NOT NULL, contentSha256 TEXT NOT NULL, PRIMARY KEY(scope,noteId))")
+        val ready = store.beginRootWindow("account")
+        sql.execSQL("INSERT INTO syncv3_pending_body VALUES('fixture','pending','hash')")
+        assertFalse("notes" in ready.current("account"))
+        assertEquals(ready.initial - "notes", roots())
+        sql.execSQL("DELETE FROM syncv3_pending_body")
+        assertNotNull(roots()["notes"])
+    }
+
     @Test fun ordinaryUnsavedRssRefreshDoesNotDirtyLibrary()=runBlocking<Unit> {
         val before=roots();db.phoneArticleDao().upsert(article(saved=false));assertEquals(before,roots())
         db.phoneArticleDao().upsert(article(saved=false).copy(contentText="refreshed",contentHash="new",updatedAt=500));assertEquals(before,roots())

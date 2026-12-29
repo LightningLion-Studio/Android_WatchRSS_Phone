@@ -47,6 +47,7 @@ class BookSessionIsolationTest {
     private suspend fun runSession(invalid:Boolean,fatalLibrary:Boolean=false,onPull:()->Unit={},owner:()->String?={"owner"},
         transportOwner: String = "test", invalidManifest: Boolean = false, syncReading: Boolean = false,
         heldArticles: Any? = null, protectedCount: Any? = null, offerProtection: Boolean = true,
+        pendingCount: Any? = null, offerPending: Boolean = true,
         configure: (PhoneBluetoothSyncManager) -> Unit = {}):PhoneBluetoothSyncResult {
         books.manifests()
         if (protectedCount != null) {
@@ -73,11 +74,14 @@ class BookSessionIsolationTest {
                         "probe"->reply(action,phase).asLegacyPodJsProbe(readerResources = false).put("account",JSONObject().put("bound",true).put("userIdHash",CloudSnapshotCodec.sha256("owner".toByteArray())))
                             .put("supportsPersistentSession",true).put("persistentSessionAccepted",true).advertiseBleSyncV2()
                         "cursor"->LibrarySyncPayload.buildCursorResponse("watch",LibrarySyncCursor(0,0,0))
-                            .put("supportsArticleHolds", heldArticles != null || protectedCount != null)
-                            .put("supportsProtectedArticleHolds", protectedCount != null && offerProtection)
+                            .put("supportsArticleHolds", heldArticles != null || protectedCount != null || pendingCount != null)
+                            .put("supportsProtectedArticleHolds", (protectedCount != null || pendingCount != null) && offerProtection)
+                            .put("supportsPendingArticleHolds", pendingCount != null && offerPending)
                         "manifest"->if(fatalLibrary)reply(action,phase).put("success",false).put("fatalSession",true).put("errorCode","library_exchange_failed")
                             else LibrarySyncPayload.buildManifestRequestFromEntries("watch",emptyList(),emptyList()).put("success",true).apply {
                                 if (heldArticles != null) put("stats", JSONObject().put("heldArticleGroups",heldArticles))
+                                if (pendingCount != null) put("stats",(optJSONObject("stats") ?: JSONObject())
+                                    .put("heldPendingArticles",pendingCount))
                                 if (protectedCount != null) {
                                     val row = q.getJSONArray("articleManifest").getJSONObject(0)
                                     put("bodyRequests", JSONArray().put(JSONObject()
@@ -146,6 +150,30 @@ class BookSessionIsolationTest {
         assertFalse(frames.any { it.optString("action") == "syncSession" && it.optString("phase") == "complete" })
     }
 
+    @Test fun pendingBodyInWatchInventoryIsNotAConfirmedLibrary() = runBlocking<Unit> {
+        val result = runSession(false, pendingCount = 2) {
+            db.openHelper.writableDatabase.execSQL("UPDATE sync_peer_state SET updatedAt=1 WHERE peerDeviceId='watch'")
+        }
+        assertTrue(result.hasArticleHolds)
+        assertEquals(0,result.heldArticleGroups)
+        assertEquals(2, result.heldPendingArticles)
+        assertEquals(1L,db.syncPeerStateDao().get("watch")!!.updatedAt)
+        assertTrue(frames.any { it.optString("phase") == "manifest" && it.opt("supportsPendingArticleHolds") == true })
+        assertTrue(frames.any { it.optString("action") == "syncNotes" })
+        assertFalse(domains.receipts("scope","watch").containsKey("library"))
+        assertTrue(frames.any { it.optString("action") == "syncSession" && it.optString("phase") == "complete" })
+    }
+
+    @Test fun pendingCountRequiresASeparateCapability() = runBlocking<Unit> {
+        assertTrue(runCatching { runSession(false, pendingCount = 1, offerPending = false) }.isFailure)
+        assertFalse(domains.receipts("scope","watch").containsKey("library"))
+    }
+
+    @Test fun pendingCountCannotBeAString() = runBlocking<Unit> {
+        assertTrue(runCatching { runSession(false, pendingCount = "2") }.isFailure)
+        assertFalse(domains.receipts("scope","watch").containsKey("library"))
+    }
+
     @Test fun blockedBodyAtCommitDoesNotAdvanceTheCursorOrStopNotes() = runBlocking<Unit> {
         val result = runSession(false, protectedCount = 1) {
             db.openHelper.writableDatabase.execSQL("UPDATE sync_peer_state SET updatedAt=1 WHERE peerDeviceId='watch'")
@@ -182,6 +210,7 @@ class BookSessionIsolationTest {
         assertEquals(0, result.heldArticleGroups)
         assertFalse(frames.any { it.has("supportsArticleHolds") })
         assertFalse(frames.any { it.has("supportsProtectedArticleHolds") })
+        assertFalse(frames.any { it.has("supportsPendingArticleHolds") })
         val commit = frames.single { it.optString("action") == "syncDomains" && it.optString("phase") == "commit" }
         assertTrue(commit.getJSONArray("completedDomains").toString().contains("\"library\""))
     }

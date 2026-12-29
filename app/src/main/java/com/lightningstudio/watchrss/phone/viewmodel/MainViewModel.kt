@@ -1463,6 +1463,7 @@ class MainViewModel(
                     append("部分同步完成")
                     if (held > 0) append("，${held} 组文章网址重复")
                     if (result.heldProtectedArticles > 0) append("，${result.heldProtectedArticles} 篇文章与手表记录冲突")
+                    if (result.heldPendingArticles > 0) append("，${result.heldPendingArticles} 篇手表文章待核对")
                     if (bookWarning != null) append("，部分书籍待处理")
                 }
             } else if (

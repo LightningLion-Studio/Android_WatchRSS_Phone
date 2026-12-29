@@ -81,10 +81,20 @@ data class PhoneBluetoothSyncResult(
     val tokenUsageSyncWarning: String? = null,
     val bookSyncIssues: List<BookSyncIssue> = emptyList(),
     val heldArticleGroups: Int = 0,
-    val heldProtectedArticles: Int = 0
+    val heldProtectedArticles: Int = 0,
+    val heldPendingArticles: Int = 0
 ) {
-    val hasArticleHolds: Boolean get() = heldArticleGroups > 0 || heldProtectedArticles > 0
+    val hasArticleHolds: Boolean get() = heldArticleGroups > 0 || heldProtectedArticles > 0 || heldPendingArticles > 0
     val bookSyncWarning:String? get()=BookSyncWarningText.format(bookSyncIssues)
+}
+
+private fun heldCount(response: JSONObject, key: String, negotiated: Boolean, limit: Int = 32768): Int {
+    val count = response.optJSONObject("stats")?.opt(key) ?: return 0
+    require(negotiated && response.optInt("version") == LibrarySyncPayload.PROTOCOL_VERSION &&
+        (count is Int || count is Long) && (count as Number).toLong() in 1L..limit.toLong()) {
+        "手表返回的暂缓文章数无效"
+    }
+    return (count as Number).toInt()
 }
 
 internal data class PhoneBluetoothProbeTargets(
@@ -1409,14 +1419,10 @@ class PhoneBluetoothSyncManager(
         var allowArticleHolds = false
         var heldArticleGroups = 0
         var allowProtectedHolds = false
-        fun protectedCount(response: JSONObject): Int {
-            val count = response.optJSONObject("stats")?.opt("heldProtectedArticles") ?: return 0
-            require(allowProtectedHolds && response.optInt("version") == LibrarySyncPayload.PROTOCOL_VERSION &&
-                (count is Int || count is Long) && (count as Number).toLong() in 1L..sentArticles.size.toLong()) {
-                "手表返回的暂缓正文数无效"
-            }
-            return (count as Number).toInt()
-        }
+        var allowPendingHolds = false
+        var heldPendingArticles = 0
+        fun protectedCount(response: JSONObject) =
+            heldCount(response, "heldProtectedArticles", allowProtectedHolds, sentArticles.size)
         debugLog.appendEvent(
             event = "sync.library.start",
             sessionId = sessionId,
@@ -1481,6 +1487,7 @@ class PhoneBluetoothSyncManager(
                         cursorResponse?.opt("supportsArticleHolds") == true &&
                         cursorResponse.optInt("version") == LibrarySyncPayload.PROTOCOL_VERSION
                     allowProtectedHolds = allowArticleHolds && cursorResponse?.opt("supportsProtectedArticleHolds") == true
+                    allowPendingHolds = allowProtectedHolds && cursorResponse?.opt("supportsPendingArticleHolds") == true
                     canonicalIds=cursorResponse?.let { activeBinding.capabilities.withDeclarations(it).canonicalRssIds }?:activeBinding.capabilities.canonicalRssIds
                     identityProjection=repository.bluetoothIdentityProjection(canonicalIds)
                     val identityChanged=repository.bluetoothIdentityModeChanged(peerDeviceId,canonicalIds)
@@ -1566,6 +1573,7 @@ class PhoneBluetoothSyncManager(
                             put("libraryMode", mode.protocolValue)
                             if (allowArticleHolds) put("supportsArticleHolds", true)
                             if (allowProtectedHolds) put("supportsProtectedArticleHolds", true)
+                            if (allowPendingHolds) put("supportsPendingArticleHolds", true)
                         }
                     }
                 },
@@ -1574,14 +1582,8 @@ class PhoneBluetoothSyncManager(
                     if (splitLibrary && LibrarySyncPayload.parseChangeSequence(manifestResponse) !=
                         LibraryChangeSequence(0L, 0L, false, "binarySubset")) throw B2Exception("CAPABILITY_MISMATCH")
                     val remoteProtocolVersion = manifestResponse.optInt("version", 0)
-                    val held = manifestResponse.optJSONObject("stats")?.opt("heldArticleGroups")
-                    heldArticleGroups = if (held == null) 0 else {
-                        require(allowArticleHolds && remoteProtocolVersion == LibrarySyncPayload.PROTOCOL_VERSION &&
-                            (held is Int || held is Long) && (held as Number).toLong() in 1L..32768L) {
-                            "手表返回的暂缓文章分组数无效"
-                        }
-                        (held as Number).toInt()
-                    }
+                    heldArticleGroups = heldCount(manifestResponse, "heldArticleGroups", allowArticleHolds)
+                    heldPendingArticles = heldCount(manifestResponse, "heldPendingArticles", allowPendingHolds)
                     legacyCommit?.rejectIfAffected(activePeerDeviceId, remoteProtocolVersion, "libraryManifest", manifestResponse)
                     require(remoteProtocolVersion >= LibrarySyncPayload.MIN_SUPPORTED_WATCH_PROTOCOL_VERSION) {
                         "手表资料库同步协议为 v$remoteProtocolVersion，至少需要 v${LibrarySyncPayload.MIN_SUPPORTED_WATCH_PROTOCOL_VERSION}；请先升级手表端"
@@ -1841,11 +1843,12 @@ class PhoneBluetoothSyncManager(
             onLibraryManifest(exchange.manifestResponse)
             val window = syncWindow ?: error("同步窗口尚未准备")
             // Only a successful library response ACK may publish peer cursors/echo proof.
-            if (heldArticleGroups > 0 || heldProtectedArticles > 0) {
+            if (heldArticleGroups > 0 || heldProtectedArticles > 0 || heldPendingArticles > 0) {
                 // Neither an excluded manifest group nor a protected incoming body may be acknowledged.
                 debugLog.appendEvent("sync.library.isolated", sessionId, fields = mapOf(
-                    "count" to heldArticleGroups + heldProtectedArticles,
-                    "heldArticleGroups" to heldArticleGroups, "heldProtectedArticles" to heldProtectedArticles
+                    "count" to heldArticleGroups + heldProtectedArticles + heldPendingArticles,
+                    "heldArticleGroups" to heldArticleGroups, "heldProtectedArticles" to heldProtectedArticles,
+                    "heldPendingArticles" to heldPendingArticles
                 ))
             } else if (!splitLibrary) {
                 suspend fun publishCursors() {
@@ -1941,6 +1944,7 @@ class PhoneBluetoothSyncManager(
                 noteStats = noteStats,
                 heldArticleGroups = heldArticleGroups,
                 heldProtectedArticles = heldProtectedArticles,
+                heldPendingArticles = heldPendingArticles,
                 readerSyncWarning = readerSyncWarning
             )
         }.onFailure { throwable ->

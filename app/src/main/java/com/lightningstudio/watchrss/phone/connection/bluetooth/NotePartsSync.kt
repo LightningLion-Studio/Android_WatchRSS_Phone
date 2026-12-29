@@ -25,9 +25,22 @@ internal class NotePartsAccountFence(
         generation.check()
     }
 
-    fun admitCommit(validate: () -> Unit) = (generation ?: throw B2Exception("AUTH_REVOKED")).commitFence.admitCommit {
-        check()
-        validate()
+    // The app supplies a generation even with binary transfers switched off.
+    // Older standalone clients must at least keep the same authorized owner.
+    fun checkOrdinary() {
+        if (generation != null) return check()
+        if (currentGeneration() != null || currentOwner()?.takeIf { it.isNotBlank() } != owner ||
+            !canSyncAccount()) throw B2Exception("AUTH_REVOKED")
+    }
+
+    fun admitCommit(validate: () -> Unit) {
+        if (generation == null) {
+            checkOrdinary()
+            validate()
+        } else generation.commitFence.admitCommit {
+            check()
+            validate()
+        }
     }
 }
 

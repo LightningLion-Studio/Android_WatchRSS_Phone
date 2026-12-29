@@ -169,7 +169,7 @@ class NoteRepository(
     internal suspend fun applyRemoteWithChanges(remote: NoteEntity, remoteDeviceId: String, segmentedReads: Boolean, admit: () -> Unit = {}): NoteRemoteApplyResult {
         suspend fun commit(expected: NoteEntity?, value: NoteEntity?, conflict: NoteConflictEntity?, receipt: NoteRemoteReceiptEntity) =
             if (segmentedReads) dao.commitSyncedNote(remote.noteId,expected,value,conflict,receipt,admit)
-            else dao.commitRemoteNote(remote.noteId,expected,value,conflict,receipt)
+            else dao.commitRemoteNote(remote.noteId,expected,value,conflict,receipt,admit)
         val receipt = NoteRemoteReceiptEntity(noteRemoteSnapshotHash(remote, remoteDeviceId), remote.noteId)
         repeat(8) {
             val local = if (segmentedReads) dao.readSyncNote(remote.noteId) else dao.note(remote.noteId)

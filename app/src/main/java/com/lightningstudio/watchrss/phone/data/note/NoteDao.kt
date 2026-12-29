@@ -228,11 +228,13 @@ interface NoteDao {
 
     @androidx.room.Transaction
     suspend fun commitRemoteNote(noteId: String, expected: NoteEntity?, replacement: NoteEntity?,
-        conflict: NoteConflictEntity?, receipt: NoteRemoteReceiptEntity): NoteRemoteWrites? {
+        conflict: NoteConflictEntity?, receipt: NoteRemoteReceiptEntity, admit: () -> Unit = {}): NoteRemoteWrites? {
+        admit()
         if (expected != null && hasRemoteReceipt(receipt.snapshotHash)) return NoteRemoteWrites()
         val newConflict = conflict != null && conflictsFor(noteId).none { sameConflictContent(it, conflict) }
         if (!commitNote(noteId, expected, replacement, conflict)) return null
         insertRemoteReceipt(receipt)
+        admit()
         return NoteRemoteWrites(
             changedNotes = if (replacement != null && replacement != expected) 1 else 0,
             addedConflicts = if (newConflict) 1 else 0

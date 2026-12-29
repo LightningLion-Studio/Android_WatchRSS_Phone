@@ -16,6 +16,30 @@ import org.robolectric.annotation.SQLiteMode
 @Config(sdk=[35])
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 class NoteMergeFixTest {
+    @Test fun ordinaryRemoteUpdateRevokedAtCommitRollsBackRowAndReceipt() = runBlocking<Unit> {
+        val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext<Context>(),
+            PhoneCompanionDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            val dao = db.noteDao()
+            val repo = NoteRepository(dao, "phone")
+            val local = repo.save("note", "title", "before")
+            val remote = local.copy(markdown = "after", contentHash = MarkdownNoteCodec.sha256("after"),
+                baseMarkdown = local.markdown, baseContentHash = local.contentHash, modifiedBy = "watch")
+            var admissions = 0
+            val rejected = runCatching {
+                repo.applyRemoteWithChanges(remote, "watch", false) {
+                    check(++admissions == 1) { "revoked" }
+                }
+            }
+            assertEquals("revoked", rejected.exceptionOrNull()?.message)
+            assertEquals(2, admissions)
+            assertEquals(local, dao.note(local.noteId))
+            assertEquals(1, repo.applyRemoteWithChanges(remote, "watch").changedNotes)
+            assertEquals(remote.markdown, dao.note(local.noteId)?.markdown)
+            assertEquals(0, repo.applyRemoteWithChanges(remote, "watch").changedNotes)
+        } finally { db.close() }
+    }
+
     @Test fun readBasisGuardRetriesAgainstAnActualRoomCommit() = runBlocking {
         val db=Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext<Context>(),PhoneCompanionDatabase::class.java).allowMainThreadQueries().build()
         try {
@@ -23,9 +47,9 @@ class NoteMergeFixTest {
             val a=repo.save("n","T","a")
             var injected=false
             val guarded=object:NoteDao by dao {
-                override suspend fun commitRemoteNote(noteId:String,expected:NoteEntity?,replacement:NoteEntity?,conflict:NoteConflictEntity?,receipt:NoteRemoteReceiptEntity):NoteRemoteWrites? {
+                override suspend fun commitRemoteNote(noteId:String,expected:NoteEntity?,replacement:NoteEntity?,conflict:NoteConflictEntity?,receipt:NoteRemoteReceiptEntity,admit:()->Unit):NoteRemoteWrites? {
                     if(!injected){injected=true;repo.save("n","T","unsent local")}
-                    return dao.commitRemoteNote(noteId,expected,replacement,conflict,receipt)
+                    return dao.commitRemoteNote(noteId,expected,replacement,conflict,receipt,admit)
                 }
             }
             val remote=a.copy(markdown="remote",contentHash=MarkdownNoteCodec.sha256("remote"),updatedAt=200,modifiedBy="peer")

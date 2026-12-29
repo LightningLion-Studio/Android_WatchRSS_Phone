@@ -1,8 +1,11 @@
 package com.lightningstudio.watchrss.phone.connection.bluetooth
 
 import androidx.room.Room
+import com.lightningstudio.watchrss.phone.account.B2AccountFence
 import com.lightningstudio.watchrss.phone.data.db.*
 import com.lightningstudio.watchrss.phone.data.log.BluetoothDebugLog
+import com.lightningstudio.watchrss.phone.data.note.MarkdownNoteCodec
+import com.lightningstudio.watchrss.phone.data.note.NoteEntity
 import com.lightningstudio.watchrss.phone.data.note.NoteRepository
 import com.lightningstudio.watchrss.phone.data.reader.ReaderPresetRepository
 import com.lightningstudio.watchrss.phone.data.repo.PhoneCompanionRepository
@@ -37,6 +40,7 @@ class ReconnectMainSessionTest {
         buildAccountSyncRequest = { _, _, _ -> JSONObject().put("action", "syncAccount") })
     init { manager.reconnectDelay = {} }
     private val requests = mutableListOf<String>()
+    private var replyNotes: () -> List<NoteEntity> = { emptyList() }
     private val completeEntered = CountDownLatch(1)
     private var closed = 0
 
@@ -102,7 +106,7 @@ class ReconnectMainSessionTest {
                         else -> error("unexpected $phase")
                     }
                     "syncAccount" -> ok(action, phase)
-                    "syncNotes" -> NoteSyncPayload.manifest("watch", emptyList()).put("success", true)
+                    "syncNotes" -> NoteSyncPayload.manifest("watch", replyNotes()).put("success", true)
                     "syncLlmTokenUsage" -> ok(action, phase).put("records", JSONArray())
                     "syncSession" -> BluetoothSyncProtocol.buildSessionControlResponse(14, phase)
                     else -> error("unexpected $action")
@@ -113,6 +117,33 @@ class ReconnectMainSessionTest {
         }
         return PhoneSyncSession(client, device, "phone", PhoneSyncSession.Transport(input, output, "rfcomm", false,
             closeTransport = { closed++; releaseRead.countDown() }), true, false, false)
+    }
+
+    @Test fun ordinaryNoteReplyAfterLogoutCannotCommit() = checkStaleNoteReply(null)
+    @Test fun ordinaryNoteReplyAfterSwitchCannotCommit() = checkStaleNoteReply("other")
+    @Test fun ordinaryNoteReplyAfterReloginCannotCommit() = checkStaleNoteReply("owner")
+
+    private fun checkStaleNoteReply(newOwner: String?) = runBlocking<Unit> {
+        var generation = B2AccountFence()
+        manager.b2AccountFence = { generation }
+        manager.reconnectSession = { _, _ -> throw IOException("unavailable") }
+        val note = NoteEntity("from-watch", null, "title", "test", "test",
+            MarkdownNoteCodec.sha256("test"), MarkdownNoteCodec.sha256(""), "", false, 1, 2, "watch")
+        replyNotes = {
+            generation.revoke()
+            owner = newOwner
+            generation = B2AccountFence()
+            listOf(note)
+        }
+        val old = runCatching { manager.syncAll(device, forceFull = true, reusableSession = session()) }
+        assertTrue(requests.contains("syncNotes:"))
+        assertNull("a stale reply was written", db.noteDao().note(note.noteId))
+        assertTrue(old.isFailure)
+        assertFalse(requests.contains("syncSession:complete"))
+        owner = "owner"
+        replyNotes = { listOf(note) }
+        manager.syncAll(device, forceFull = true, reusableSession = session())
+        assertEquals(note.markdown, db.noteDao().note(note.noteId)?.markdown)
     }
 
     @Test fun fullTransferCannotClaimCompletionAfterFinalAckWriteFailed() = runBlocking<Unit> {

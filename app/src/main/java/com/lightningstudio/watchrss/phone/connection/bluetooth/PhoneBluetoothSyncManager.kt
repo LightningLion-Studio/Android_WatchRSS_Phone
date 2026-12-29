@@ -1931,20 +1931,26 @@ class PhoneBluetoothSyncManager(
         val sessionId="$parentSessionId-notes"
         val legacyCommit = captureLegacyCommit(enclosing)
         val useParts = capabilities.noteParts && enclosing.isPersistent
-        val noteAccount = if (useParts) enclosing.notePartsAccount ?: throw B2Exception("AUTH_REVOKED") else null
+        val noteAccount = enclosing.notePartsAccount ?: run {
+            // A generation-aware connection must use the owner captured at discovery.
+            // Direct legacy sessions without a generation bind at their first note frame.
+            if (useParts || b2AccountFence() != null) throw B2Exception("AUTH_REVOKED")
+            captureNotePartsAccount().also { enclosing.notePartsAccount = it }
+        }
         val noteTransport = enclosing.transport
-        fun checkNoteParts() {
-            if (noteAccount != null) {
+        fun checkNoteTransfer() {
+            if (useParts) {
                 noteAccount.check()
                 if (noteTransport == null || enclosing.transport !== noteTransport) throw B2Exception("AUTH_REVOKED")
-            }
+            } else noteAccount.checkOrdinary()
         }
+        checkNoteTransfer()
         var remoteAssets=emptyMap<String,NoteAssetInventoryEntry>()
         var received = 0
         var conflicts = 0
         var applied = 0
         suspend fun acceptNotes(response: JSONObject) {
-            checkNoteParts()
+            checkNoteTransfer()
             requireSuccess(response)
             require(response.optString("action") == NoteSyncPayload.ACTION_SYNC_NOTES) { "手表不支持备忘录同步，请升级手表端" }
             if (capabilities.noteManifest) require(response.optString("phase") == "delta") { "手表笔记差量响应无效" }
@@ -1953,7 +1959,7 @@ class PhoneBluetoothSyncManager(
             }
             val remoteDevice = response.optString("deviceId").ifBlank { "watch" }
             fun captureProjection() {
-                checkNoteParts()
+                checkNoteTransfer()
                 val cursor = "notes:$sessionId" + response.optString("objectHash").takeIf { it.isNotEmpty() }?.let { ":$it" }.orEmpty()
                 recordLegacyProjection?.invoke(remoteDevice, legacyVersion, cursor, response)
             }
@@ -1963,9 +1969,9 @@ class PhoneBluetoothSyncManager(
             legacyCommit?.rejectIfAffected(remoteDevice, legacyVersion, "notes", response)
             suspend fun applyNotes() {
                 for (note in incoming) {
-                    checkNoteParts()
+                    checkNoteTransfer()
                     val changes = noteRepository.applyRemoteWithChanges(note, remoteDevice, useParts) {
-                        noteAccount?.admitCommit(::checkNoteParts)
+                        noteAccount.admitCommit(::checkNoteTransfer)
                     }
                     if (changes.mergeResult is MarkdownMergeResult.Conflict) conflicts++
                     applied += changes.changedNotes + changes.addedConflicts
@@ -1980,14 +1986,14 @@ class PhoneBluetoothSyncManager(
             com.lightningstudio.watchrss.phone.syncv3.pendingSyncV3NoteIds(it.openHelper.readableDatabase)
         }.orEmpty()
         if (useParts) {
-            checkNoteParts()
+            checkNoteTransfer()
             val peer = enclosing.device.remoteDeviceId
             require(peer.isNotBlank()) { "手表身份缺失" }
             val scope = com.lightningstudio.watchrss.phone.cloud.CloudSnapshotCodec.sha256(
-                com.lightningstudio.watchrss.phone.cloud.CloudProtocolV2.lp(requireNotNull(noteAccount?.owner), peer)
+                com.lightningstudio.watchrss.phone.cloud.CloudProtocolV2.lp(requireNotNull(noteAccount.owner), peer)
             )
             val parts = NotePartsSync(deviceId, peer, File(appContext.filesDir, "$BLE_PRIVATE_STAGING_DIRECTORY/notes/$scope"),
-                ::checkNoteParts, pendingNoteIds = pendingSyncV3Notes) { request ->
+                ::checkNoteTransfer, pendingNoteIds = pendingSyncV3Notes) { request ->
                 val phase = request.getString("phase")
                 val timeout = if (phase == "noteInfo" || phase == "noteApply") READER_EXCHANGE_TIMEOUT_MS else QUICK_EXCHANGE_TIMEOUT_MS
                 exchange(request, timeoutMs = timeout, sessionId = "$sessionId-$phase", deviceAddress = deviceAddress,
@@ -1997,17 +2003,19 @@ class PhoneBluetoothSyncManager(
                 noteRepository.syncNoteMetadata().filterNot { it.noteId in pendingSyncV3Notes }, noteRepository::syncNote
             ) else emptyList()
             val (sent, appliedOnWatch) = parts.sync(noteRepository::syncNoteMetadata, noteRepository::syncNote, ::acceptNotes)
-            checkNoteParts()
+            checkNoteTransfer()
             onLocalApplied(applied)
-            if (syncAssets) syncNoteAssets(localAssets, emptyMap(), deviceAddress, sessionId, enclosing, ::checkNoteParts)
+            if (syncAssets) syncNoteAssets(localAssets, emptyMap(), deviceAddress, sessionId, enclosing, ::checkNoteTransfer)
             parts.complete()
             return@withContext NoteSyncStats(sent, received, appliedOnWatch, conflicts, applied)
         }
         val localNotes = NoteSyncPayload.excludePendingNotes(noteRepository.allNotes(), pendingSyncV3Notes)
         val localAssets = if (syncAssets) noteAssetInventory(localNotes) else emptyList()
         val changed=if(capabilities.noteManifest) {
+            checkNoteTransfer()
             val inventory=exchange(NoteSyncPayload.inventory(deviceId,localNotes,localAssets.takeIf { capabilities.noteAssets && syncAssets }),
                 sessionId="$sessionId-manifest",deviceAddress=deviceAddress,syncSession=syncSession).response
+            checkNoteTransfer()
             requireSuccess(inventory)
             require(inventory.optString("action")==NoteSyncPayload.ACTION_SYNC_NOTES && inventory.optString("phase")=="manifest") { "手表笔记清单响应无效" }
             if(capabilities.noteAssets)remoteAssets=NoteAssetInventoryEntry.read(inventory.optJSONArray("assetManifest"))
@@ -2015,6 +2023,7 @@ class PhoneBluetoothSyncManager(
         } else localNotes
         val request=if(capabilities.noteManifest)NoteSyncPayload.delta(deviceId,localNotes,changed)
             else NoteSyncPayload.manifest(deviceId,localNotes).apply { if(capabilities.noteAssets && syncAssets)put("assetManifest",org.json.JSONArray().apply { localAssets.forEach { put(it.json()) } }) }
+        checkNoteTransfer()
         val response = if (legacyCommit == null) {
             exchange(request, sessionId = sessionId, deviceAddress = deviceAddress, syncSession = syncSession)
                 .response.also { acceptNotes(it) }
@@ -2022,7 +2031,9 @@ class PhoneBluetoothSyncManager(
             enclosing.exchangeApplied(request, sessionId, ::acceptNotes).response
         }
         onLocalApplied(applied)
-        if (syncAssets) syncNoteAssets(localAssets,remoteAssets,deviceAddress,sessionId,syncSession)
+        checkNoteTransfer()
+        if (syncAssets) syncNoteAssets(localAssets,remoteAssets,deviceAddress,sessionId,syncSession,::checkNoteTransfer)
+        checkNoteTransfer()
         NoteSyncStats(changed.size,received,response.optInt("applied"),conflicts,applied).also { stats ->
             debugLog.appendEvent("sync.notes.complete",sessionId,fields=mapOf("sent" to stats.sent,"received" to stats.received,
                 "appliedOnWatch" to stats.appliedOnWatch,"appliedOnPhone" to applied,"assetChunksSkipped" to localAssets.count { remoteAssets[it.storageKey]==it }))

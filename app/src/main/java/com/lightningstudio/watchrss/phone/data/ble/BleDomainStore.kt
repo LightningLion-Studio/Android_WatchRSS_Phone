@@ -5,6 +5,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
 import com.lightningstudio.watchrss.phone.connection.bluetooth.ArticleSyncManifestEntry
+import com.lightningstudio.watchrss.phone.connection.bluetooth.BluetoothArticleIdentityProjection.Identity
 import com.lightningstudio.watchrss.phone.connection.bluetooth.LibrarySyncPayload
 import org.json.JSONArray
 import org.json.JSONObject
@@ -15,8 +16,8 @@ import java.util.UUID
 /** Technical tables, deliberately independent of cloud cursors. Business triggers share the writer's transaction. */
 class BleDomainStore(
     private val database:PhoneCompanionDatabase, private val files:File,
-    // v5 pins gzip headers and validates legacy wire witnesses across cloud restoration.
-    private val encoderVersions:Map<String,Int> = DOMAINS.associateWith { if (it == "library") 7 else 1 },
+    // v8 rebuilds v7 manifests once with normalized v14 metadata, including warm metadata-only rows.
+    private val encoderVersions:Map<String,Int> = DOMAINS.associateWith { if (it == "library") 8 else 1 },
     private val now:()->Long = System::currentTimeMillis,
     private val nativeProtocolVersion:Int = LibrarySyncPayload.PROTOCOL_VERSION
 ) {
@@ -360,7 +361,7 @@ class BleDomainStore(
         }
         return LibrarySyncPayload.parseArticleManifest(json)
     }
-    internal data class Identities(val rows:List<PhoneArticleEntity>,val legacy:Map<String,String>)
+    internal data class Identities(val rows:List<Identity>,val legacy:Map<String,String>)
     internal fun identities():Identities {
         initialize()
         // Hash identity only when its URL changed. The index and hash survive process death.
@@ -374,7 +375,7 @@ class BleDomainStore(
         val legacy=linkedMapOf<String,String>()
         val rows=db.query("SELECT articleId,url,rssSourceUrl,legacyId FROM ble_fast_identity").use{c->buildList{while(c.moveToNext()) {
             val id=c.getString(0);legacy[id]=c.getString(3)
-            add(PhoneArticleEntity(id,"",c.getString(1),"","","",null,"",null,"",0,0,false,0,0,if(c.isNull(2))null else c.getString(2),null,false,0,0,false,0,0,false,0))
+            add(Identity(id, c.getString(1), if (c.isNull(2)) null else c.getString(2)))
         }}}
         return Identities(rows,legacy)
     }

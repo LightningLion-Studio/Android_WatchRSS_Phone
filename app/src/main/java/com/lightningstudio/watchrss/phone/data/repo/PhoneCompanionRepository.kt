@@ -8,6 +8,8 @@ import com.lightningstudio.watchrss.phone.connection.bluetooth.B2FileHashes
 import com.lightningstudio.watchrss.phone.connection.bluetooth.binaryFileHashes
 import com.lightningstudio.watchrss.phone.connection.bluetooth.b2.B2Exception
 import com.lightningstudio.watchrss.phone.connection.bluetooth.ArticleSyncBody
+import com.lightningstudio.watchrss.phone.connection.bluetooth.BluetoothArticleIdentityProjection
+import com.lightningstudio.watchrss.phone.connection.bluetooth.bluetoothMetadataHash
 import com.lightningstudio.watchrss.phone.connection.bluetooth.ArticleBodyMetadata
 import com.lightningstudio.watchrss.phone.connection.bluetooth.ArticleBodyRequest
 import com.lightningstudio.watchrss.phone.connection.bluetooth.ArticleSyncManifestEntry
@@ -1128,10 +1130,11 @@ class PhoneCompanionRepository(
         appMetaDao.getString("ble_identity_mode:"+WebArticleImporter.sha256(peer)) != canonical.toString()
 
     private val bleIdentityMigrationKey="ble_rss_identity_dedup_v2"
-    internal suspend fun bluetoothIdentityProjection(canonical:Boolean, readOnly:Boolean=false):com.lightningstudio.watchrss.phone.connection.bluetooth.BluetoothArticleIdentityProjection {
+    internal suspend fun bluetoothIdentityProjection(canonical:Boolean, readOnly:Boolean=false):BluetoothArticleIdentityProjection {
         val aliases=legacyRssArticleIds().flatMap { (id,old)->old.map { it to id } }.toMap()
         val indexed=if(canonical && !readOnly)bleDomains?.identities() else null
-        return com.lightningstudio.watchrss.phone.connection.bluetooth.BluetoothArticleIdentityProjection(indexed?.rows?:articleDao.getAllMetadataForSync(),aliases,canonical,indexed?.legacy.orEmpty())
+        return if (indexed != null) BluetoothArticleIdentityProjection.indexed(indexed.rows, aliases, indexed.legacy)
+        else BluetoothArticleIdentityProjection(articleDao.getAllMetadataForSync(), aliases, canonical)
     }
 
     /** Retire only a provable URL-hash alias. Distinct real guid IDs sharing a URL stay distinct. */
@@ -1451,9 +1454,9 @@ class PhoneCompanionRepository(
                 if(previous!=null && previous.bodyAvailable && previous.contentHash==it.contentHash) {
                     val hash=ArticleSyncBody.metadataHashFor(it)
                     articleDao.updateSyncMetadata(it.copy(syncBodyHash=previous.bodyHash,syncBodyByteCount=previous.bodyByteCount,syncChunkSize=previous.chunkSize,syncChunkHashesJson=previous.chunkHashes.toJsonString(),syncMetadataHash=hash))
-                    previous.copy(sourceDeviceId=it.sourceDeviceId,contentHash=it.contentHash,updatedAt=it.updatedAt,
+                    previous.copy(sourceDeviceId=it.sourceDeviceId.trim(),contentHash=it.contentHash,updatedAt=it.updatedAt,
                         independentChangedAt=it.independentChangedAt,favoriteChangedAt=it.favoriteChangedAt,watchLaterChangedAt=it.watchLaterChangedAt,
-                        deletedAt=it.deletedAt,deleted=it.deleted,metadataHash=hash,bodySyncMode=it.bodySyncModeForSync(),
+                        deletedAt=it.deletedAt,deleted=it.deleted,metadataHash=it.bluetoothMetadataHash(hash),bodySyncMode=it.bodySyncModeForSync(),
                         readingProgress=it.readingProgress,readingPositionBytes=it.readingPositionBytes,readingPositionContentHash=it.readingPositionContentHash,readingPositionChangedAt=it.readingPositionChangedAt,isRead=it.isRead)
                 } else it.syncManifestEntryForExport()
             }
@@ -3182,7 +3185,7 @@ class PhoneCompanionRepository(
         val metadata = ArticleSyncBody.cachedMetadataFor(this)
         return ArticleSyncManifestEntry(
             articleId = articleId,
-            sourceDeviceId = sourceDeviceId,
+            sourceDeviceId = sourceDeviceId.trim(),
             contentHash = contentHash,
             updatedAt = updatedAt,
             independentChangedAt = independentChangedAt,
@@ -3194,9 +3197,7 @@ class PhoneCompanionRepository(
             bodyByteCount = metadata?.bodyByteCount ?: syncBodyByteCount,
             chunkSize = metadata?.chunkSize ?: syncChunkSize,
             chunkHashes = metadata?.chunkHashes ?: syncChunkHashesJson.toStringList(),
-            metadataHash = metadata?.metadataHash ?: syncMetadataHash.ifBlank {
-                ArticleSyncBody.metadataHashFor(this)
-            },
+            metadataHash = bluetoothMetadataHash(metadata?.metadataHash ?: syncMetadataHash),
             bodyAvailable = bodyAvailable,
             bodySyncMode = bodySyncModeForSync(),
             readingProgress = readingProgress,

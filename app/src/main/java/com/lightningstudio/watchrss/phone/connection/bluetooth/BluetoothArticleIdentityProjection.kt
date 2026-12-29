@@ -4,14 +4,49 @@ import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
 import com.lightningstudio.watchrss.phone.data.importer.WebArticleImporter
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
 
-/** One immutable identity projection per negotiated library exchange. Never changes content identity. */
-internal class BluetoothArticleIdentityProjection(
-    private val rows:List<PhoneArticleEntity>,aliases:Map<String,String>,private val canonical:Boolean,legacyIds:Map<String,String> = emptyMap()
+/** Normalize only the wire copy. Frozen v14 receivers trim these fields before checking the digest. */
+private fun PhoneArticleEntity.wireCopy(id: String): PhoneArticleEntity {
+    val link = url.trim()
+    return copy(
+        articleId = id, url = link, sourceDeviceId = sourceDeviceId.trim(),
+        title = title.trim().ifBlank { link }, siteName = siteName.trim(), excerpt = excerpt.trim(),
+        imageUrl = imageUrl?.trim()?.ifBlank { null }, rssSourceUrl = rssSourceUrl?.trim()?.ifBlank { null },
+        rssSourceTitle = rssSourceTitle?.trim()?.ifBlank { null }
+    )
+}
+
+/** A local cache receipt still describes the stored row. Only the outbound manifest is normalized. */
+internal fun PhoneArticleEntity.bluetoothMetadataHash(storedHash: String): String {
+    val wire = wireCopy(articleId)
+    return if (wire == this && storedHash.isNotBlank()) storedHash else ArticleSyncBody.metadataHashFor(wire)
+}
+
+/** Identity-only rows never supply article metadata. Full rows also support rewriting legacy URL IDs. */
+internal class BluetoothArticleIdentityProjection private constructor(
+    private val byId: MutableMap<String, Identity>,
+    aliases: Map<String, String>,
+    private val canonical: Boolean,
+    legacyIds: Map<String, String>
 ) {
+    internal data class Identity(
+        val articleId: String, val url: String, val rssSourceUrl: String?,
+        val metadata: PhoneArticleEntity? = null
+    )
+
+    constructor(rows: List<PhoneArticleEntity>, aliases: Map<String, String>, canonical: Boolean) : this(
+        rows.associateTo(linkedMapOf()) { it.articleId to Identity(it.articleId, it.url, it.rssSourceUrl, it) },
+        aliases, canonical, emptyMap()
+    )
+
+    companion object {
+        fun indexed(rows: List<Identity>, aliases: Map<String, String>, legacyIds: Map<String, String>) =
+            BluetoothArticleIdentityProjection(rows.associateByTo(linkedMapOf()) { it.articleId },
+                aliases, true, legacyIds)
+    }
+
     private val legacy=legacyIds.toMutableMap()
-    private fun legacyId(row:PhoneArticleEntity)=legacy[row.articleId]?:WebArticleImporter.stableArticleId(row.url)
+    private fun legacyId(row:Identity)=legacy[row.articleId]?:WebArticleImporter.stableArticleId(row.url)
     private val aliases=aliases.toMutableMap()
-    private val byId=rows.associateBy { it.articleId }.toMutableMap()
     private val publicRows get()=byId.values.filter { !it.rssSourceUrl.isNullOrBlank() && !ImportedContentIds.isImportedContentUrl(it.rssSourceUrl) &&
         !ImportedContentIds.isImportedContentUrl(it.url) }
     private var publicIds=publicRows.mapTo(hashSetOf()){it.articleId}
@@ -22,7 +57,9 @@ internal class BluetoothArticleIdentityProjection(
         if(migrations.isEmpty())return
         for((old,id) in migrations) {
             legacy.remove(old)?.let{legacy[id]=it}
-            byId.remove(old)?.let {row->if(id !in byId)byId[id]=row.copy(articleId=id)}
+            byId.remove(old)?.let { row ->
+                if (id !in byId) byId[id] = row.copy(articleId = id, metadata = row.metadata?.copy(articleId = id))
+            }
             aliases[old]=id
         }
         publicIds=publicRows.mapTo(hashSetOf()){it.articleId}
@@ -35,19 +72,7 @@ internal class BluetoothArticleIdentityProjection(
         return if(!canonical && unambiguousLegacy[legacyId(row)]==row.articleId) legacyId(row)else row.articleId
     }
     fun outgoing(article:PhoneArticleEntity):PhoneArticleEntity {
-        val id=wire(article.articleId)
-        // Both v14 receivers normalize metadata before validating the frozen manifest
-        // (Compose 1.3.3-5 LibrarySyncPayload.parseArticles / ArticleReceiveCheckpoint).
-        // Project the same values into BOTH manifest and body frames. Keep the stored
-        // article, body bytes and content identity unchanged, including book chapters
-        // sent as articles when supportsBookSyncV1 is absent.
-        val url=article.url.trim()
-        val projected=article.copy(articleId=id, url=url,
-            sourceDeviceId=article.sourceDeviceId.ifBlank { "" },
-            title=article.title.trim().ifBlank { url }, siteName=article.siteName.trim(),
-            excerpt=article.excerpt.trim(), imageUrl=article.imageUrl?.trim()?.ifBlank { null },
-            rssSourceUrl=article.rssSourceUrl?.trim()?.ifBlank { null },
-            rssSourceTitle=article.rssSourceTitle?.trim()?.ifBlank { null })
+        val projected = article.wireCopy(wire(article.articleId))
         if(projected==article)return article
         return projected.copy(syncMetadataHash=ArticleSyncBody.metadataHashFor(projected))
     }
@@ -55,7 +80,7 @@ internal class BluetoothArticleIdentityProjection(
         val id=local(article.articleId)
         return if(id==article.articleId)article else article.copy(articleId=id,syncMetadataHash="")
     }
-    private fun legacyIds(row:PhoneArticleEntity?,id:String):List<String> =
+    private fun legacyIds(row:Identity?,id:String):List<String> =
         if(canonical && row?.articleId in publicIds) ((aliasesById[row?.articleId].orEmpty())+listOfNotNull(row?.let { legacyId(it).takeIf { old -> unambiguousLegacy[old]==it.articleId } })).filter { it!=id }.distinct() else emptyList()
 
     /** Used before batching, so alias bytes count toward the frame limit. */
@@ -64,9 +89,15 @@ internal class BluetoothArticleIdentityProjection(
     }.filterValues { it.isNotEmpty() }
 
     fun manifest(entry:ArticleSyncManifestEntry):ArticleSyncManifestEntry {
-        val id=wire(entry.articleId);val row=byId[local(entry.articleId)]
-        return entry.copy(articleId=id,metadataHash=if(row!=null)ArticleSyncBody.metadataHashFor(outgoing(row))else entry.metadataHash,
-            legacyArticleIds=legacyIds(row,id))
+        val id = wire(entry.articleId)
+        val row = byId[local(entry.articleId)]
+        val metadata = row?.metadata?.wireCopy(id)
+        return entry.copy(
+            articleId = id,
+            sourceDeviceId = metadata?.sourceDeviceId ?: entry.sourceDeviceId,
+            metadataHash = metadata?.let(ArticleSyncBody::metadataHashFor) ?: entry.metadataHash,
+            legacyArticleIds = legacyIds(row, id)
+        )
     }
     fun localManifest(entry:ArticleSyncManifestEntry)=entry.copy(articleId=local(entry.articleId))
     fun request(request:ArticleBodyRequest)=request.copy(articleId=wire(request.articleId))

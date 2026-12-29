@@ -3,7 +3,9 @@ package com.lightningstudio.watchrss.phone.data.ble
 import androidx.room.Room
 import com.lightningstudio.watchrss.phone.connection.bluetooth.ArticleBodyRequest
 import com.lightningstudio.watchrss.phone.connection.bluetooth.ArticleSyncBody
+import com.lightningstudio.watchrss.phone.connection.bluetooth.BluetoothArticleIdentityProjection
 import com.lightningstudio.watchrss.phone.connection.bluetooth.LibrarySyncPayload
+import com.lightningstudio.watchrss.phone.data.importer.WebArticleImporter
 import com.lightningstudio.watchrss.phone.data.book.BookCaptureMetaEntity
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
 import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
@@ -124,6 +126,43 @@ class BleArticleWireTest {
         db.phoneArticleDao().upsert(row)
         val legacy = roundTrip(repository(), row, canonical = false)
         assertNotEquals(ArticleSyncBody.metadataHashFor(row), legacy)
+    }
+
+    @Test fun independentWebIdIsNotAnAliasForAnUnsavedFeedRow() = runBlocking<Unit> {
+        val web = article.copy(articleId = WebArticleImporter.stableArticleId(article.url))
+        val feed = article.copy(rssSourceUrl = "https://fixture.invalid/feed", independentSaved = false,
+            independentChangedAt = 0, title = "另一篇")
+        db.phoneArticleDao().upsert(web)
+        db.phoneArticleDao().upsert(feed)
+        val repo = repository()
+        assertEquals(0, repo.repairBluetoothRssDuplicates())
+        roundTrip(repo, web)
+        val saved = feed.copy(favoriteSaved = true, favoriteChangedAt = now + 1)
+        db.phoneArticleDao().upsert(saved)
+        for (canonical in listOf(true, false)) {
+            val projection = repo.bluetoothIdentityProjection(canonical)
+            val entries = repo.prepareLibrarySyncWindow("watch", 0, true).fullArticleManifest.map(projection::manifest)
+            assertEquals(setOf(web.articleId, feed.articleId), entries.map { it.articleId }.toSet())
+            assertTrue(entries.all { it.legacyArticleIds.isEmpty() })
+            assertTrue(projection.outgoingAliases(listOf(web, saved)).isEmpty())
+            for (row in listOf(web, saved)) {
+                assertEquals(row.articleId, projection.local(row.articleId))
+                assertEquals(ArticleSyncBody.metadataHashFor(row),
+                    entries.single { it.articleId == row.articleId }.metadataHash)
+            }
+        }
+    }
+
+    @Test fun reintroducedLocalIdTakesPrecedenceOverStaleAlias() {
+        val web = article.copy(articleId = WebArticleImporter.stableArticleId(article.url))
+        val feed = article.copy(rssSourceUrl = "https://fixture.invalid/feed")
+        val projection = BluetoothArticleIdentityProjection(listOf(web, feed),
+            mapOf(web.articleId to feed.articleId), canonical = true)
+        assertEquals(web.articleId, projection.local(web.articleId))
+        assertTrue(projection.outgoingAliases(listOf(feed)).isEmpty())
+        projection.acceptAliases(mapOf(web.articleId to feed.articleId))
+        assertEquals(feed.articleId, projection.local(web.articleId))
+        assertEquals(listOf(web.articleId), projection.outgoingAliases(listOf(feed))[feed.articleId])
     }
 
     @Test fun versionSevenReceiptCannotSkipFirstCorrectedTransfer() = runBlocking<Unit> {

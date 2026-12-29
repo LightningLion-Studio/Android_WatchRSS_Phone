@@ -51,12 +51,19 @@ internal class BluetoothArticleIdentityProjection private constructor(
         !ImportedContentIds.isImportedContentUrl(it.url) }
     private var publicIds=publicRows.mapTo(hashSetOf()){it.articleId}
     private var aliasesById=aliases.entries.groupBy({it.value},{it.key})
-    private var unambiguousLegacy=publicRows.groupBy { legacyId(it) }
-        .filterValues { it.size==1 }.mapValues { it.value.single().articleId }
+    // The URL hash may be a real independently saved article. It is only an alias
+    // when unoccupied, including after a previously migrated ID is used again.
+    private fun uniqueAliases() = publicRows.groupBy(::legacyId)
+        .filter { (old, rows) ->
+            val target = aliases[old]?.takeIf { it in byId }
+            old !in byId && rows.size == 1 && (target == null || target == rows.single().articleId)
+        }
+        .mapValues { it.value.single().articleId }
+    private var unambiguousLegacy = uniqueAliases()
     fun acceptAliases(migrations:Map<String,String>) {
         if(migrations.isEmpty())return
         for((old,id) in migrations) {
-            legacy.remove(old)?.let{legacy[id]=it}
+            legacy.remove(old)?.let { if (id !in byId) legacy[id] = it }
             byId.remove(old)?.let { row ->
                 if (id !in byId) byId[id] = row.copy(articleId = id, metadata = row.metadata?.copy(articleId = id))
             }
@@ -64,9 +71,9 @@ internal class BluetoothArticleIdentityProjection private constructor(
         }
         publicIds=publicRows.mapTo(hashSetOf()){it.articleId}
         aliasesById=aliases.entries.groupBy({it.value},{it.key})
-        unambiguousLegacy=publicRows.groupBy{legacyId(it)}.filterValues{it.size==1}.mapValues{it.value.single().articleId}
+        unambiguousLegacy = uniqueAliases()
     }
-    fun local(id:String):String=aliases[id]?.takeIf { it in byId } ?: unambiguousLegacy[id] ?: id
+    fun local(id:String):String = if (id in byId) id else aliases[id]?.takeIf { it in byId } ?: unambiguousLegacy[id] ?: id
     fun wire(id:String):String {
         val row=byId[local(id)]?:return id
         return if(!canonical && unambiguousLegacy[legacyId(row)]==row.articleId) legacyId(row)else row.articleId
@@ -80,8 +87,12 @@ internal class BluetoothArticleIdentityProjection private constructor(
         val id=local(article.articleId)
         return if(id==article.articleId)article else article.copy(articleId=id,syncMetadataHash="")
     }
-    private fun legacyIds(row:Identity?,id:String):List<String> =
-        if(canonical && row?.articleId in publicIds) ((aliasesById[row?.articleId].orEmpty())+listOfNotNull(row?.let { legacyId(it).takeIf { old -> unambiguousLegacy[old]==it.articleId } })).filter { it!=id }.distinct() else emptyList()
+    private fun legacyIds(row: Identity?, id: String): List<String> {
+        if (!canonical || row == null || row.articleId !in publicIds) return emptyList()
+        val old = legacyId(row).takeIf { unambiguousLegacy[it] == row.articleId }
+        return (aliasesById[row.articleId].orEmpty() + listOfNotNull(old))
+            .filter { it != id && it !in byId }.distinct()
+    }
 
     /** Used before batching, so alias bytes count toward the frame limit. */
     fun outgoingAliases(articles:List<PhoneArticleEntity>):Map<String,List<String>> = articles.associate {

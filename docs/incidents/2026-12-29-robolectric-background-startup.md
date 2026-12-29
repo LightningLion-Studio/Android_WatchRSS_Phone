@@ -1,0 +1,25 @@
+# 2026-12-29 手机主机测试的后台异常和中断
+
+## 现象与影响
+
+手机 1.4.2-23（165）程序提交 `25bda360`。在完整主机测试 `finalAll` 中，以下三个用例在测试主体运行前报告 `UncaughtExceptionsBeforeTest`。随后进程退出码为 143，未生成完整 XML。这次运行不计为通过。
+
+- `PhoneCloudHeadPollerTest.serverDisableFallsBackAfterAnAcceptedHeadAndResumesWithAFreshTag`
+- `ChunkedInQuerySafetyTest.upsertRssIdentityRowsDeletesMoreThan1000RetiredIdsWithoutSqliteLimitError`
+- `FeatureDebugCardTest.switchWritesBothOverridesAndRestoreReturnsToCloud`
+
+## 复现和证据
+
+在 Linux 主机用 Gradle 执行 `:app:testDebugUnitTest -PwatchrssTestProfile=full`，多类共用进程，检查测试开始前的协程异常和进程退出码。主机日志另有 `AndroidKeyStore not found`。在 `PhoneCompanionApplication.kt` 第 211 行，应用异步初始化账号。读取会话时进入 `EncryptedAccountSessionStore.kt` 第 315 行，普通主机 JVM 没有 Android 的密钥存储提供者。一轮较早的 `nextall` 中有 58 份类报告包含该消息，测试仍可通过。
+
+该异常可能从前一组异步工作延续到下一组。没有足够的异常链把三次失败逐项归因到它。也没有证据证明它触发了终止信号。主机环境的现象不能证明反馈者的手机发生相同故障。
+
+## 恢复、复测和残留风险
+
+用同一程序代码在仅开放回环网络的独立 JVM 复跑，每类各三轮。轮询每轮 15/15，批量数据库操作每轮 3/3，调试卡片每轮 2/2。另按测试类分进程复测全套，见[回归记录](../bluetooth-regression-20261229.md)。保留原始中断记录，不把中断的运行与重跑相加。
+
+没有更改发布程序、密钥处理或账号数据。分进程防止跨类影响，不能补全主机缺失的 Android 服务。未确定首次终止信号的来源。签名包在 Android 上的登录页和覆盖安装另行验证，未模拟真机密钥服务宕机。
+
+## 分进程对照
+
+`clean165` 共有 425 份测试类 XML，其中 92 份仍能检索到 `AndroidKeyStore not found`。3,219 项断言通过，6 项跳过，全组没有失败或错误。`stableAll` 的唯一失败出现在[等待离线读取回调](2026-12-29-bluetooth-offline-queue-test.md)，没有复现上述三项入口异常。两组结果都不能排除主机后台仍有未处理异常。

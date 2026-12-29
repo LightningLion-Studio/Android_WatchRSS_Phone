@@ -14,4 +14,6 @@
 
 `NotePartsPendingTest.metadataWithoutDownloadedBodyNeverCreatesAnEmptyReceipt` 在修改前失败。修改后它与 `pendingIdsAreNotOfferedOrReplacedByAWatchCopy` 均通过。另见[版本图片核对](2026-12-29-bluetooth-note-assets.md)和[手表旧库正文问题](../../../Compose_WatchRSS/docs/incidents/2026-12-27-memo-body-unavailable.md)。
 
-本地提交，未部署。先让可信来源补齐正文，再重新同步。若旧版已经写入同一摘要的空内容，应核对双方正文和备份，不自动选择覆盖。没有迁移或清空历史数据。
+先让可信来源补齐正文，再重新同步。若旧版已经写入同一摘要的空内容，应核对双方正文和备份，不自动选择覆盖。没有迁移或清空历史数据。
+
+手机端修订已随 [1.4.2-23（165）官网正式版](../bluetooth-regression-20261229.md#官网发布核验)发布。

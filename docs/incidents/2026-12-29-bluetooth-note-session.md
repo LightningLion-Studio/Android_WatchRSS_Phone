@@ -15,4 +15,6 @@
 - `ReconnectMainSessionTest` 的 `ordinaryNoteReplyAfterLogoutCannotCommit`、`ordinaryNoteReplyAfterSwitchCannotCommit`、`ordinaryNoteReplyAfterReloginCannotCommit` 先失败，后通过。
 - `NoteMergeFixTest.ordinaryRemoteUpdateRevokedAtCommitRollsBackRowAndReceipt` 验证事务撤销。定向共 127 项通过。实际管理器与 NEXT 的稳定会话复测见[验收记录](../bluetooth-regression-20261229.md)。
 
-已本地提交，未发布。登录变化后应由当前账号重新连接。若旧数据已落库，应先核对原件和归属。本次不清理任何已有记录。
+登录变化后应由当前账号重新连接。若旧数据已落库，应先核对原件和归属。本次不清理任何已有记录。
+
+手机端修订已随 [1.4.2-23（165）官网正式版](../bluetooth-regression-20261229.md#官网发布核验)发布。

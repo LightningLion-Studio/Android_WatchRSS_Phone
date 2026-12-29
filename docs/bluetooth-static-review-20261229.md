@@ -2,17 +2,33 @@
 
 2026-12-29。独立只读审查已完成。未运行测试、构建、查看用户原始日志、连接设备、访问网络或生产环境。以下步骤是建议的合成用例，静态判断均未在此审查中运行验证。没有证据表明下列其他问题已在本次用户设备上发生。
 
+## 开发机联测后的书籍专项复审
+
+12 月 29 日再次独立只读核对手机 `739757c8`、手表 `2e90bb43` 和书籍修订。复审只读源码及差异，未接触账号或原始日志。以下实验证据由总协调另行复核。
+
+| 复审结论 | 处置和边界 |
+| --- | --- |
+| 异常书可在登记、补建或排除普通来源时中断一轮 | [逐项验证和隔离](incidents/2026-12-29-bluetooth-book-manifest.md)。不能用坏状态重建原件。 |
+| 进度未随异常书隔离，可能回传错误取消收藏 | [进度与确认范围](incidents/2026-12-29-bluetooth-book-reading.md)。已验证坏 ID 不出页、不应用、无新整域收据。错误取消收藏是风险推断。 |
+| 只交换阅读部分时仍承认全量完成 | 同一报告覆盖是否已协商跳过、普通分页及 R46 根。完整阅读确认和已命中的历史收据分别验证。 |
+| 旧书缺可选格式字段，直接接收和断点续传失败 | [双屏复现和修复](../../Compose_WatchRSS/docs/incidents/2026-12-29-bluetooth-book-kind.md)。未知格式仍校验既有原件。 |
+| 账号切换时，手机可能在确认过期前写出回执 | [账号代次与阅读确认](incidents/2026-12-29-bluetooth-book-owner.md)。已测合成窗口切换及最后块到达后撤销。 |
+
+同代的删除取并集以及对明确拒收不写肯定回执通过了本次复审。限制见[手表删除合并](../../Compose_WatchRSS/docs/incidents/2026-12-29-bluetooth-book-lifecycle.md)及[手机回执](incidents/2026-12-29-bluetooth-book-ack.md)。
+
+复审后，实际传输又发现[PodJS 书名快照转换](../../Compose_WatchRSS/docs/incidents/2026-12-29-bluetooth-book-display.md)，扩大手机测试发现[旧书本机删除捕获](incidents/2026-12-29-bluetooth-book-capture.md)。这两项的证据来自联测和合成反例。见[最终验证范围](bluetooth-regression-20261229.md)。
+
 ## 审查后的实验和处置
 
 以下是总协调在独立审查结束后完成的验证。下文保留当时的静态分析和源码位置，阅读时以本表区分推断与实测。详细范围见[回归记录](bluetooth-regression-20261229.md)，用户日志单列在[现场报告](incidents/2026-12-29-bluetooth-library-metadata.md)。
 
 | 审查点 | 后续结果 |
 | --- | --- |
-| [同网址不同 ID](incidents/2026-12-29-bluetooth-article-id.md) | 手机 ID 优先级已修。仅保存网页成功，两项都保存时手表仍拒收。 |
-| [手机删除后选择](incidents/2026-12-29-bluetooth-delete-choice.md) | 三种选择各做两批，首次和重试均失败。未改写删除规则。 |
-| [手表删除后选择](incidents/2026-12-29-bluetooth-watch-delete.md) | 保留手机两次都失败，接受删除第二轮恢复。 |
-| [删除且缺原文](incidents/2026-12-29-bluetooth-delete-missing.md) | 两种初始状态均复现，同轮另一篇不能完成。 |
-| [同 ID 更新](incidents/2026-12-29-bluetooth-changed-body.md) | 复现整轮拒收，保留防覆盖规则。 |
+| [同网址不同 ID](incidents/2026-12-29-bluetooth-article-id.md) | 同网址的两个新 ID 分别暂缓，已有原文保留。只保存独立网页时可传。 |
+| [手机删除后选择](incidents/2026-12-29-bluetooth-delete-choice.md) | 保留和合并的样本在下一轮解除暂缓。确认删除但没有撤回依据时保留手表原件。 |
+| [手表删除后选择](incidents/2026-12-29-bluetooth-watch-delete.md) | 接受删除的样本次轮解除暂缓。保留手机的样本仍待核对，手表没有自动恢复旧行。 |
+| [删除且缺原文](incidents/2026-12-29-bluetooth-delete-missing.md) | 暂缓无原件的删除记录。手表已有副本和从未收到两种状态均验证了新增内容。 |
+| [同 ID 更新](incidents/2026-12-29-bluetooth-changed-body.md) | 两端各自保留原文。实测后续两轮文章和备忘录能继续到达，不代选正文。 |
 | [待补正文](incidents/2026-12-29-bluetooth-pending-notes.md) | 复现误发，手机修复后真实空文仍可交换。 |
 | [最终确认](incidents/2026-12-29-bluetooth-session-ack.md) | 复现两项误报，手机已修。 |
 | [版本图片](incidents/2026-12-29-bluetooth-note-assets.md) | 两端都复现快速核对漏检，两端已修。 |

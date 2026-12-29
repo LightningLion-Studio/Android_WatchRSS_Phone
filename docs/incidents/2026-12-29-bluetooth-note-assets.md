@@ -14,4 +14,6 @@
 
 `BleDomainStoreTest.versionedNoteOriginalCannotBeSkippedAfterItsFileDisappears` 修改前失败。修复后与 `switchingExistingOriginalOrWaitingForBodyInvalidatesNotesOnly` 一起通过。定向共 85 项通过。另见[回归记录](../bluetooth-regression-20261229.md)。
 
-本地提交，未部署。缺件后保留完整来源并重新核对。快速路径检查元数据，普通传输仍校验内容。仅禁用跳过无法凭空恢复原图，也未证明手表可反向修补所有手机原件。
+缺件后保留完整来源并重新核对。快速路径检查元数据，普通传输仍校验内容。仅禁用跳过无法凭空恢复原图，也未证明手表可反向修补所有手机原件。
+
+手机端修订已随 [1.4.2-23（165）官网正式版](../bluetooth-regression-20261229.md#官网发布核验)发布。涉及手表端的修订尚未公开发布。

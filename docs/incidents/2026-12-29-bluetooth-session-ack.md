@@ -14,4 +14,6 @@
 
 手机 `387096b9` 让要求确认的会话在这两种情况下抛出明确的连接错误。中止和兼容旧会话仍按原协议处理。原始两个反例见 `ReconnectMainSessionTest` 的 `fullTransferCannotClaimCompletionAfterFinalAckWriteFailed` 和 `missingPersistentTransportCannotConfirmButLegacyDoesNotRequireFinalAck`。先失败，复测通过。正常重连、重复传输和结束见[回归记录](../bluetooth-regression-20261229.md)。
 
-发生后保留两端数据，重连并重新核对。确认写入成功仍不能证明对端收到了最后一帧。未在物理链路精确丢弃最后一帧。仅本地提交，未部署。另见[手表侧协议和现场证据](../../../Compose_WatchRSS/docs/incidents/2026-12-29-bluetooth-library-metadata.md)。
+发生后保留两端数据，重连并重新核对。确认写入成功仍不能证明对端收到了最后一帧。未在物理链路精确丢弃最后一帧。另见[手表侧协议和现场证据](../../../Compose_WatchRSS/docs/incidents/2026-12-29-bluetooth-library-metadata.md)。
+
+手机端修订已随 [1.4.2-23（165）官网正式版](../bluetooth-regression-20261229.md#官网发布核验)发布。

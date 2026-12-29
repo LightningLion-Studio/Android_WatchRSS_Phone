@@ -135,7 +135,13 @@ def oobe(emulator):
 def fresh_login(emulator):
     emulator.tap("同意并继续")
     emulator.tap("登录账号")
-    emulator.wait(lambda screen: {"登录", "手机号"}.issubset(screen.labels))
+    # On short displays the account overview can push the input below the fold.
+    screen = emulator.wait(lambda s: "登录" in s.labels and
+                           ("手机号" in s.labels or "输入手机号以继续。" in s.labels))
+    if "手机号" not in screen.labels:
+        emulator.scroll(screen)
+        emulator.wait(lambda s: "手机号" in s.labels and
+                      any(node.get("class") == "android.widget.EditText" for node in s.nodes))
 
 
 def legal_document(emulator):

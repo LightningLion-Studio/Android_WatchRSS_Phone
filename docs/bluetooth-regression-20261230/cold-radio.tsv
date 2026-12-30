@@ -1,0 +1,9 @@
+case	stop_stage_round_2	saved_articles	saved_notes	final_articles	final_notes	watch_quick_check	ack_round_1	ack_round_4
+phoneLossPlain	TRANSFERRING	1	1	4	4	ok	1	6
+phoneLossPin	SYNCING_NOTES	2	1	4	4	ok	1	1
+phoneLossDelete	FINISHED	2	2	4	4	ok	1	1
+phoneLossMix	SYNCING_NOTES	2	1	4	4	ok	null	null
+upgradedZero	FINISHED	1	1	4	4	ok	1	6
+upgradedPin	FINISHED	1	1	4	4	ok	1	1
+upgradedDelete	FINISHED	1	1	4	4	ok	1	1
+upgraded3007	FINISHED	1	1	4	4	ok	1	6

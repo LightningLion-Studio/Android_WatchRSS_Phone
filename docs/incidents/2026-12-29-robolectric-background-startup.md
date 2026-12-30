@@ -23,3 +23,9 @@
 ## 分进程对照
 
 `clean165` 共有 425 份测试类 XML，其中 92 份仍能检索到 `AndroidKeyStore not found`。3,219 项断言通过，6 项跳过，全组没有失败或错误。`stableAll` 的唯一失败出现在[等待离线读取回调](2026-12-29-bluetooth-offline-queue-test.md)，没有复现上述三项入口异常。两组结果都不能排除主机后台仍有未处理异常。
+
+## 2026-12-30 UTC 复查
+
+中间版 `fullPhone` 多个测试类共用 JVM 时，`PhoneCloudHeadPollerTest`、`ChunkedInQuerySafetyTest`、`FeatureDebugCardTest`、`DashboardImportedContentTileTest` 各有一项在开始前被 `UncaughtExceptionsBeforeTest` 中断。该轮 95 份类报告中出现 `AndroidKeyStore not found`。另有一起[本机测试服务连接失败](2026-12-30-phone-test-loopback.md)。
+
+四个受影响的方法在最终候选 `edffca3d` 分别用独立 JVM 各复测一次，均通过。按类分进程的全量复测有 91 份 XML 仍含上述密钥服务记录，详见[本轮回归](../bluetooth-regression-20261230.md)。未改测试断言、应用会话存储或主机密钥环境。未发布，后台异常仍需单独处理。

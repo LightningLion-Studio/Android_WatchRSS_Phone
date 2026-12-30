@@ -106,3 +106,7 @@
 - 手表 `phone/LibraryFrames.kt:10,429-465` 默认不提供权威替换，拒绝文章检查点标志，游标回复为零。手表 `binary/BinarySession.kt:16-17,29-33` 与 `binary/B2Negotiation.kt:37-40` 的当前生产身份判断不会给 Compose 开启 B2。未将其他客户端或测试路由当成本次设备实际能力。
 - 已查看游标、清单批次、正文整篇及局部分块、仅元数据、手表反向发文、重连和重复回执。图书核对了手机 `BookBluetoothSync.kt:96-113,178-201,254-258`、`BookReadingDeltaSync.kt:90-123` 及手表 `booktransfer/BookTransfer.kt:73-112,121-168`、`booktransfer/Packages.kt:112-129,153-180`。暂存块齐全但未提交时手表会重新请求末块。未找到同等级且证据充分的额外图书缺陷。未运行真实断电、多设备并发、固件兼容及大书压力测试。
 - 检索了两个仓库 `docs/incidents/` 的现有标题和关键字。未找到与上述文章阻塞或最后 ACK 同根的独立报告。手表 `docs/transfer.md:10-11,43-45` 记录既有设计。相近的手表报告 `docs/incidents/2026-12-27-memo-body-unavailable.md` 讨论旧库缺正文，`docs/incidents/2026-12-27-memo-ble-lost-original.md` 讨论 V3 云端原图补取，`docs/incidents/2026-12-27-memo-ble-image-first.md` 讨论新库图片先到，`docs/incidents/2026-12-27-memo-ble-unowned-notes.md` 讨论游客笔记归属。它们不直接覆盖本报告的分片上传、快速同步图片漏检或退出竞态。
+
+## 2026-12-30 补充审查
+
+继续跟踪同址文章、订阅在多轮间回传和手表待补登记。补充了两端能力协商、保留整库确认位置和故障后重放的实测。见[新增内容与恢复矩阵](bluetooth-regression-20261230.md)。手机 `edffca3d` 和手表 `44098351` 仅在本地提交。

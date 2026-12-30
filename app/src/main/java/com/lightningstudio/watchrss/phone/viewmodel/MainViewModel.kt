@@ -1458,12 +1458,16 @@ class MainViewModel(
             val bookWarning = result.bookSyncWarning
             val held = result.heldArticleGroups
             clearSmoothedSyncProgress()
-            val message = if (result.hasArticleHolds) {
+            val message = if (result.hasLibraryHolds) {
                 buildString {
                     append("部分同步完成")
                     if (held > 0) append("，${held} 组文章网址重复")
                     if (result.heldProtectedArticles > 0) append("，${result.heldProtectedArticles} 篇文章与手表记录冲突")
-                    if (result.heldPendingArticles > 0) append("，${result.heldPendingArticles} 篇手表文章待核对")
+                    if (result.heldPendingArticles > 0) {
+                        append(if (result.heldPendingArticlesOverflow) "，至少 " else "，")
+                        append("${result.heldPendingArticles} 篇手表文章待核对")
+                    }
+                    if (result.heldSources > 0) append("，${result.heldSources} 个订阅待核对")
                     if (bookWarning != null) append("，部分书籍待处理")
                 }
             } else if (
@@ -1482,10 +1486,10 @@ class MainViewModel(
                 syncProgress = null
             )
             _toastEvent.tryEmit(
-                if (result.hasArticleHolds || accountWarning != null || readerWarning != null || tokenWarning != null || bookWarning != null) {
+                if (result.hasLibraryHolds || accountWarning != null || readerWarning != null || tokenWarning != null || bookWarning != null) {
                     buildString {
                         append(message)
-                        if (result.hasArticleHolds) append("。冲突项已暂缓，两端原有记录均保留")
+                        if (result.hasLibraryHolds) append("。冲突项已暂缓，两端原有记录均保留")
                         accountWarning?.let { append("；账号授权同步失败：$it") }
                         readerWarning?.let { append("；阅读器资源同步失败：$it") }
                         tokenWarning?.let { append("；词元用量同步失败：$it") }

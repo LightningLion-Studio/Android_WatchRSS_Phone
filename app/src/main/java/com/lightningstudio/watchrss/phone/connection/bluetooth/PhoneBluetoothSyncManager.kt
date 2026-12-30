@@ -82,9 +82,12 @@ data class PhoneBluetoothSyncResult(
     val bookSyncIssues: List<BookSyncIssue> = emptyList(),
     val heldArticleGroups: Int = 0,
     val heldProtectedArticles: Int = 0,
-    val heldPendingArticles: Int = 0
+    val heldPendingArticles: Int = 0,
+    val heldPendingArticlesOverflow: Boolean = false,
+    val heldSources: Int = 0
 ) {
     val hasArticleHolds: Boolean get() = heldArticleGroups > 0 || heldProtectedArticles > 0 || heldPendingArticles > 0
+    val hasLibraryHolds: Boolean get() = hasArticleHolds || heldSources > 0
     val bookSyncWarning:String? get()=BookSyncWarningText.format(bookSyncIssues)
 }
 
@@ -92,7 +95,7 @@ private fun heldCount(response: JSONObject, key: String, negotiated: Boolean, li
     val count = response.optJSONObject("stats")?.opt(key) ?: return 0
     require(negotiated && response.optInt("version") == LibrarySyncPayload.PROTOCOL_VERSION &&
         (count is Int || count is Long) && (count as Number).toLong() in 1L..limit.toLong()) {
-        "手表返回的暂缓文章数无效"
+        if (key == "heldSources") "手表返回的暂缓订阅数无效" else "手表返回的暂缓文章数无效"
     }
     return (count as Number).toInt()
 }
@@ -1159,7 +1162,7 @@ class PhoneBluetoothSyncManager(
                     resolveDeleteConflicts = resolveDeleteConflicts,
                     articleCheckpoint = articleCheckpoint,
                     bindCheckpointLocalArticle = { checkpointLocalArticle = it }).also {
-                        if (!it.hasArticleHolds) completedDomains.add("library")
+                        if (!it.hasLibraryHolds) completedDomains.add("library")
                         it.libraryStats?.let { stats ->
                             telemetry?.legacyObjects(stats.sent + stats.received, stats.sourcesSent + stats.sourcesReceived, 0)
                         }
@@ -1269,6 +1272,7 @@ class PhoneBluetoothSyncManager(
         if (changed) runCatching { onLibrarySyncCompleted() }.onFailure {
             debugLog.appendEvent("sync.cloud.schedule.failed", sessionId, fields = failureFields(it), throwable = it)
         }
+        if (completed.heldSources > 0) trace.item("library", null, "rejected", "peer_rejected")
         if (completed.hasArticleHolds) trace.item("article", null, "rejected", "peer_rejected")
         if(completed.readerSyncWarning!=null)trace.item("reader",null,"rejected","unknown")
         if(completed.tokenUsageSyncWarning!=null)trace.item("unknown",null,"rejected","unknown")
@@ -1421,6 +1425,9 @@ class PhoneBluetoothSyncManager(
         var allowProtectedHolds = false
         var allowPendingHolds = false
         var heldPendingArticles = 0
+        var heldPendingArticlesOverflow = false
+        var allowSourceHolds = false
+        var heldSources = 0
         fun protectedCount(response: JSONObject) =
             heldCount(response, "heldProtectedArticles", allowProtectedHolds, sentArticles.size)
         debugLog.appendEvent(
@@ -1488,6 +1495,7 @@ class PhoneBluetoothSyncManager(
                         cursorResponse.optInt("version") == LibrarySyncPayload.PROTOCOL_VERSION
                     allowProtectedHolds = allowArticleHolds && cursorResponse?.opt("supportsProtectedArticleHolds") == true
                     allowPendingHolds = allowProtectedHolds && cursorResponse?.opt("supportsPendingArticleHolds") == true
+                    allowSourceHolds = allowPendingHolds && cursorResponse?.opt("supportsSourceHolds") == true
                     canonicalIds=cursorResponse?.let { activeBinding.capabilities.withDeclarations(it).canonicalRssIds }?:activeBinding.capabilities.canonicalRssIds
                     identityProjection=repository.bluetoothIdentityProjection(canonicalIds)
                     val identityChanged=repository.bluetoothIdentityModeChanged(peerDeviceId,canonicalIds)
@@ -1574,6 +1582,7 @@ class PhoneBluetoothSyncManager(
                             if (allowArticleHolds) put("supportsArticleHolds", true)
                             if (allowProtectedHolds) put("supportsProtectedArticleHolds", true)
                             if (allowPendingHolds) put("supportsPendingArticleHolds", true)
+                            if (allowSourceHolds) put("supportsSourceHolds", true)
                         }
                     }
                 },
@@ -1584,6 +1593,13 @@ class PhoneBluetoothSyncManager(
                     val remoteProtocolVersion = manifestResponse.optInt("version", 0)
                     heldArticleGroups = heldCount(manifestResponse, "heldArticleGroups", allowArticleHolds)
                     heldPendingArticles = heldCount(manifestResponse, "heldPendingArticles", allowPendingHolds)
+                    val overflow = manifestResponse.optJSONObject("stats")?.opt("heldPendingArticlesOverflow")
+                    require(overflow == null || (overflow == true && heldPendingArticles == 32768)) {
+                        "手表返回的待核对文章计数无效"
+                    }
+                    heldPendingArticlesOverflow = overflow == true
+                    heldSources = heldCount(manifestResponse, "heldSources", allowSourceHolds,
+                        checkNotNull(syncWindow).rssSources.size)
                     legacyCommit?.rejectIfAffected(activePeerDeviceId, remoteProtocolVersion, "libraryManifest", manifestResponse)
                     require(remoteProtocolVersion >= LibrarySyncPayload.MIN_SUPPORTED_WATCH_PROTOCOL_VERSION) {
                         "手表资料库同步协议为 v$remoteProtocolVersion，至少需要 v${LibrarySyncPayload.MIN_SUPPORTED_WATCH_PROTOCOL_VERSION}；请先升级手表端"
@@ -1857,10 +1873,11 @@ class PhoneBluetoothSyncManager(
             onLibraryManifest(exchange.manifestResponse)
             val window = syncWindow ?: error("同步窗口尚未准备")
             // Only a successful library response ACK may publish peer cursors/echo proof.
-            if (heldArticleGroups > 0 || heldProtectedArticles > 0 || heldPendingArticles > 0) {
-                // Neither an excluded manifest group nor a protected incoming body may be acknowledged.
+            if (heldSources > 0 || heldArticleGroups > 0 || heldProtectedArticles > 0 || heldPendingArticles > 0) {
+                // A single omitted subscription or article keeps the library window unacknowledged.
                 debugLog.appendEvent("sync.library.isolated", sessionId, fields = mapOf(
-                    "count" to heldArticleGroups + heldProtectedArticles + heldPendingArticles,
+                    "count" to heldSources + heldArticleGroups + heldProtectedArticles + heldPendingArticles,
+                    "heldSources" to heldSources, "pendingOverflow" to heldPendingArticlesOverflow,
                     "heldArticleGroups" to heldArticleGroups, "heldProtectedArticles" to heldProtectedArticles,
                     "heldPendingArticles" to heldPendingArticles
                 ))
@@ -1959,6 +1976,8 @@ class PhoneBluetoothSyncManager(
                 heldArticleGroups = heldArticleGroups,
                 heldProtectedArticles = heldProtectedArticles,
                 heldPendingArticles = heldPendingArticles,
+                heldPendingArticlesOverflow = heldPendingArticlesOverflow,
+                heldSources = heldSources,
                 readerSyncWarning = readerSyncWarning
             )
         }.onFailure { throwable ->

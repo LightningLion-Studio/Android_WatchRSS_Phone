@@ -48,8 +48,14 @@ class BookSessionIsolationTest {
         transportOwner: String = "test", invalidManifest: Boolean = false, syncReading: Boolean = false,
         heldArticles: Any? = null, protectedCount: Any? = null, offerProtection: Boolean = true,
         pendingCount: Any? = null, offerPending: Boolean = true,
+        heldSources: Any? = null, offerSources: Boolean = true,
+        overflow: Any? = null,
         configure: (PhoneBluetoothSyncManager) -> Unit = {}):PhoneBluetoothSyncResult {
         books.manifests()
+        if (heldSources != null) {
+            repo.mergeRssSourcesFromSync(listOf(PhoneRssSourceEntity("https://fixture.invalid/rss", "phone",
+                "订阅", "", null, null, 1, 2, 2, false, false, 0)))
+        }
         if (protectedCount != null) {
             val body = "article"
             repo.mergeArticlesFromSync(listOf(PhoneArticleEntity("7".repeat(64), "phone",
@@ -58,6 +64,8 @@ class BookSessionIsolationTest {
                 "https://feed.test/rss", "feed", true, 10, 0, false, 0, 0, false, 0)))
         }
         repo.markLibrarySyncSuccess("watch",0,0,14,true,true,domains.libraryDefinition())
+        // A remote merge seeds the baseline. A local operation puts this URL in the next delta.
+        if (heldSources != null) repo.setRssSourcePinned("https://fixture.invalid/rss", true)
         val initial=domains.roots("account");val remote=BleDomainStore.DOMAINS.associateWith{"b".repeat(64)}
         domains.publish("scope","watch",initial.mapValues{it.value to remote.getValue(it.key)})
         for(domain in listOf("books","library","notes"))db.openHelper.writableDatabase.execSQL("DELETE FROM ble_fast_receipts WHERE domain=?",arrayOf(domain))
@@ -74,14 +82,18 @@ class BookSessionIsolationTest {
                         "probe"->reply(action,phase).asLegacyPodJsProbe(readerResources = false).put("account",JSONObject().put("bound",true).put("userIdHash",CloudSnapshotCodec.sha256("owner".toByteArray())))
                             .put("supportsPersistentSession",true).put("persistentSessionAccepted",true).advertiseBleSyncV2()
                         "cursor"->LibrarySyncPayload.buildCursorResponse("watch",LibrarySyncCursor(0,0,0))
-                            .put("supportsArticleHolds", heldArticles != null || protectedCount != null || pendingCount != null)
-                            .put("supportsProtectedArticleHolds", (protectedCount != null || pendingCount != null) && offerProtection)
-                            .put("supportsPendingArticleHolds", pendingCount != null && offerPending)
+                            .put("supportsArticleHolds", heldArticles != null || protectedCount != null || pendingCount != null || heldSources != null)
+                            .put("supportsProtectedArticleHolds", (protectedCount != null || pendingCount != null || heldSources != null) && offerProtection)
+                            .put("supportsPendingArticleHolds", (pendingCount != null || heldSources != null) && offerPending)
+                            .put("supportsSourceHolds", heldSources != null && offerSources)
                         "manifest"->if(fatalLibrary)reply(action,phase).put("success",false).put("fatalSession",true).put("errorCode","library_exchange_failed")
                             else LibrarySyncPayload.buildManifestRequestFromEntries("watch",emptyList(),emptyList()).put("success",true).apply {
-                                if (heldArticles != null) put("stats", JSONObject().put("heldArticleGroups",heldArticles))
-                                if (pendingCount != null) put("stats",(optJSONObject("stats") ?: JSONObject())
-                                    .put("heldPendingArticles",pendingCount))
+                                val stats = JSONObject()
+                                heldArticles?.let { stats.put("heldArticleGroups", it) }
+                                heldSources?.let { stats.put("heldSources", it) }
+                                pendingCount?.let { stats.put("heldPendingArticles", it) }
+                                overflow?.let { stats.put("heldPendingArticlesOverflow", it) }
+                                if (stats.length() > 0) put("stats", stats)
                                 if (protectedCount != null) {
                                     val row = q.getJSONArray("articleManifest").getJSONObject(0)
                                     put("bodyRequests", JSONArray().put(JSONObject()
@@ -162,6 +174,51 @@ class BookSessionIsolationTest {
         assertTrue(frames.any { it.optString("action") == "syncNotes" })
         assertFalse(domains.receipts("scope","watch").containsKey("library"))
         assertTrue(frames.any { it.optString("action") == "syncSession" && it.optString("phase") == "complete" })
+    }
+
+    @Test fun conflictingSourceCannotAcknowledgeTheLibraryOrBlockNotes() = runBlocking<Unit> {
+        val result = runSession(false, heldSources = 1) {
+            db.openHelper.writableDatabase.execSQL("UPDATE sync_peer_state SET updatedAt=1 WHERE peerDeviceId='watch'")
+        }
+        assertEquals(1L, db.syncPeerStateDao().get("watch")!!.updatedAt)
+        assertEquals(1, result.heldSources)
+        assertTrue(result.hasLibraryHolds)
+        assertFalse(result.hasArticleHolds)
+        assertTrue(frames.any { it.optString("phase") == "manifest" && it.opt("supportsSourceHolds") == true })
+        assertTrue(frames.any { it.optString("action") == "syncNotes" })
+        assertFalse(domains.receipts("scope", "watch").containsKey("library"))
+        assertTrue(frames.any { it.optString("action") == "syncSession" && it.optString("phase") == "complete" })
+    }
+
+    @Test fun unnegotiatedSourceHoldsAreRejected() = runBlocking<Unit> {
+        assertTrue(runCatching { runSession(false, heldSources = 1, offerSources = false) }.isFailure)
+        assertFalse(domains.receipts("scope", "watch").containsKey("library"))
+    }
+
+    @Test fun cannotHoldMoreSourcesThanSent() = runBlocking<Unit> {
+        assertTrue(runCatching { runSession(false, heldSources = 2) }.isFailure)
+        assertFalse(domains.receipts("scope", "watch").containsKey("library"))
+    }
+
+    @Test fun invalidSourceCountIsNeverCoercedFromText() = runBlocking<Unit> {
+        val error = runCatching { runSession(false, heldSources = "1") }.exceptionOrNull()
+        assertTrue(error is IllegalArgumentException)
+        assertEquals("手表返回的暂缓订阅数无效", error?.message)
+        assertFalse(domains.receipts("scope", "watch").containsKey("library"))
+    }
+
+    @Test fun saturatedPendingCountStillSyncsNotesWithoutAReceipt() = runBlocking<Unit> {
+        val result = runSession(false, pendingCount = 32768, overflow = true, heldSources = 1)
+        assertEquals(1, result.heldSources)
+        assertTrue(result.heldPendingArticlesOverflow)
+        assertEquals(32768, result.heldPendingArticles)
+        assertTrue(frames.any { it.optString("action") == "syncNotes" })
+        assertFalse(domains.receipts("scope", "watch").containsKey("library"))
+    }
+
+    @Test fun pendingOverflowCannotHideABadCount() = runBlocking<Unit> {
+        assertTrue(runCatching { runSession(false, pendingCount = 1, overflow = true) }.isFailure)
+        assertFalse(domains.receipts("scope", "watch").containsKey("library"))
     }
 
     @Test fun pendingCountRequiresASeparateCapability() = runBlocking<Unit> {

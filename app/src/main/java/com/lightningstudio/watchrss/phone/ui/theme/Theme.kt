@@ -10,6 +10,8 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.platform.LocalContext
 
 private val LightColors = lightColorScheme(
@@ -64,8 +66,10 @@ private val DarkColors = darkColorScheme(
     onErrorContainer = DarkOnErrorContainer
 )
 
-/** The app's Material colors. The reader asks for the version that suits its page. */
-internal fun phoneColorScheme(context: Context, dark: Boolean, dynamicColor: Boolean = true): ColorScheme = when {
+/** A book can switch brightness without changing the host's choice of palette. */
+internal val LocalPhoneDynamicColor = staticCompositionLocalOf { true }
+
+internal fun phoneColorScheme(context: Context, dark: Boolean, dynamicColor: Boolean): ColorScheme = when {
     dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
         if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
     dark -> DarkColors
@@ -77,8 +81,10 @@ fun WatchRssPhoneTheme(
     dynamicColor: Boolean = true,
     content: @Composable () -> Unit
 ) {
-    MaterialTheme(
-        colorScheme = phoneColorScheme(LocalContext.current, isSystemInDarkTheme(), dynamicColor),
-        content = content
-    )
+    CompositionLocalProvider(LocalPhoneDynamicColor provides dynamicColor) {
+        MaterialTheme(
+            colorScheme = phoneColorScheme(LocalContext.current, isSystemInDarkTheme(), dynamicColor),
+            content = content
+        )
+    }
 }

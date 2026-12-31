@@ -178,6 +178,7 @@ import com.lightningstudio.watchrss.phone.ui.AdaptiveWidthClass
 import com.lightningstudio.watchrss.phone.ui.PredictiveBackSurface
 import com.lightningstudio.watchrss.phone.ui.adaptiveContentWidth
 import com.lightningstudio.watchrss.phone.ui.theme.WatchRssPhoneTheme
+import com.lightningstudio.watchrss.phone.ui.theme.LocalPhoneDynamicColor
 import com.lightningstudio.watchrss.phone.ui.theme.phoneColorScheme
 import com.lightningstudio.watchrss.phone.ui.theme.AppPrimaryCard
 import com.lightningstudio.watchrss.phone.ui.theme.PrimaryRed
@@ -1440,8 +1441,9 @@ private fun ReaderBackSurface(
         val preset = LocalReaderPresetRuntime.current.preset
         val context = LocalContext.current
         val configuration = LocalConfiguration.current
-        val colors = remember(preset, context, configuration) {
-            readerColorScheme(preset) { dark -> phoneColorScheme(context, dark) }
+        val dynamicColor = LocalPhoneDynamicColor.current
+        val colors = remember(preset, context, configuration, dynamicColor) {
+            readerColorScheme(preset) { dark -> phoneColorScheme(context, dark, dynamicColor) }
         }
         MaterialTheme(colorScheme = colors) {
             CompositionLocalProvider(LocalContentColor provides colors.onBackground) {

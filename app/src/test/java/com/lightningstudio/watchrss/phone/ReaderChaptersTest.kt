@@ -13,6 +13,7 @@ import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
 import com.lightningstudio.watchrss.phone.data.db.PhoneCompanionDatabase
 import com.lightningstudio.watchrss.phone.data.db.PhoneRssSourceEntity
 import com.lightningstudio.watchrss.phone.data.local.ARTICLE_CONTENT_MARKER_PREFIX
+import com.lightningstudio.watchrss.phone.data.local.FileArticleContentStore
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
 import com.lightningstudio.watchrss.phone.data.repo.PhoneCompanionRepository
 import kotlinx.coroutines.CancellationException
@@ -79,14 +80,18 @@ class ReaderChaptersTest {
 @Config(manifest = Config.NONE, sdk = [35])
 class ReaderChapterNavigationTest {
     @get:Rule val files = TemporaryFolder()
-    private val db = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), PhoneCompanionDatabase::class.java)
+    private fun database() = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), PhoneCompanionDatabase::class.java)
         .allowMainThreadQueries().build()
-    private val repository by lazy {
-        PhoneCompanionRepository(
+    private fun repositoryFor(db: PhoneCompanionDatabase): PhoneCompanionRepository {
+        val bodyStore = FileArticleContentStore(files.newFolder())
+        return PhoneCompanionRepository(
             db.phoneSavedItemDao(), db.phoneArticleDao(), db.phoneRssSourceDao(), "phone",
-            books = ImportedBookStore(db, files.root, null, "phone")
+            books = ImportedBookStore(db, files.newFolder(), bodyStore, "phone"),
+            articleContentStore = bodyStore
         )
     }
+    private val db = database()
+    private val repository by lazy { repositoryFor(db) }
     private val current = chapter(1)
     private val next = chapter(2).copy(readingProgress = .4f)
     private var opened: ArticleReaderBody? = null
@@ -95,6 +100,41 @@ class ReaderChapterNavigationTest {
     private val bookId = BookSync.id("a".repeat(64))
 
     @After fun close() = db.close()
+
+    @Test fun chapterizedTxtAndReceivedBookPackageUseTheirOwnArticleIds() = runBlocking<Unit> {
+        suspend fun readFirstChapter(db: PhoneCompanionDatabase, repo: PhoneCompanionRepository): String {
+            val rows = db.bookDao().chapters()
+            assertEquals(3, rows.size)
+            val first = requireNotNull(repo.getArticleForReading(rows.first().articleId))
+            val link = repo.readerChapters(first).next as ChapterLink.Target
+            assertEquals(rows[1].articleId, link.id)
+            var body: ArticleReaderBody? = null
+            val navigation = ReaderChapterNavigation(repo::getArticleForReading, repo) { body = it }
+            assertNull(openReaderChapter(first, ChapterDirection.Next, link, repo, navigation, { true }) {
+                repo.updateArticleReadingProgress(first.articleId, 1f)
+                true
+            })
+            assertTrue(requireNotNull(body?.article).contentText.contains("第二章"))
+            assertEquals(1f, requireNotNull(repo.getArticleForReading(first.articleId)).readingProgress, 0f)
+            return rows.first().bookId
+        }
+
+        val text = listOf("第一章", "第二章", "第三章").joinToString("\n") { heading ->
+            heading + "\n" + "一二三四五六七八九十".repeat(40)
+        }
+        val file = repository.inspectLocalContentImport("合成.txt", "text/plain", text.toByteArray())
+        repository.confirmLocalContentImport(repository.useTxtChapterImport(file), null)
+        val id = readFirstChapter(db, repository)
+        val original = requireNotNull(repository.books?.packageFile(id))
+        val receivedDb = database()
+        try {
+            val received = repositoryFor(receivedDb)
+            requireNotNull(received.books).receivePackage(id, original)
+            assertEquals(id, readFirstChapter(receivedDb, received))
+        } finally {
+            receivedDb.close()
+        }
+    }
 
     private suspend fun directory(
         rows: List<PhoneArticleEntity>,

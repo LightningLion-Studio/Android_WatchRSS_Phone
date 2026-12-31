@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.core.Animatable
@@ -39,6 +40,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -47,6 +49,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -118,7 +121,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.core.view.WindowCompat
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -946,6 +951,8 @@ internal fun ArticleReaderScreen(
             onBackState.value()
         }
 
+        val splitPane = embedded && !embeddedFullscreen && onOpenFullscreen != null
+        val hostBackground = MaterialTheme.colorScheme.background
         ReaderBackSurface(
             enabled = previewImage == null && !embedded,
             onBeforeBack = {
@@ -1364,8 +1371,37 @@ internal fun ArticleReaderScreen(
                         .zIndex(PREVIEW_OVERLAY_Z_INDEX)
                 )
             }
+            ReaderStatusBar(
+                page = if (previewImage == null) MaterialTheme.colorScheme.background else Color.Black,
+                adjacentPane = hostBackground.takeIf { splitPane }
+            )
             }
         }
+}
+
+/** Android has one icon style for both panes. Protect the icons on the reader side
+ * when the other pane needs the opposite style. Leave opaque system bars alone. */
+@Composable
+private fun ReaderStatusBar(page: Color, adjacentPane: Color?) {
+    val window = LocalActivity.current?.window ?: return
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val barHeight = WindowInsets.statusBars.getTop(density)
+    if (barHeight == 0 || view.isInEditMode) return
+    val darkIcons = (adjacentPane ?: page).luminance() > .18f
+    DisposableEffect(window, view, darkIcons) {
+        val controller = WindowCompat.getInsetsController(window, view)
+        val original = controller.isAppearanceLightStatusBars
+        controller.isAppearanceLightStatusBars = darkIcons
+        onDispose { controller.isAppearanceLightStatusBars = original }
+    }
+    if (darkIcons != (page.luminance() > .18f)) {
+        val tint = if (darkIcons) Color.White.copy(alpha = .5f) else Color.Black.copy(alpha = .58f)
+        Box(
+            Modifier.fillMaxWidth().height(with(density) { barHeight.toDp() } + 8.dp)
+                .background(Brush.verticalGradient(0f to tint, .65f to tint, 1f to Color.Transparent))
+        )
+    }
 }
 
 @Composable

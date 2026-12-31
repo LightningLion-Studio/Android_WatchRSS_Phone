@@ -81,8 +81,8 @@ android {
         applicationId = "com.lightningstudio.watchrss.phone"
         minSdk = 30
         targetSdk = 36
-        versionCode = 166
-        versionName = "1.4.2-24"
+        versionCode = 167
+        versionName = "1.4.2-25"
         // P1 is local-only and opt-in. This flag never enables cloud/apply/GC.
         // Debug defaults keep the legacy protocol available for comparison.
         buildConfigField("boolean", "B2_ENABLED", providers.gradleProperty("b2Enabled").orNull?.toBooleanStrictOrNull()?.toString() ?: "false")

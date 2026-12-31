@@ -202,14 +202,15 @@ class ReaderChapterOverscrollDeviceTest {
         drag(-148)
         hint("松开阅读下一章")
         move(-26)
-        compose.onNodeWithText("松开阅读下一章", substring = true).assertDoesNotExist()
+        hint("继续上滑，阅读下一章")
+        compose.onNodeWithText("松开阅读下一章", substring = true, useUnmergedTree = true).assertDoesNotExist()
         release()
         stillReading(2)
 
         bottom(2)
         drag(-148)
         hint("松开阅读下一章")
-        reader().performTouchInput { cancel() }
+        chapterInput().performTouchInput { cancel() }
         stillReading(2)
         bottom(2)
         drag(-148)
@@ -237,7 +238,7 @@ class ReaderChapterOverscrollDeviceTest {
         bottom(2)
         drag(-148)
         hint("松开阅读下一章")
-        reader().performTouchInput {
+        chapterInput().performTouchInput {
             down(1, center + Offset(32.dp.toPx(), 0f))
             up(1)
             up(0)
@@ -432,6 +433,10 @@ class ReaderChapterOverscrollDeviceTest {
 
     private fun reader() = compose.onNodeWithTag("readerScroll", useUnmergedTree = true)
 
+    // The page translates during a pull. Use its fixed parent for the whole pointer stream.
+    private fun chapterInput() = compose.onNodeWithTag("readerChapterReady", useUnmergedTree = true)
+    private var downAt = Offset.Zero
+
     private fun assertAtTopOfLongChapter() {
         // The first paragraph stays visible even if a small offset blocks the next pull-down.
         val range = reader().fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
@@ -451,10 +456,12 @@ class ReaderChapterOverscrollDeviceTest {
     private fun swipe(distanceDp: Int) = drag(distanceDp, releaseInBatch = true)
 
     private fun drag(distanceDp: Int, releaseInBatch: Boolean = false) {
-        reader().performTouchInput {
-            down(center)
+        val input = if (releaseInBatch) reader() else chapterInput()
+        input.performTouchInput {
+            downAt = center
+            down(downAt)
             repeat(5) { step ->
-                moveTo(center + Offset(0f, distanceDp.dp.toPx() * (step + 1) / 5), 32L)
+                moveTo(downAt + Offset(0f, distanceDp.dp.toPx() * (step + 1) / 5), 32L)
             }
             if (releaseInBatch) {
                 advanceEventTime(150)
@@ -464,11 +471,11 @@ class ReaderChapterOverscrollDeviceTest {
     }
 
     private fun move(distanceDp: Int) {
-        reader().performTouchInput { moveTo(center + Offset(0f, distanceDp.dp.toPx()), 64L) }
+        chapterInput().performTouchInput { moveTo(downAt + Offset(0f, distanceDp.dp.toPx()), 64L) }
     }
 
     private fun release() {
-        reader().performTouchInput {
+        chapterInput().performTouchInput {
             advanceEventTime(150)
             up()
         }

@@ -100,6 +100,7 @@ class ReaderChapterOverscrollDeviceTest {
         paragraphVisible(2, LINES)
         release()
         awaitParagraph(3, 1)
+        assertAtTopOfLongChapter()
 
         val source = chapters[1]
         val saved = runBlocking { requireNotNull(db.phoneArticleDao().getById(source.articleId)) }
@@ -287,6 +288,7 @@ class ReaderChapterOverscrollDeviceTest {
         compose.onNodeWithText(rows[2].title, useUnmergedTree = true).assertIsDisplayed()
         release()
         awaitParagraph(3, 1)
+        assertAtTopOfLongChapter()
         drag(148)
         hint("松开返回上一章")
         release()
@@ -429,6 +431,15 @@ class ReaderChapterOverscrollDeviceTest {
     }
 
     private fun reader() = compose.onNodeWithTag("readerScroll", useUnmergedTree = true)
+
+    private fun assertAtTopOfLongChapter() {
+        // The first paragraph stays visible even if a small offset blocks the next pull-down.
+        val range = reader().fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+        compose.runOnIdle {
+            assertTrue("Expected a scrollable chapter", range.maxValue() > 0f)
+            assertEquals("Unread chapter opened below the top edge", 0f, range.value(), 0f)
+        }
+    }
 
     private fun bottom(number: Int) {
         compose.onNode(hasScrollToIndexAction()).performScrollToIndex(LINES - 1)

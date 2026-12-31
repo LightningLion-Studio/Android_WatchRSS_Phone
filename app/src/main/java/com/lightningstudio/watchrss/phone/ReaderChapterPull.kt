@@ -4,7 +4,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -16,7 +16,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -33,13 +38,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -49,9 +47,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.ProgressBarRangeInfo
-import androidx.compose.ui.semantics.progressBarRangeInfo
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -291,12 +286,9 @@ private fun chapterOpening(progress: Float, target: Boolean) =
 
 private fun chapterProgress(opening: Float) = 1f - (1f - opening.coerceIn(0f, 1f)).pow(1f / 1.4f)
 
-/** Set directly on the reader background, in the colors of the active reading theme. */
+/** Set directly on the reader background, in the Material colors that suit it. */
 @Composable
 private fun ChapterCueRow(cue: ChapterCue, progress: () -> Float, modifier: Modifier) {
-    // The reader provides these from its background and body text, not from the system theme.
-    val ink = MaterialTheme.colorScheme.onSurface
-    val accent = MaterialTheme.colorScheme.primary
     val label = MaterialTheme.typography.labelLarge
     // "松开" and "继续" differ in length. Reserve the longer one, so that the row stays in place.
     val measurer = rememberTextMeasurer()
@@ -315,11 +307,11 @@ private fun ChapterCueRow(cue: ChapterCue, progress: () -> Float, modifier: Modi
     ) {
         when (cue.mark) {
             ChapterMark.None -> Unit
-            ChapterMark.Loading -> CircularProgressIndicator(Modifier.size(28.dp).padding(1.dp), color = accent, strokeWidth = 2.dp)
-            else -> ChapterRing(cue.direction == ChapterDirection.Previous, cue.mark == ChapterMark.Armed, progress, ink, accent)
+            ChapterMark.Loading -> CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.dp)
+            else -> ChapterRing(cue.direction == ChapterDirection.Previous, cue.mark == ChapterMark.Armed, progress)
         }
         Column(Modifier.weight(1f, fill = false).widthIn(min = steady)) {
-            Text(cue.message, color = ink, style = label)
+            Text(cue.message, color = MaterialTheme.colorScheme.onSurface, style = label)
             if (cue.title != null) Text(cue.title, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
                 overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
         }
@@ -328,27 +320,30 @@ private fun ChapterCueRow(cue: ChapterCue, progress: () -> Float, modifier: Modi
 
 /** The ring closes with the drag and fills once a release would turn the chapter. */
 @Composable
-private fun ChapterRing(previous: Boolean, armed: Boolean, progress: () -> Float, ink: Color, accent: Color) {
+private fun ChapterRing(previous: Boolean, armed: Boolean, progress: () -> Float) {
+    val colors = MaterialTheme.colorScheme
     val fill by animateFloatAsState(if (armed) 1f else 0f, tween(140), label = "chapterArmed")
-    val onAccent = MaterialTheme.colorScheme.onPrimary
-    Canvas(Modifier.size(28.dp).semantics {
-        progressBarRangeInfo = ProgressBarRangeInfo(progress(), 0f..1f)
-    }) {
-        val line = 2.dp.toPx()
-        val radius = (size.minDimension - line) / 2
-        drawCircle(ink.copy(alpha = .18f), radius, style = Stroke(line))
-        drawArc(accent, -90f, 360f * progress(), useCenter = false, topLeft = center - Offset(radius, radius),
-            size = Size(radius * 2, radius * 2), style = Stroke(line, cap = StrokeCap.Round))
-        if (fill > 0f) drawCircle(accent.copy(alpha = fill), (radius + line / 2) * (.6f + .4f * fill))
+    Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+        CircularProgressIndicator(
+            progress = progress,
+            modifier = Modifier.fillMaxSize(),
+            color = colors.primary,
+            strokeWidth = 2.dp,
+            trackColor = colors.outlineVariant,
+            gapSize = 2.dp
+        )
+        Box(Modifier.fillMaxSize().graphicsLayer {
+            alpha = fill
+            scaleX = .6f + .4f * fill
+            scaleY = scaleX
+        }.background(colors.primary, CircleShape))
         // Point the way the finger moves.
-        val wide = 4.5.dp.toPx()
-        val tall = if (previous) 2.25.dp.toPx() else -2.25.dp.toPx()
-        val chevron = Path().apply {
-            moveTo(center.x - wide, center.y - tall)
-            lineTo(center.x, center.y + tall)
-            lineTo(center.x + wide, center.y - tall)
-        }
-        drawPath(chevron, lerp(ink, onAccent, fill), style = Stroke(line, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        Icon(
+            if (previous) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
+            contentDescription = null,
+            modifier = Modifier.size(20.dp),
+            tint = lerp(colors.onSurfaceVariant, colors.onPrimary, fill)
+        )
     }
 }
 

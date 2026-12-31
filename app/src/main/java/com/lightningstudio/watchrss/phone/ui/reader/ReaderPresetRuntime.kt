@@ -10,8 +10,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.ColorScheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -26,7 +24,6 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
-import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
@@ -110,10 +107,10 @@ fun ProvideReaderPreset(
 }
 
 /**
- * Colors for every control on the reading page. They follow the reading background and the
- * body text, never the system theme: a dark book keeps dark controls while the phone is light.
+ * Colors for every control on the reading page: the phone's own Material scheme, light or dark
+ * to suit the page rather than the system. The preset accent marks content and is not used here.
  */
-internal fun readerColorScheme(preset: ReaderPreset): ColorScheme {
+internal fun readerColorScheme(preset: ReaderPreset, phoneScheme: (dark: Boolean) -> ColorScheme): ColorScheme {
     fun contrast(a: Color, b: Color): Float {
         val one = a.luminance() + .05f
         val two = b.luminance() + .05f
@@ -126,26 +123,17 @@ internal fun readerColorScheme(preset: ReaderPreset): ColorScheme {
     // The body text was chosen to be legible there, so take its opposite.
     val ground = Color(preset.background.colorArgb).copy(alpha = 1f)
         .takeIf { contrast(it, ink) >= 3f } ?: on(ink)
-    val accent = Color(preset.accentColorArgb).copy(alpha = 1f).takeIf { contrast(it, ground) >= 3f } ?: ink
-    fun mix(part: Float) = ink.copy(alpha = part).compositeOver(ground)
-    val base = if (ink.luminance() > ground.luminance()) darkColorScheme() else lightColorScheme()
+    val base = phoneScheme(ink.luminance() > ground.luminance())
+    // Some controls sit directly on the page. On a mid-tone page use the body text color instead.
+    fun Color.legible(ratio: Float) = takeIf { contrast(it, ground) >= ratio } ?: ink
+    val primary = base.primary.legible(3f)
     return base.copy(
-        primary = accent,
-        onPrimary = on(accent),
+        primary = primary,
+        onPrimary = if (primary == base.primary) base.onPrimary else on(primary),
         background = ground,
         onBackground = ink,
-        surface = mix(.1f),
-        onSurface = ink,
-        surfaceVariant = mix(.16f),
-        onSurfaceVariant = mix(.72f),
-        surfaceTint = mix(.1f),
-        surfaceContainerLowest = mix(.04f),
-        surfaceContainerLow = mix(.07f),
-        surfaceContainer = mix(.1f),
-        surfaceContainerHigh = mix(.13f),
-        surfaceContainerHighest = mix(.17f),
-        outline = mix(.45f),
-        outlineVariant = mix(.25f)
+        onSurface = base.onSurface.legible(4.5f),
+        onSurfaceVariant = base.onSurfaceVariant.legible(4.5f)
     )
 }
 

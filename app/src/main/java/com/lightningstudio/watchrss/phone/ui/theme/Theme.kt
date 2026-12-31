@@ -1,7 +1,9 @@
 package com.lightningstudio.watchrss.phone.ui.theme
 
+import android.content.Context
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
@@ -62,23 +64,21 @@ private val DarkColors = darkColorScheme(
     onErrorContainer = DarkOnErrorContainer
 )
 
+/** The app's Material colors. The reader asks for the version that suits its page. */
+internal fun phoneColorScheme(context: Context, dark: Boolean, dynamicColor: Boolean = true): ColorScheme = when {
+    dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+        if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+    dark -> DarkColors
+    else -> LightColors
+}
+
 @Composable
 fun WatchRssPhoneTheme(
     dynamicColor: Boolean = true,
     content: @Composable () -> Unit
 ) {
-    val darkTheme = isSystemInDarkTheme()
-    val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            val context = LocalContext.current
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }
-        darkTheme -> DarkColors
-        else -> LightColors
-    }
-
     MaterialTheme(
-        colorScheme = colorScheme,
+        colorScheme = phoneColorScheme(LocalContext.current, isSystemInDarkTheme(), dynamicColor),
         content = content
     )
 }

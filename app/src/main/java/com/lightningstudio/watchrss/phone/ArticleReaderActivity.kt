@@ -124,6 +124,8 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -176,6 +178,7 @@ import com.lightningstudio.watchrss.phone.ui.AdaptiveWidthClass
 import com.lightningstudio.watchrss.phone.ui.PredictiveBackSurface
 import com.lightningstudio.watchrss.phone.ui.adaptiveContentWidth
 import com.lightningstudio.watchrss.phone.ui.theme.WatchRssPhoneTheme
+import com.lightningstudio.watchrss.phone.ui.theme.phoneColorScheme
 import com.lightningstudio.watchrss.phone.ui.theme.AppPrimaryCard
 import com.lightningstudio.watchrss.phone.ui.theme.PrimaryRed
 import com.lightningstudio.watchrss.phone.ui.theme.roundedClickable
@@ -966,12 +969,11 @@ internal fun ArticleReaderScreen(
             onBack = onBackState.value
         ) {
             val readerPreset = LocalReaderPresetRuntime.current.preset
-            // The chrome is part of the reader, not the app shell.  Derive both
-            // its tint and its controls from the active reader preset so a light
-            // book stays light (and a dark one stays dark) independently of the
-            // phone's Material theme.
+            // The chrome is part of the reader, not the app shell.  Its Material
+            // colors follow the page, so a light book stays light (and a dark one
+            // stays dark) independently of the system theme.
             val readerBackgroundColor = Color(readerPreset.background.colorArgb)
-            val readerControlColor = Color(readerPreset.body.colorArgb)
+            val readerControlColor = MaterialTheme.colorScheme.onSurface
             val readerDark = MaterialTheme.colorScheme.run { onBackground.luminance() > background.luminance() }
             val readerChromeTint = if (readerDark) {
                 Color.White
@@ -1330,7 +1332,8 @@ internal fun ArticleReaderScreen(
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = bottomBarHeight + 12.dp),
                     shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f)
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                    contentColor = MaterialTheme.colorScheme.onSurface
                 ) {
                     Column(Modifier.fillMaxWidth().padding(vertical = 16.dp)) {
                         Row(
@@ -1435,8 +1438,13 @@ private fun ReaderBackSurface(
         onBack = onBack
     ) {
         val preset = LocalReaderPresetRuntime.current.preset
-        MaterialTheme(colorScheme = remember(preset) { readerColorScheme(preset) }) {
-            CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+        val context = LocalContext.current
+        val configuration = LocalConfiguration.current
+        val colors = remember(preset, context, configuration) {
+            readerColorScheme(preset) { dark -> phoneColorScheme(context, dark) }
+        }
+        MaterialTheme(colorScheme = colors) {
+            CompositionLocalProvider(LocalContentColor provides colors.onBackground) {
                 ReaderBackgroundSurface(modifier = Modifier.fillMaxSize()) {
                     content()
                 }
@@ -1533,6 +1541,7 @@ private fun AutoScrollSettingsCard(
             .padding(horizontal = 24.dp),
         shape = RoundedCornerShape(32.dp),
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         shadowElevation = 16.dp
     ) {
         Column(

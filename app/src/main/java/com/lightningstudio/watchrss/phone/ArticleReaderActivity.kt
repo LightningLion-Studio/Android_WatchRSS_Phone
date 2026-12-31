@@ -154,6 +154,7 @@ import com.lightningstudio.watchrss.phone.ui.AiDisclosureText
 import com.lightningstudio.watchrss.phone.ui.reader.ProvideReaderPreset
 import com.lightningstudio.watchrss.phone.ui.reader.LocalReaderPresetRuntime
 import com.lightningstudio.watchrss.phone.ui.reader.ReaderBackgroundSurface
+import com.lightningstudio.watchrss.phone.ui.reader.readerColorScheme
 import com.lightningstudio.watchrss.phone.ui.reader.ReaderTextRole
 import com.lightningstudio.watchrss.phone.ui.reader.readerTextStyle
 import com.lightningstudio.watchrss.phone.tips.TipEvents
@@ -960,12 +961,13 @@ internal fun ArticleReaderScreen(
             // phone's Material theme.
             val readerBackgroundColor = Color(readerPreset.background.colorArgb)
             val readerControlColor = Color(readerPreset.body.colorArgb)
-            val readerChromeTint = if (readerControlColor.luminance() > 0.5f) {
+            val readerDark = MaterialTheme.colorScheme.run { onBackground.luminance() > background.luminance() }
+            val readerChromeTint = if (readerDark) {
                 Color.White
             } else {
                 Color.Black
             }
-            val readerChromeSurfaceAlpha = if (readerControlColor.luminance() > 0.5f) {
+            val readerChromeSurfaceAlpha = if (readerDark) {
                 0.18f
             } else {
                 0.12f
@@ -1112,8 +1114,12 @@ internal fun ArticleReaderScreen(
                                         enabled = hasRestoredPosition && contentReadingUnits.totalUnits > 0 &&
                                             (!autoScrollEnabled || autoScrollPaused) && previewImage == null &&
                                             !showAutoScrollSettings && !showAiSummary,
-                                        topInset = topBarHeight + 8.dp,
-                                        bottomInset = bottomBarHeight + 8.dp,
+                                        topInset = topBarHeight,
+                                        // The bar leaves with the chrome. Then only clear the system gesture area.
+                                        bottomInset = {
+                                            with(density) { (bottomBarHeightPx - readerChromeOffsetPx).toDp() }
+                                                .coerceAtLeast(16.dp)
+                                        },
                                         save = { saveCurrentReadingProgress(force = true) },
                                         content = body
                                     )
@@ -1277,7 +1283,7 @@ internal fun ArticleReaderScreen(
             ) {
                 Surface(
                     shape = RoundedCornerShape(28.dp),
-                    color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.88f)
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f)
                 ) {
                     Icon(
                         imageVector = if (autoScrollFeedbackPlaying == true) {
@@ -1286,7 +1292,7 @@ internal fun ArticleReaderScreen(
                             Icons.Default.Pause
                         },
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.inverseOnSurface,
+                        tint = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.padding(24.dp).size(42.dp)
                     )
                 }
@@ -1374,8 +1380,13 @@ private fun ReaderBackSurface(
         onBeforeBack = onBeforeBack,
         onBack = onBack
     ) {
-        ReaderBackgroundSurface(modifier = Modifier.fillMaxSize()) {
-            content()
+        val preset = LocalReaderPresetRuntime.current.preset
+        MaterialTheme(colorScheme = remember(preset) { readerColorScheme(preset) }) {
+            CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+                ReaderBackgroundSurface(modifier = Modifier.fillMaxSize()) {
+                    content()
+                }
+            }
         }
     }
 }

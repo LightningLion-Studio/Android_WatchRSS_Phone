@@ -9,6 +9,9 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -23,7 +26,9 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.PlatformTextStyle
@@ -101,6 +106,46 @@ fun ProvideReaderPreset(
             backgroundFile = repository::backgroundFile
         ),
         content = content
+    )
+}
+
+/**
+ * Colors for every control on the reading page. They follow the reading background and the
+ * body text, never the system theme: a dark book keeps dark controls while the phone is light.
+ */
+internal fun readerColorScheme(preset: ReaderPreset): ColorScheme {
+    fun contrast(a: Color, b: Color): Float {
+        val one = a.luminance() + .05f
+        val two = b.luminance() + .05f
+        return maxOf(one, two) / minOf(one, two)
+    }
+    fun on(color: Color) =
+        if (contrast(Color.Black, color) >= contrast(Color.White, color)) Color.Black else Color.White
+    val ink = Color(preset.body.colorArgb).copy(alpha = 1f)
+    // Under an image or a video the base color can be unrelated to what is visible.
+    // The body text was chosen to be legible there, so take its opposite.
+    val ground = Color(preset.background.colorArgb).copy(alpha = 1f)
+        .takeIf { contrast(it, ink) >= 3f } ?: on(ink)
+    val accent = Color(preset.accentColorArgb).copy(alpha = 1f).takeIf { contrast(it, ground) >= 3f } ?: ink
+    fun mix(part: Float) = ink.copy(alpha = part).compositeOver(ground)
+    val base = if (ink.luminance() > ground.luminance()) darkColorScheme() else lightColorScheme()
+    return base.copy(
+        primary = accent,
+        onPrimary = on(accent),
+        background = ground,
+        onBackground = ink,
+        surface = mix(.1f),
+        onSurface = ink,
+        surfaceVariant = mix(.16f),
+        onSurfaceVariant = mix(.72f),
+        surfaceTint = mix(.1f),
+        surfaceContainerLowest = mix(.04f),
+        surfaceContainerLow = mix(.07f),
+        surfaceContainer = mix(.1f),
+        surfaceContainerHigh = mix(.13f),
+        surfaceContainerHighest = mix(.17f),
+        outline = mix(.45f),
+        outlineVariant = mix(.25f)
     )
 }
 

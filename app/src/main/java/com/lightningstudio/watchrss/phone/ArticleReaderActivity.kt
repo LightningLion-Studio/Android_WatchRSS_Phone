@@ -46,11 +46,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -103,6 +105,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -111,6 +114,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -989,13 +993,24 @@ internal fun ArticleReaderScreen(
             }
 
             AdaptiveWindowScope(modifier = Modifier.fillMaxSize()) { windowInfo ->
-            // 内容区域 - 使用原生 Compose 渲染
+            val systemBars = WindowInsets.systemBars
+            // Clip drawing only. Moving the list viewport as the bars slide would
+            // also change its scroll range and the chapter pull boundary.
             Box(
                 modifier = Modifier
                     .layerBackdrop(backdrop)
                     .fillMaxSize()
                     .nestedScroll(readerChromeNestedScrollConnection)
                     .clipToBounds()
+                    .drawWithContent {
+                        val top = systemBars.getTop(this).toFloat()
+                        val bottom = size.height - systemBars.getBottom(this)
+                        if (bottom > top) {
+                            clipRect(top = top, bottom = bottom) {
+                                this@drawWithContent.drawContent()
+                            }
+                        }
+                    }
             ) {
                 val readerHorizontalPadding = when (windowInfo.widthClass) {
                     AdaptiveWidthClass.Compact -> 20.dp
@@ -1006,7 +1021,8 @@ internal fun ArticleReaderScreen(
                     top = topBarHeight + 20.dp,
                     start = readerHorizontalPadding,
                     end = readerHorizontalPadding,
-                    bottom = 20.dp
+                    // All three list variants already end with an 80 dp spacer.
+                    bottom = 20.dp + (bottomBarHeight - 80.dp).coerceAtLeast(0.dp)
                 )
                 val autoScrollTapModifier = if (autoScrollEnabled) {
                     Modifier.pointerInput(autoScrollPaused) {
@@ -1124,8 +1140,10 @@ internal fun ArticleReaderScreen(
                                         topInset = topBarHeight,
                                         // The bar leaves with the chrome. Then only clear the system gesture area.
                                         bottomInset = {
-                                            with(density) { (bottomBarHeightPx - readerChromeOffsetPx).toDp() }
-                                                .coerceAtLeast(16.dp)
+                                            with(density) {
+                                                maxOf(16.dp, systemBars.getBottom(this).toDp(),
+                                                    (bottomBarHeightPx - readerChromeOffsetPx).toDp())
+                                            }
                                         },
                                         save = { saveCurrentReadingProgress(force = true) },
                                         content = body
@@ -1197,7 +1215,7 @@ internal fun ArticleReaderScreen(
                     )
             ) {
                 Box(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().navigationBarsPadding(),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(

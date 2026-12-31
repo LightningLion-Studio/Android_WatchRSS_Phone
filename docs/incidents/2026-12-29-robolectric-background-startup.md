@@ -29,3 +29,11 @@
 中间版 `fullPhone` 多个测试类共用 JVM 时，`PhoneCloudHeadPollerTest`、`ChunkedInQuerySafetyTest`、`FeatureDebugCardTest`、`DashboardImportedContentTileTest` 各有一项在开始前被 `UncaughtExceptionsBeforeTest` 中断。该轮 95 份类报告中出现 `AndroidKeyStore not found`。另有一起[本机测试服务连接失败](2026-12-30-phone-test-loopback.md)。
 
 四个受影响的方法在最终候选 `edffca3d` 分别用独立 JVM 各复测一次，均通过。按类分进程的全量复测有 91 份 XML 仍含上述密钥服务记录，详见[本轮回归](../bluetooth-regression-20261230.md)。未改测试断言、应用会话存储或主机密钥环境。未发布，后台异常仍需单独处理。
+
+## 2026-12-31 阅读器切章用例中的对照
+
+按阅读器、章节、仓库规则和清单四组筛选 JVM 用例时，`ChunkedInQuerySafetyTest.bookReadingBatchHandlesMoreThan1000ChapterIndicesWithoutSqliteLimitError` 在进入方法前被 `UncaughtExceptionsBeforeTest` 中断。测试 XML 同样含 `AndroidKeyStore not found`。按相同条件分别测切章前的 `dc3d62f0` 和切章后的 `16f01728`，分别通过 119/120、135/136。两版各自单独运行该方法均为 1/1。切章后按测试类隔离进程时 136/136 通过。以上只能说明该现象在基线上也存在，未判定后台异常已消除。保留对照记录在工作区 `.codex-tmp/chapter-phone-1231/logs/host-{base,dev3,basesingle,dev3single}`，未更改应用或主机的密钥服务，未发布。
+
+同日对手机 `73783b85` 重复上述筛选并按测试类分别启动 JVM，51 个类、138 个方法均通过。与切章后的 136 个方法逐名比对一致，另增两项 Material 控件配色断言。所有 XML 均在本轮开始后生成，未复用旧结果。仍有 12 份 XML 含 `AndroidKeyStore not found`，本轮未处理 Robolectric 后台密钥服务。工作区用例明细在 `.codex-tmp/chapter-phone-1231/logs/host-material/cases.tsv`。
+
+`5fde6227` 最终重复相同筛选，138/138 通过，无跳过。11 份新的 XML 仍含相同密钥服务记录。按类隔离只能减少测试间互相干扰，未证明后台异常已修复。结果与类名在 `logs/host-panel/`。

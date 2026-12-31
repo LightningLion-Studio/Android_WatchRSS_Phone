@@ -37,3 +37,9 @@
 同日对手机 `73783b85` 重复上述筛选并按测试类分别启动 JVM，51 个类、138 个方法均通过。与切章后的 136 个方法逐名比对一致，另增两项 Material 控件配色断言。所有 XML 均在本轮开始后生成，未复用旧结果。仍有 12 份 XML 含 `AndroidKeyStore not found`，本轮未处理 Robolectric 后台密钥服务。工作区用例明细在 `.codex-tmp/chapter-phone-1231/logs/host-material/cases.tsv`。
 
 `5fde6227` 最终重复相同筛选，138/138 通过，无跳过。11 份新的 XML 仍含相同密钥服务记录。按类隔离只能减少测试间互相干扰，未证明后台异常已修复。结果与类名在 `logs/host-panel/`。
+
+## 1.4.2-25 官网发布
+
+2026-12-31，`e6309564` 从已提交的源码独立构建，在仅开放回环网络的环境中执行 `:app:testDebugUnitTest -PwatchrssTestProfile=full`。通过外部 Gradle 配置让每个类使用独立进程，最多并行 3 个进程。本机的标准单元测试任务按类隔离进程，共 429 个类、3,249 项。通过 3,245 项，跳过 4 项，失败和错误均为 0。91 个类的 XML 有 `AndroidKeyStore not found` 记录。按类隔离减少测试之间的干扰，不能证明后台异常已消失。
+
+[本版发布说明](../phone-167.md)提供独立安装与核验记录。主机问题没有单独的产品修复，未修改 Android 密钥服务。证据保留在工作区 `.codex-tmp/phone-next-1231-release/phone/` 的 `tests.json`、`cases.tsv`、`unit.log` 和 `fork.init.gradle`。

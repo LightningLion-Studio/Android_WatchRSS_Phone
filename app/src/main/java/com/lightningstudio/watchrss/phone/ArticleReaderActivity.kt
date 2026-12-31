@@ -709,6 +709,8 @@ internal fun ArticleReaderScreen(
         }
 
         fun freshReadingProgress(): Float? {
+            if (chapterSession != null && !listState.canScrollBackward && listState.canScrollForward &&
+                listState.layoutInfo.visibleItemsInfo.isNotEmpty()) return 0f
             return importedTextReader?.let { reader ->
                 calculateImportedTextByteReadingProgressFromLayout(
                     listState = listState,
@@ -759,17 +761,26 @@ internal fun ArticleReaderScreen(
             return true
         }
 
+        // Match the measurement used for positioning. A prepared chapter can lay out its
+        // header before the first effect runs, while that composition's pixel anchor is still zero.
+        val progressToRestore = pendingRestoreProgress
         LaunchedEffect(
-            pendingRestoreProgress,
+            progressToRestore,
             contentNodes,
             contentNodesReady,
-            topBarHeight,
+            topBarHeightPx,
             importedTextReader
         ) {
-            val progress = pendingRestoreProgress ?: return@LaunchedEffect
-            if (topBarHeight == 0.dp) return@LaunchedEffect
+            val progress = progressToRestore ?: return@LaunchedEffect
+            if (topBarHeightPx <= 0) return@LaunchedEffect
             if (!contentReady) return@LaunchedEffect
             if (!useImportedTextChunks && !contentNodesReady) return@LaunchedEffect
+            if (chapterSession != null && progress == 0f) {
+                listState.scrollToItem(0)
+                pendingRestoreProgress = null
+                hasRestoredPosition = true
+                return@LaunchedEffect
+            }
             importedTextReader?.let { reader ->
                 if (reader.chunkCount <= 0 || reader.byteLength <= 0L) {
                     pendingRestoreProgress = null
@@ -817,8 +828,9 @@ internal fun ArticleReaderScreen(
             pendingRestoreProgress = null
         }
 
-        LaunchedEffect(pendingImportedTextRestore) {
-            val restoreTarget = pendingImportedTextRestore ?: return@LaunchedEffect
+        val importedTextToRestore = pendingImportedTextRestore
+        LaunchedEffect(importedTextToRestore, readerProgressAnchorOffsetPx) {
+            val restoreTarget = importedTextToRestore ?: return@LaunchedEffect
             val offsetPx = withTimeoutOrNull(ARTICLE_RESTORE_OFFSET_TIMEOUT_MS) {
                 snapshotFlow {
                     val text = importedTextChunkTexts[restoreTarget.chunkIndex]
@@ -847,8 +859,9 @@ internal fun ArticleReaderScreen(
             hasRestoredPosition = true
         }
 
-        LaunchedEffect(pendingArticleRestore) {
-            val restoreTarget = pendingArticleRestore ?: return@LaunchedEffect
+        val articleToRestore = pendingArticleRestore
+        LaunchedEffect(articleToRestore, readerProgressAnchorOffsetPx) {
+            val restoreTarget = articleToRestore ?: return@LaunchedEffect
             val offsetPx = withTimeoutOrNull(ARTICLE_RESTORE_OFFSET_TIMEOUT_MS) {
                 snapshotFlow {
                     val itemInfo = listState.layoutInfo.visibleItemsInfo
@@ -892,7 +905,7 @@ internal fun ArticleReaderScreen(
             hasRestoredPosition = true
         }
 
-        LaunchedEffect(listState, contentNodes, contentNodesReady) {
+        LaunchedEffect(listState, contentNodes, contentNodesReady, readerProgressAnchorOffsetPx) {
             snapshotFlow { freshReadingProgress() }
                 .filterNotNull()
                 .distinctUntilChanged()

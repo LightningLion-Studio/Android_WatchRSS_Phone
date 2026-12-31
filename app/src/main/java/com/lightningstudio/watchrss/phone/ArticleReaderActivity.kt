@@ -1311,7 +1311,7 @@ internal fun ArticleReaderScreen(
             ) {
                 Surface(
                     shape = RoundedCornerShape(28.dp),
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f)
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh
                 ) {
                     Icon(
                         imageVector = if (autoScrollFeedbackPlaying == true) {
@@ -1333,7 +1333,7 @@ internal fun ArticleReaderScreen(
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = bottomBarHeight + 12.dp),
                     shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     contentColor = MaterialTheme.colorScheme.onSurface
                 ) {
                     Column(Modifier.fillMaxWidth().padding(vertical = 16.dp)) {
@@ -1542,7 +1542,7 @@ private fun AutoScrollSettingsCard(
             .widthIn(max = 380.dp)
             .padding(horizontal = 24.dp),
         shape = RoundedCornerShape(32.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
         shadowElevation = 16.dp
     ) {

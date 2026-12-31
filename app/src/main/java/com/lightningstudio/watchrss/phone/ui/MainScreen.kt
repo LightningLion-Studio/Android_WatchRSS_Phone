@@ -115,7 +115,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.movableContentOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -152,6 +151,7 @@ import com.lightningstudio.watchrss.phone.ArticleContentNodesSnapshot
 import com.lightningstudio.watchrss.phone.ArticleReaderBody
 import com.lightningstudio.watchrss.phone.ArticleReaderBodyUnavailable
 import com.lightningstudio.watchrss.phone.ArticleReaderScreen
+import com.lightningstudio.watchrss.phone.ReaderChapterNavigation
 import com.lightningstudio.watchrss.phone.loadArticleReaderBody
 import com.lightningstudio.watchrss.phone.PlatformWebViewScreen
 import com.lightningstudio.watchrss.phone.cloud.DashboardCloudSyncBanner
@@ -182,6 +182,7 @@ import com.lightningstudio.watchrss.phone.ui.SupportContactInlineFooter
 import com.lightningstudio.watchrss.phone.ui.SupportContactQrDialog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import java.text.DateFormat
@@ -279,8 +280,8 @@ private data class MainContentReorderRequest(
 
 private data class InlineReaderPaneInput(
     val article: PhoneArticleEntity,
-    val readerArticle: PhoneArticleEntity?,
-    val importedTextReader: PhoneImportedTextReader?,
+    val body: ArticleReaderBody?,
+    val chapterNavigation: ReaderChapterNavigation,
     val onLoadImportedTextChunk: suspend (String, Int) -> String?,
     val onSaveReadingProgress: suspend (Float) -> Unit,
     val onBack: () -> Unit,
@@ -486,18 +487,21 @@ fun MainScreen(
     val inlineReaderLoadArticleId = selectedReaderArticleId
     var readerBodyFailed by remember(selectedReaderArticleId) { mutableStateOf(false) }
     var readerBodyRetry by remember(selectedReaderArticleId) { mutableStateOf(0) }
-    val hydratedReaderBody by produceState<ArticleReaderBody?>(
-        initialValue = null,
-        inlineReaderLoadArticleId, readerBodyRetry
-    ) {
+    var hydratedReaderBody by remember { mutableStateOf<ArticleReaderBody?>(null) }
+    LaunchedEffect(inlineReaderLoadArticleId, readerBodyRetry) {
         val articleId = inlineReaderLoadArticleId
-        value = null
+        // A chapter handoff already has a verified body. Do not clear it or request it twice.
+        if (articleId != null && readerBodyRetry == 0 && hydratedReaderBody?.prepared?.key?.articleId == articleId)
+            return@LaunchedEffect
+        hydratedReaderBody = null
         readerBodyFailed = false
         if (articleId != null) {
             try {
-                value = loadArticleReaderBody(
+                val loaded = loadArticleReaderBody(
                     articleId, onLoadArticleForInlineReader, onLoadImportedTextReaderForInlineReader
                 )
+                ensureActive()
+                if (selectedReaderArticleId == articleId) hydratedReaderBody = loaded
             } catch (error: CancellationException) { throw error }
             catch (_: Exception) { readerBodyFailed = true }
         }
@@ -1104,7 +1108,7 @@ fun MainScreen(
         val inlineReaderListState = remember(selectedReaderArticle?.articleId) {
             LazyListState()
         }
-        val inlineReaderContentNodesCache = remember {
+        val inlineReaderContentNodesCache = remember(selectedReaderArticle?.articleId) {
             mutableMapOf<ArticleContentNodesKey, ArticleContentNodesSnapshot>()
         }
         val movableInlineReaderPane = remember(
@@ -1115,8 +1119,8 @@ fun MainScreen(
             movableContentOf<InlineReaderPaneInput> { input ->
                 InlineArticleReaderPane(
                     article = input.article,
-                    readerArticle = input.readerArticle,
-                    importedTextReader = input.importedTextReader,
+                    body = input.body,
+                    chapterNavigation = input.chapterNavigation,
                     onLoadImportedTextChunk = input.onLoadImportedTextChunk,
                     onSaveReadingProgress = input.onSaveReadingProgress,
                     onBack = input.onBack,
@@ -1142,9 +1146,15 @@ fun MainScreen(
                 movableInlineReaderPane(
                     InlineReaderPaneInput(
                         article = article,
-                        readerArticle = hydratedSelectedReaderArticle
-                            ?.takeIf { inlineReaderContentReady && it.articleId == article.articleId },
-                        importedTextReader = hydratedReaderBody?.importedTextReader,
+                        body = hydratedReaderBody
+                            ?.takeIf { inlineReaderContentReady && it.article?.articleId == article.articleId },
+                        chapterNavigation = ReaderChapterNavigation(onLoadArticleForInlineReader) { next ->
+                            if (selectedReaderArticleId == article.articleId && !readerBackAnimating &&
+                                readerBackProgress == 0f && readerFullscreenBackProgress == 0f) {
+                                hydratedReaderBody = next
+                                selectedReaderArticleId = requireNotNull(next.article).articleId
+                            }
+                        },
                         onLoadImportedTextChunk = onLoadImportedTextChunkForInlineReader,
                         onSaveReadingProgress = { progress ->
                             onSaveArticleReadingProgress(article.articleId, progress)
@@ -2611,10 +2621,10 @@ private fun OpaquePageLayer(
 }
 
 @Composable
-private fun InlineArticleReaderPane(
+internal fun InlineArticleReaderPane(
     article: PhoneArticleEntity,
-    readerArticle: PhoneArticleEntity?,
-    importedTextReader: PhoneImportedTextReader?,
+    body: ArticleReaderBody?,
+    chapterNavigation: ReaderChapterNavigation,
     onLoadImportedTextChunk: suspend (String, Int) -> String?,
     onSaveReadingProgress: suspend (Float) -> Unit,
     onBack: () -> Unit,
@@ -2656,11 +2666,13 @@ private fun InlineArticleReaderPane(
         )
         return
     }
-    val loadedReaderArticle = readerArticle?.takeIf { it.articleId == article.articleId }
+    val loadedReaderArticle = body?.article?.takeIf { it.articleId == article.articleId }
     val articleContentReady = contentReady && loadedReaderArticle != null
     ArticleReaderScreen(
         article = loadedReaderArticle ?: article,
-        importedTextReader = importedTextReader,
+        importedTextReader = body?.importedTextReader,
+        preparedBody = body,
+        chapterNavigation = chapterNavigation,
         invalidArticleId = article.articleId.isBlank(),
         onLoadImportedTextChunk = onLoadImportedTextChunk,
         onSaveReadingProgress = onSaveReadingProgress,

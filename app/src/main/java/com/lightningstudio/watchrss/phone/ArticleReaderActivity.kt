@@ -85,12 +85,14 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -116,6 +118,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -135,6 +138,8 @@ import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import coil.compose.rememberAsyncImagePainter
 import com.lightningstudio.watchrss.phone.data.db.PhoneArticleEntity
+import com.lightningstudio.watchrss.phone.data.book.isReaderChapter
+import com.lightningstudio.watchrss.phone.data.book.ReaderChapters
 import com.lightningstudio.watchrss.phone.data.ai.AiDisclosureFeature
 import com.lightningstudio.watchrss.phone.data.ai.PhoneAiSummaryResult
 import com.lightningstudio.watchrss.phone.data.importer.WebArticleImporter
@@ -143,6 +148,7 @@ import com.lightningstudio.watchrss.phone.data.local.isArticleContentMarker
 import com.lightningstudio.watchrss.phone.cloud.MissingCloudBodyException
 import com.lightningstudio.watchrss.phone.data.model.ImportedContentIds
 import com.lightningstudio.watchrss.phone.data.repo.PhoneImportedTextReader
+import com.lightningstudio.watchrss.phone.data.repo.PhoneCompanionRepository
 import com.lightningstudio.watchrss.phone.data.reader.ReaderTypographyRole
 import com.lightningstudio.watchrss.phone.ui.AiDisclosureText
 import com.lightningstudio.watchrss.phone.ui.reader.ProvideReaderPreset
@@ -180,6 +186,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
@@ -197,7 +205,9 @@ import org.jsoup.select.NodeVisitor
 
 internal data class ArticleReaderBody(
     val article: PhoneArticleEntity?,
-    val importedTextReader: PhoneImportedTextReader?
+    val importedTextReader: PhoneImportedTextReader?,
+    val prepared: ArticleContentNodesSnapshot? = null,
+    val chapters: ReaderChapters? = null
 )
 
 private fun PhoneArticleEntity.needsImportedTextReader(): Boolean =
@@ -237,48 +247,22 @@ class ArticleReaderActivity : ComponentActivity() {
         setContent {
             WatchRssPhoneTheme {
                 ProvideReaderPreset(readerPresetRepository) {
-                    val article by remember(articleId) {
-                        repository.observeArticle(articleId)
-                    }.collectAsState(initial = null)
-                    var bodyRetry by remember(articleId) { mutableStateOf(0) }
-                    val bodyReady by produceState<Result<ArticleReaderBody>?>(null, articleId, bodyRetry) {
-                        value = null
-                        value = try {
-                            val service = (application as PhoneCompanionApplication).container.cloudSyncService
-                            Result.success(loadArticleReaderBody(
-                                articleId, service::loadArticleForReading, repository::getImportedTextReader
-                            ))
-                        } catch (error: CancellationException) { throw error }
-                        catch (error: Exception) { Result.failure(error) }
-                    }
                     TipOverlayHost(
                         tipManager = (application as PhoneCompanionApplication).container.tipManager
                     ) {
-                    if (bodyReady?.isFailure == true) {
-                        ArticleReaderBodyUnavailable(Modifier, onRetry = { bodyRetry++ }, onBack = { finish() })
-                    } else ArticleReaderScreen(
-                        contentReady = bodyReady?.isSuccess == true,
-                        article = article,
-                        importedTextReader = bodyReady?.getOrNull()?.importedTextReader,
-                        onRetryBody = { bodyRetry++ },
-                        invalidArticleId = articleId.isBlank(),
-                        onLoadImportedTextChunk = repository::loadImportedTextChunk,
-                        onSaveReadingProgress = { progress ->
-                            repository.updateArticleReadingProgress(articleId, progress)
-                        },
-                        onBack = { finish() },
-                        onOpenImportedArticle = { url ->
-                            val targetId = runCatching {
-                                WebArticleImporter.stableArticleId(url)
-                            }.getOrNull()
-                            if (targetId != null) {
-                                startActivity(createIntent(this, targetId))
-                            }
-                        },
-                        onOpenOriginal = { url ->
-                            openExternally(url)
-                        }
-                    )
+                        val service = (application as PhoneCompanionApplication).container.cloudSyncService
+                        StandaloneArticleReader(
+                            initialArticleId = articleId,
+                            repository = repository,
+                            loadArticleForReading = service::loadArticleForReading,
+                            onBack = { finish() },
+                            onOpenImportedArticle = { url ->
+                                runCatching { WebArticleImporter.stableArticleId(url) }.getOrNull()?.let {
+                                    startActivity(createIntent(this, it))
+                                }
+                            },
+                            onOpenOriginal = { url -> openExternally(url) }
+                        )
                     }
                 }
             }
@@ -294,6 +278,64 @@ class ArticleReaderActivity : ComponentActivity() {
             }
         }
     }
+}
+
+@Composable
+internal fun StandaloneArticleReader(
+    initialArticleId: String,
+    repository: PhoneCompanionRepository,
+    loadArticleForReading: suspend (String) -> PhoneArticleEntity?,
+    onBack: () -> Unit,
+    onOpenImportedArticle: (String) -> Unit,
+    onOpenOriginal: (String) -> Unit
+) {
+    var selectedId by rememberSaveable(initialArticleId) { mutableStateOf(initialArticleId) }
+    var prepared by remember(initialArticleId) { mutableStateOf<ArticleReaderBody?>(null) }
+    // Freeze the ID for all callbacks, including the outgoing reader's disposal save.
+    val articleId = selectedId
+    key(articleId) {
+        val handoff = prepared?.takeIf { it.article?.articleId == articleId }
+        val article by remember { repository.observeArticle(articleId) }.collectAsState(initial = handoff?.article)
+        var bodyRetry by remember { mutableStateOf(0) }
+        val bodyReady by produceState<Result<ArticleReaderBody>?>(handoff?.let { Result.success(it) }, bodyRetry) {
+            if (bodyRetry == 0 && handoff != null) return@produceState
+            value = null
+            value = try {
+                Result.success(loadArticleReaderBody(articleId, loadArticleForReading, repository::getImportedTextReader))
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) { Result.failure(error) }
+        }
+        if (bodyReady?.isFailure == true) {
+            ArticleReaderBodyUnavailable(Modifier, onRetry = { bodyRetry++ }, onBack = onBack)
+        } else ArticleReaderScreen(
+            contentReady = bodyReady?.isSuccess == true,
+            article = article,
+            importedTextReader = bodyReady?.getOrNull()?.importedTextReader,
+            preparedBody = bodyReady?.getOrNull(),
+            onRetryBody = { bodyRetry++ },
+            invalidArticleId = articleId.isBlank(),
+            onLoadImportedTextChunk = repository::loadImportedTextChunk,
+            onSaveReadingProgress = { repository.updateArticleReadingProgress(articleId, it) },
+            onBack = onBack,
+            onOpenImportedArticle = onOpenImportedArticle,
+            onOpenOriginal = onOpenOriginal,
+            chapterNavigation = ReaderChapterNavigation(loadArticleForReading, repository) { next ->
+                if (selectedId == articleId) {
+                    prepared = next
+                    selectedId = requireNotNull(next.article).articleId
+                }
+            }
+        )
+    }
+}
+
+private fun PhoneArticleEntity.contentNodesKey() =
+    ArticleContentNodesKey(articleId, contentHash, contentHtml, contentText, excerpt, url)
+
+internal suspend fun PhoneArticleEntity.prepareReaderContent() = withContext(Dispatchers.Default) {
+    val nodes = if (!contentHtml.isNullOrBlank()) parseArticleContent(contentHtml.orEmpty())
+        else buildPlainArticleNodes(contentText.ifBlank { excerpt }.ifBlank { url })
+    ArticleContentNodesSnapshot(contentNodesKey(), nodes)
 }
 
 @OptIn(FlowPreview::class)
@@ -315,7 +357,9 @@ internal fun ArticleReaderScreen(
     contentReady: Boolean = true,
     contentNodesCache: MutableMap<ArticleContentNodesKey, ArticleContentNodesSnapshot>? = null,
     positionAlreadyRestored: Boolean = false,
-    onPositionRestored: (String) -> Unit = {}
+    onPositionRestored: (String) -> Unit = {},
+    chapterNavigation: ReaderChapterNavigation? = null,
+    preparedBody: ArticleReaderBody? = null
 ) {
     if (invalidArticleId) {
         ReaderBackSurface(
@@ -366,16 +410,9 @@ internal fun ArticleReaderScreen(
     }
     val useImportedTextChunks = importedTextReader != null
     val shouldBuildContentNodes = contentReady && !useImportedTextChunks
-    val contentNodesKey = ArticleContentNodesKey(
-        articleId = safeArticle.articleId,
-        contentHash = safeArticle.contentHash,
-        contentHtml = safeArticle.contentHtml,
-        contentText = safeArticle.contentText,
-        excerpt = safeArticle.excerpt,
-        url = safeArticle.url
-    )
+    val contentNodesKey = safeArticle.contentNodesKey()
     val cachedContentNodesSnapshot = if (shouldBuildContentNodes) {
-        contentNodesCache?.get(contentNodesKey)?.takeIf { it.key == contentNodesKey }
+        preparedBody?.prepared?.takeIf { it.key == contentNodesKey } ?: contentNodesCache?.get(contentNodesKey)
     } else {
         null
     }
@@ -398,27 +435,12 @@ internal fun ArticleReaderScreen(
             )
             return@produceState
         }
-        contentNodesCache?.get(contentNodesKey)?.takeIf { it.key == contentNodesKey }?.let { snapshot ->
+        cachedContentNodesSnapshot?.let { snapshot ->
             value = snapshot
             return@produceState
         }
         value = null
-        val snapshot = withContext(Dispatchers.Default) {
-            val nodes = if (!safeArticle.contentHtml.isNullOrBlank()) {
-                parseArticleContent(safeArticle.contentHtml ?: "")
-            } else {
-                buildPlainArticleNodes(
-                    safeArticle.contentText
-                        .ifBlank { safeArticle.excerpt }
-                        .ifBlank { safeArticle.url }
-                )
-            }
-            ArticleContentNodesSnapshot(
-                key = contentNodesKey,
-                nodes = nodes,
-                readingUnits = ArticleReadingUnitTable.from(nodes)
-            )
-        }
+        val snapshot = safeArticle.prepareReaderContent()
         contentNodesCache?.set(contentNodesKey, snapshot)
         value = snapshot
     }
@@ -489,6 +511,10 @@ internal fun ArticleReaderScreen(
         val onPositionRestoredState = rememberUpdatedState(onPositionRestored)
         val context = androidx.compose.ui.platform.LocalContext.current
         val appContainer = (context.applicationContext as PhoneCompanionApplication).container
+        val chapterSession = if (chapterNavigation != null && safeArticle.isReaderChapter()) {
+            remember(safeArticle.articleId) { ReaderChapterSession(appContainer.accountRepository) }
+        } else null
+        val progressWrites = remember(safeArticle.articleId) { Mutex() }
         val autoScrollPreferences = remember {
             context.getSharedPreferences(AUTO_SCROLL_PREFERENCES, Context.MODE_PRIVATE)
         }
@@ -724,9 +750,12 @@ internal fun ArticleReaderScreen(
                 val diff = kotlin.math.abs(clamped - lastSavedProgress)
                 if (diff < 0.02f && now - lastProgressSavedAt < 1500L) return false
             }
-            lastSavedProgress = clamped
-            lastProgressSavedAt = now
-            onSaveReadingProgressState.value(clamped)
+            progressWrites.withLock {
+                if (chapterSession?.current() == false) return false
+                onSaveReadingProgressState.value(clamped)
+                lastSavedProgress = clamped
+                lastProgressSavedAt = now
+            }
             return true
         }
 
@@ -875,19 +904,18 @@ internal fun ArticleReaderScreen(
                 }
         }
 
+        val saveOnExit by rememberUpdatedState<suspend () -> Unit> {
+            saveCurrentReadingProgress(force = true, waitForLayout = false)
+        }
         DisposableEffect(lifecycleOwner, safeArticle.articleId) {
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_PAUSE) {
-                    lifecycleOwner.lifecycleScope.launch {
-                        saveCurrentReadingProgress(force = true, waitForLayout = false)
-                    }
+                    lifecycleOwner.lifecycleScope.launch { saveOnExit() }
                 }
             }
             lifecycleOwner.lifecycle.addObserver(observer)
             onDispose {
-                lifecycleOwner.lifecycleScope.launch {
-                    saveCurrentReadingProgress(force = true, waitForLayout = false)
-                }
+                lifecycleOwner.lifecycleScope.launch { saveOnExit() }
                 lifecycleOwner.lifecycle.removeObserver(observer)
             }
         }
@@ -897,6 +925,7 @@ internal fun ArticleReaderScreen(
                 previewDismissRequests += 1
                 return
             }
+            chapterSession?.job?.cancel()
             lifecycleOwner.lifecycleScope.launch {
                 saveCurrentReadingProgress(force = true, waitForLayout = false)
             }
@@ -906,6 +935,7 @@ internal fun ArticleReaderScreen(
         ReaderBackSurface(
             enabled = previewImage == null && !embedded,
             onBeforeBack = {
+                chapterSession?.job?.cancel()
                 saveCurrentReadingProgress(force = true, waitForLayout = false)
             },
             onBack = onBackState.value
@@ -1042,18 +1072,39 @@ internal fun ArticleReaderScreen(
                             expandedMaxWidth = 760.dp
                         ) {
                             Box(modifier = Modifier.fillMaxSize()) {
-                                ArticleReaderContentView(
-                                    nodes = contentNodes,
-                                    listState = listState,
-                                    textLayouts = textLayouts,
-                                    onPreviewImage = { previewImage = it },
-                                    previewSourceNodeIndex = previewImage?.sourceNodeIndex,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .restoreVisibility()
-                                        .then(autoScrollTapModifier),
-                                    contentPadding = readerContentPadding
-                                )
+                                val body: @Composable () -> Unit = {
+                                    ArticleReaderContentView(
+                                        nodes = contentNodes,
+                                        listState = listState,
+                                        textLayouts = textLayouts,
+                                        onPreviewImage = { previewImage = it },
+                                        previewSourceNodeIndex = previewImage?.sourceNodeIndex,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .restoreVisibility()
+                                            .then(autoScrollTapModifier),
+                                        contentPadding = readerContentPadding
+                                    )
+                                }
+                                if (chapterSession != null && chapterNavigation != null) key(contentNodesKey) {
+                                    ReaderChapterLayer(
+                                        article = safeArticle,
+                                        session = chapterSession,
+                                        navigation = chapterNavigation,
+                                        repository = chapterNavigation.repository ?: appContainer.repository,
+                                        initialChapters = preparedBody?.chapters?.takeIf {
+                                            preparedBody.prepared?.key == contentNodesKey
+                                        },
+                                        listState = listState,
+                                        enabled = hasRestoredPosition && contentReadingUnits.totalUnits > 0 &&
+                                            (!autoScrollEnabled || autoScrollPaused) && previewImage == null &&
+                                            !showAutoScrollSettings && !showAiSummary,
+                                        topInset = topBarHeight + 8.dp,
+                                        bottomInset = bottomBarHeight + 8.dp,
+                                        save = { saveCurrentReadingProgress(force = true) },
+                                        content = body
+                                    )
+                                } else body()
                                 if (hideContentUntilRestore) {
                                     RestoreLoadingOverlay()
                                 }
@@ -1499,7 +1550,7 @@ private fun ImportedTextChunkContentView(
     contentPadding: PaddingValues = PaddingValues(0.dp)
 ) {
     LazyColumn(
-        modifier = modifier,
+        modifier = modifier.testTag("readerScroll"),
         state = listState,
         contentPadding = contentPadding
     ) {
@@ -1556,7 +1607,7 @@ private fun ArticleReaderContentView(
     contentPadding: PaddingValues = PaddingValues(0.dp)
 ) {
     LazyColumn(
-        modifier = modifier,
+        modifier = modifier.testTag("readerScroll"),
         state = listState,
         contentPadding = contentPadding
     ) {

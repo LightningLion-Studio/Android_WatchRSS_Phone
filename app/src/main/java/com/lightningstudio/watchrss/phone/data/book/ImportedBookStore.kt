@@ -233,6 +233,10 @@ class ImportedBookStore(private val db:PhoneCompanionDatabase,private val direct
         dao.chapters().mapTo(hashSetOf()){it.articleId} to
             (registeredSources()+dao.sourceUrls()).filter{it.isNotBlank()}.toHashSet()
     suspend fun chapterIds():Set<String> {ensureRegistered();return dao.chapters().mapTo(hashSetOf()){it.articleId}}
+    internal suspend fun readerChapters(current: PhoneArticleEntity): ReaderChapters = db.withTransaction {
+        readerChapters(current, articles, db.phoneRssSourceDao(), dao)
+    }
+
     suspend fun bookForArticle(id:String,url:String?=null):BookChapterEntity? {
         dao.chapterByArticle(id)?.let{return it}
         db.appMetaDao().getString("book_identity_alias:"+id)?.let {raw->

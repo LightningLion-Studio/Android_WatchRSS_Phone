@@ -330,6 +330,11 @@ class PhoneCompanionRepository(
         else article
     }
 
+    internal suspend fun readerChapters(current: PhoneArticleEntity) = withContext(Dispatchers.IO) {
+        books?.readerChapters(current)
+            ?: com.lightningstudio.watchrss.phone.data.book.readerChapters(current, articleDao, rssSourceDao, null)
+    }
+
     suspend fun compactCloudExcerpts(checkOwner: () -> Unit): Int = withContext(Dispatchers.IO) {
         var changed = 0
         for (row in articleDao.longCloudExcerpts()) {
